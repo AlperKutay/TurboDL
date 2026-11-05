@@ -32,8 +32,8 @@ interface SentMessage {
 
 const DESCRIPTIONS: Record<number, string> = { 401: "Unauthorized", 409: "Conflict: terminated by other getUpdates request", 429: "Too Many Requests: retry later", 400: "Bad Request" };
 
-/** The token the fake accepts unless told another: shaped like one from @BotFather, which the app checks before saving. */
-export const FAKE_TOKEN = "4242424242:AAE2eFakeTokenForTurboDL_tests-0123";
+/** The token the fake accepts unless told another: in the shape the app checks before saving, but plainly not a real one (a short id), so secret scanners do not take it for a live bot token. */
+export const FAKE_TOKEN = "424242:not-a-real-token-turbodl-tests";
 
 /** A local stand-in for the Telegram Bot API (127.0.0.1, free port) that accepts one token. */
 export async function startFakeTelegram(o: { token?: string } = {}): Promise<FakeTelegram> {

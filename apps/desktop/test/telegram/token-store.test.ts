@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { READ_TIMEOUT_MS, TokenStore, type TokenCrypt } from "../../src/main/telegram/token-store";
 
-const TOKEN = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw";
+const TOKEN = "123456:not-a-real-token-for-the-store";
 
 let dir: string;
 const bin = () => path.join(dir, "telegram-token.bin");

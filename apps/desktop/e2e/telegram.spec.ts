@@ -16,7 +16,7 @@ import { launchApp, type LaunchedApp } from "./helpers";
 
 const electronExe = createRequire(__filename)("electron") as string;
 const CLI = path.join(__dirname, "..", "out", "cli", "turbodl.cjs");
-/** the fake Telegram's own token, shaped like one from @BotFather (the app checks that before saving it) */
+/** the fake Telegram's own token, in the shape the app checks before saving it */
 const TOKEN = FAKE_TOKEN;
 const OWNER = 42;
 const STRANGER = 99;
