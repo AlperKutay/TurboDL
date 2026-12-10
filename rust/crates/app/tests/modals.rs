@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use turbodl_app::pending::{DownloadDecision, PendingDownload};
 use turbodl_app::ui::confirm_window::{ConfirmForm, ConfirmWindows};
-use turbodl_app::ui::modals::add_url::{AddUrlForm, clipboard_url, is_http_link};
+use turbodl_app::ui::modals::add_url::{self, AddUrlForm, clipboard_url, is_http_link};
 use turbodl_app::ui::modals::delete::DeleteForm;
 use turbodl_app::ui::modals::refresh_url::RefreshForm;
 use turbodl_core::manager::Mode;
@@ -246,4 +246,27 @@ fn a_pending_download_gets_one_window() {
     assert!(windows.prune());
     assert!(!windows.prune(), "nothing more to drop");
     assert_eq!(windows.ids(), ["p2"]);
+}
+
+#[test]
+fn the_dialogs_text_has_its_glyphs_in_the_fonts() {
+    let ctx = eframe::egui::Context::default();
+    turbodl_app::ui::theme::install(&ctx);
+    ctx.run_ui(Default::default(), |_| {})
+        .textures_delta
+        .clear();
+    let font = eframe::egui::FontId::proportional(13.0);
+    for text in [
+        add_url::HELP,
+        "Checking…",
+        "https://…",
+        "Browse…",
+        "1 download(s) will be removed from the list.",
+    ] {
+        let missing: String = text
+            .chars()
+            .filter(|c| !ctx.fonts_mut(|f| f.has_glyphs(&font, &c.to_string())))
+            .collect();
+        assert!(missing.is_empty(), "{text:?} lacks {missing:?}");
+    }
 }
