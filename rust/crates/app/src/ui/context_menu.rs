@@ -123,13 +123,16 @@ fn frame(ui: &egui::Ui, p: &Palette) -> Frame {
         .shadow(ui.visuals().popup_shadow)
 }
 
-/// `.context-menu button`: padding 7/10, radius 6, `--accent-soft` under the pointer.
-fn menu_item(ui: &mut egui::Ui, p: &Palette, item: &MenuItem) -> bool {
+/// `.context-menu` min-width 210 less its padding: the least width of the items.
+const MIN_ITEM_WIDTH: f32 = 200.0;
+
+/// `.context-menu button`: padding 7/10, radius 6, `--accent-soft` under the pointer; `width`
+/// wide.
+fn menu_item(ui: &mut egui::Ui, p: &Palette, item: &MenuItem, width: f32) -> bool {
     let color = if item.danger { p.danger } else { p.text };
     let galley =
         ui.painter()
             .layout_no_wrap(item.label.to_string(), FontId::proportional(13.0), color);
-    let width = ui.available_width().max(200.0);
     let (rect, response) =
         ui.allocate_exact_size(vec2(width, galley.size().y + 14.0), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(egui::Role::MenuItem, true, item.label));
@@ -146,8 +149,8 @@ fn menu_item(ui: &mut egui::Ui, p: &Palette, item: &MenuItem) -> bool {
 }
 
 /// `<hr>`: margin 4 0, 1px `--border`.
-fn separator(ui: &mut egui::Ui, p: &Palette) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
+fn separator(ui: &mut egui::Ui, p: &Palette, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 9.0), Sense::hover());
     ui.painter()
         .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.border));
 }
@@ -177,6 +180,21 @@ pub fn show(
         menu.pos.x.to_bits(),
         menu.pos.y.to_bits(),
     ));
+    let lines = items(d);
+    // as wide as the longest label with its padding, at least the CSS min-width
+    let width = lines
+        .iter()
+        .filter_map(|line| match line {
+            MenuLine::Item(item) => Some(
+                ui.painter()
+                    .layout_no_wrap(item.label.to_string(), FontId::proportional(13.0), p.text)
+                    .size()
+                    .x
+                    + 20.0,
+            ),
+            MenuLine::Separator => None,
+        })
+        .fold(MIN_ITEM_WIDTH, f32::max);
     let mut chosen = None;
     egui::Popup::new(
         id,
@@ -190,14 +208,14 @@ pub fn show(
     .frame(frame(ui, p))
     .show(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        for line in items(d) {
+        for line in &lines {
             match line {
                 MenuLine::Item(item) => {
-                    if menu_item(ui, p, &item) {
+                    if menu_item(ui, p, item, width) {
                         chosen = Some(item.action);
                     }
                 }
-                MenuLine::Separator => separator(ui, p),
+                MenuLine::Separator => separator(ui, p, width),
             }
         }
     });

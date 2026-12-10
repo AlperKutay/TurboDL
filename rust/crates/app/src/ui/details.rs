@@ -18,6 +18,25 @@ pub fn frame(p: &Palette) -> Frame {
         .inner_margin(Margin::symmetric(14, 12))
 }
 
+/// The panel at the bottom of `ui` for `d`. egui sizes a panel by what it held in the frame
+/// before, so a panel that just appeared (or grew, e.g. by an error line) would show cut until the
+/// next repaint, which may not come for a while: when its height changes, the pass is redone.
+pub fn panel(ui: &mut egui::Ui, d: &DownloadView) {
+    let height = egui::Panel::bottom("details")
+        .resizable(false)
+        .frame(frame(palette_of(ui)))
+        .show(ui, |ui| show(ui, d))
+        .response
+        .rect
+        .height();
+    let id = egui::Id::unique("turbodl-details-height");
+    let ctx = ui.ctx();
+    if ctx.data(|data| data.get_temp::<f32>(id)) != Some(height) {
+        ctx.data_mut(|data| data.insert_temp(id, height));
+        ctx.request_discard("the details panel changed height");
+    }
+}
+
 /// `.badge-<status>`: its fill and text colour.
 fn badge_colors(status: DownloadStatus, p: &Palette) -> (Color32, Color32) {
     match status {

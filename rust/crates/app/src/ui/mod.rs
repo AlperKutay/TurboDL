@@ -277,10 +277,7 @@ impl eframe::App for MainWindow {
             .frame(Frame::new().fill(p.bg))
             .show(ui, |ui| {
                 if let Some(d) = current {
-                    egui::Panel::bottom("details")
-                        .resizable(false)
-                        .frame(details::frame(p))
-                        .show(ui, |ui| details::show(ui, d));
+                    details::panel(ui, d);
                 }
                 table::show(ui, &self.rows, &self.selection)
             })

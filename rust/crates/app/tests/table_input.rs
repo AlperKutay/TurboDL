@@ -13,7 +13,7 @@ use turbodl_app::ui::model::Filter;
 use turbodl_app::ui::selection::{ClickModifiers, Selection};
 use turbodl_app::ui::table::{self, Shortcut, TableInput, TableRows};
 use turbodl_app::ui::toolbar::{self, ToolbarAction};
-use turbodl_app::ui::{icons, theme};
+use turbodl_app::ui::{details, icons, theme};
 use turbodl_core::manager::DownloadView;
 use turbodl_core::model::{Category, DownloadKind, DownloadRecord, DownloadStatus};
 
@@ -106,14 +106,19 @@ fn find(output: &FullOutput, text: &str) -> Pos2 {
 }
 
 fn try_find(output: &FullOutput, text: &str) -> Option<Pos2> {
+    find_rect(output, text).map(|rect| rect.center())
+}
+
+/// The bounds of the accessibility node labelled (or with the value) `text`.
+fn find_rect(output: &FullOutput, text: &str) -> Option<Rect> {
     let update = output.platform_output.accesskit_update.as_ref()?;
     update.nodes.iter().find_map(|(_, node)| {
         let named = node.label() == Some(text) || node.value() == Some(text);
         let bounds = node.bounds()?;
         named.then(|| {
-            pos2(
-                ((bounds.x0 + bounds.x1) / 2.0) as f32,
-                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            Rect::from_min_max(
+                pos2(bounds.x0 as f32, bounds.y0 as f32),
+                pos2(bounds.x1 as f32, bounds.y1 as f32),
             )
         })
     })
@@ -272,6 +277,102 @@ fn a_double_click_and_a_right_click_are_reported() {
     got.take();
     h.click_with(pos, PointerButton::Secondary, &mut draw);
     assert_eq!(got.take(), [TableInput::ContextMenu { row: 1, pos }]);
+}
+
+/// As the window does it: a right-click on a row opens the menu where it was, and it stays open.
+#[test]
+fn a_right_click_on_a_row_opens_its_menu() {
+    let list = vec![
+        view("d", DownloadStatus::Paused, 1),
+        view("c", DownloadStatus::Completed, 2),
+    ];
+    let rows = TableRows::build(&list, Filter::All);
+    let selection = Selection::default();
+    let menu: RefCell<Option<MenuState>> = RefCell::new(None);
+    let mut h = Harness::new();
+    let mut draw = |ui: &mut egui::Ui| {
+        if let Some(TableInput::ContextMenu { row, pos }) = table::show(ui, &rows, &selection) {
+            let id = rows.rows()[row].id.clone();
+            *menu.borrow_mut() = Some(MenuState {
+                pos,
+                id: id.clone(),
+                ids: vec![id],
+            });
+        }
+        let current = menu.borrow().clone();
+        if let Some(m) = current {
+            let d = list.iter().find(|d| d.record.id == m.id).unwrap();
+            let mut open = true;
+            context_menu::show(ui, &m, d, &mut open);
+            if !open {
+                *menu.borrow_mut() = None;
+            }
+        }
+    };
+    let out = h.frame(vec![], &mut draw);
+    let pos = find(&out, "d.zip");
+    h.click_with(pos, PointerButton::Secondary, &mut draw);
+    h.frame(vec![], &mut draw);
+    let out = h.frame(vec![], &mut draw);
+    assert!(menu.borrow().is_some(), "the menu is still open");
+    let item = find_rect(&out, "Refresh link…").unwrap();
+    assert!(
+        item.left() >= pos.x && item.top() > pos.y,
+        "under and right of the click"
+    );
+    // `.context-menu`: min-width 210 with padding 5: as wide as that, not the window
+    assert!(
+        (199.0..=230.0).contains(&item.width()),
+        "item width {}",
+        item.width()
+    );
+}
+
+/// The details panel at the bottom of the window grows to show every line, the error included.
+#[test]
+fn the_details_panel_shows_all_its_lines() {
+    let mut d = view("p", DownloadStatus::Error, 1);
+    d.record.error = Some("Server answered 503.".into());
+    let rows = rows();
+    let selection = Selection::default();
+    let mut h = Harness::new();
+    let shown = Cell::new(false);
+    // as the window lays it out: the panel at the bottom of the central panel, the table above
+    let mut draw = |ui: &mut egui::Ui| {
+        egui::Panel::top("toolbar").show(ui, |ui| toolbar::show(ui, false));
+        egui::Panel::bottom("status_bar").show(ui, |ui| ui.label("Idle"));
+        egui::Panel::left("sidebar")
+            .exact_size(210.0)
+            .show(ui, |ui| ui.label("All downloads"));
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            if shown.get() {
+                details::panel(ui, &d);
+            }
+            table::show(ui, &rows, &selection);
+        });
+    };
+    // first without a selection, as the window starts; the frame that shows the panel must show
+    // all of it (egui repaints only on input, so there may be no second frame for a while)
+    h.frame(vec![], &mut draw);
+    shown.set(true);
+    let out = h.frame(vec![], &mut draw);
+    let name = find(&out, "p.zip");
+    for text in [
+        "Address",
+        "https://example.com/p.zip",
+        "Folder",
+        "Downloaded",
+        "Connection",
+        "Can be resumed",
+        "Error",
+        "Server answered 503.",
+    ] {
+        let pos = find(&out, text);
+        assert!(
+            pos.y > name.y && pos.y < 700.0,
+            "{text} at {pos:?}, below the name at {name:?} and on screen"
+        );
+    }
 }
 
 #[test]
