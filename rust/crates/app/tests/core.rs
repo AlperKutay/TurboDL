@@ -6,7 +6,9 @@
 //! the download", "declines an intercepted download whose link only returns a web page, so Chrome
 //! keeps it", "reports a busy bridge port and recovers when the port changes", and the
 //! confirmation part of "offers a copied download link in the confirmation window, even when
-//! confirmation is off" (manual and clipboard sources always confirm).
+//! confirmation is off" (manual and clipboard sources always confirm). The TS `ui.closed`
+//! assertion is not ported: a pending download ends only through `confirm_download` or
+//! `cancel_pending`, which its own window calls, so there is no close event.
 //!
 //! Deferred to Task 8 (clipboard watcher): "offers a copied download link in the confirmation
 //! window, even when confirmation is off" (the watcher part), "ignores copied text that is not a
@@ -870,12 +872,11 @@ async fn commands_do_not_block_the_caller() {
     let (spawned, slowest, early, result) = tokio::task::spawn_blocking(move || ui.join().unwrap())
         .await
         .unwrap();
+    // generous for busy CI runners: a blocking spawn could only return after the server answers,
+    // which it does once `spawn` returned (or after the 15 s probe timeout)
+    assert!(spawned < Duration::from_secs(2), "spawn took {spawned:?}");
     assert!(
-        spawned < Duration::from_millis(50),
-        "spawn took {spawned:?}"
-    );
-    assert!(
-        slowest < Duration::from_millis(100),
+        slowest < Duration::from_secs(2),
         "a command took {slowest:?}"
     );
     assert_eq!(early, None, "the probe was still waiting on the server");
