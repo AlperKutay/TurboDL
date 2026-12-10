@@ -802,7 +802,8 @@ impl AppCore {
         self.closed.store(true, Ordering::SeqCst);
         // a settings change in flight finishes (and saves) before the flush below, unless it is
         // stuck (e.g. in a bridge rebind): the quit goes on without it after `quit_wait`. (A
-        // change saves before it rebinds, and nothing it does later is saved or listens.)
+        // change saves before it rebinds; after that its bridge closes at once, the stopped
+        // manager ignores its poke and launch at login follows the setting it saved.)
         let deadline = tokio::time::Instant::now() + self.quit_wait;
         let _no_more_changes = tokio::time::timeout_at(deadline, self.updating.lock())
             .await

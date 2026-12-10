@@ -286,6 +286,24 @@ fn add_url_takes_a_copied_link_and_its_confirmation_window_opens_once() {
     }
     let out = s.frame(vec![]);
     assert_eq!(field_value(&out, "File name").as_deref(), Some("a.zip"));
+    // the folder row (input + Browse…) ends where the full-width name input does
+    let name = nodes(&out, "File name")
+        .into_iter()
+        .find(|n| n.value.as_deref() == Some("a.zip"))
+        .unwrap();
+    let browse = top(&out, "Browse…").rect;
+    assert!(
+        browse.max.x <= name.rect.max.x + 0.01,
+        "Browse… ends at {}, the name input at {}",
+        browse.max.x,
+        name.rect.max.x
+    );
+    let folder = nodes(&out, "Save to folder")
+        .into_iter()
+        .find(|n| n.value.as_deref().is_some_and(|v| v != "Save to folder"))
+        .unwrap();
+    assert!((folder.rect.min.x - name.rect.min.x).abs() < 0.01);
+    assert!((browse.min.x - folder.rect.max.x - 8.0).abs() < 1.0);
     assert!(has(&out, "Archives"), "the category");
     s.click(top(&out, "Download later").rect.center());
     s.until("the window closed", |out, _| !has(out, DETAILS));

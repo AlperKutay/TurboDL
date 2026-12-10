@@ -257,12 +257,20 @@ fn body(ui: &mut egui::Ui, form: &mut ConfirmForm) -> Option<ConfirmAction> {
 
     label(ui, "Save to folder");
     let mut browse = false;
+    // the input takes what the button leaves (one row high: the `horizontal` keeps the
+    // right-to-left layout from taking the window's height)
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let browse_width = 86.0;
-        let width = ui.available_width() - browse_width - 8.0;
-        input(ui, &mut form.dir, "", width, "Save to folder");
-        browse = button(ui, "Browse…", ButtonKind::Plain, !form.is_picking());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            browse = button(ui, "Browse…", ButtonKind::Plain, !form.is_picking());
+            input(
+                ui,
+                &mut form.dir,
+                "",
+                ui.available_width(),
+                "Save to folder",
+            );
+        });
     });
     ui.add_space(14.0);
 
