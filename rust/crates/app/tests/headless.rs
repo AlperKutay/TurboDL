@@ -350,8 +350,9 @@ async fn video_records_end_with_an_error_without_downloading() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut records = Vec::new();
     while Instant::now() < deadline {
-        let json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap_or_default();
+        // the app replaces state.json by rename, so a read can miss it for a moment
+        let text = std::fs::read_to_string(&state).unwrap_or_default();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
         records = json["downloads"].as_array().cloned().unwrap_or_default();
         if records.len() == 2 && records.iter().all(|r| r["status"] != "queued") {
             break;
