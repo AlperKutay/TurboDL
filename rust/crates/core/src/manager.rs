@@ -36,6 +36,11 @@ pub type CreateTask = Arc<dyn Fn(DownloadRecord) -> Arc<dyn TaskHandle> + Send +
 pub type NewId = Arc<dyn Fn() -> String + Send + Sync>;
 pub type FilesOf = Arc<dyn Fn(&DownloadRecord) -> Vec<PathBuf> + Send + Sync>;
 
+/// What the manager is built from.
+///
+/// `settings`, `create_task` and `new_id` are called with the manager's lock held: they must not
+/// call back into the manager, nor take a lock that a caller of the manager may hold while calling
+/// it. `files_of` is called without the lock.
 pub struct ManagerOptions {
     pub store: Arc<JsonStore<StateFile>>,
     pub settings: SettingsFn,
@@ -140,38 +145,35 @@ fn random_id() -> String {
     format!("{}-{random}", base36(ms))
 }
 
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "The download failed unexpectedly.".to_string())
-}
+/// The error a panicking task leaves on its record (the TS `describeError` fallback); the panic
+/// text itself stays out of the UI.
+const PANIC_ERROR: &str = "Unknown error.";
 
-fn backup(file: &Path) {
+/// Copies `file` to `<file>.bak`.
+fn backup(file: &Path) -> io::Result<()> {
     let mut bak = file.as_os_str().to_owned();
     bak.push(".bak");
-    // the backup is best effort
-    let _ = fs::copy(file, PathBuf::from(bak));
+    fs::copy(file, PathBuf::from(bak)).map(|_| ())
 }
 
 /// The downloads in `state.json`, read record by record: a record this build can't parse is
-/// skipped (and the file backed up to `.bak` once) instead of losing the whole list.
-fn load_records(file: &Path) -> Vec<DownloadRecord> {
-    let Ok(text) = fs::read_to_string(file) else {
-        return Vec::new();
+/// skipped (and the file backed up to `.bak` once) instead of losing the whole list. A file that
+/// can't be read or parsed is backed up and the list starts empty; the error is the failed backup,
+/// for a file the next save will replace without a copy.
+fn load_records(file: &Path) -> (Vec<DownloadRecord>, io::Result<()>) {
+    let text = match fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (Vec::new(), Ok(())),
+        // unreadable (locked, not UTF-8, ...): keep a copy before it gets overwritten
+        Err(_) => return (Vec::new(), backup(file)),
     };
     let Ok(Value::Object(state)) = serde_json::from_str::<Value>(&text) else {
-        backup(file);
-        return Vec::new();
+        return (Vec::new(), backup(file));
     };
     let downloads = match state.get("downloads") {
-        None | Some(Value::Null) => return Vec::new(),
+        None | Some(Value::Null) => return (Vec::new(), Ok(())),
         Some(Value::Array(list)) => list,
-        Some(_) => {
-            backup(file);
-            return Vec::new();
-        }
+        Some(_) => return (Vec::new(), backup(file)),
     };
     let mut skipped = false;
     let mut records: Vec<DownloadRecord> = Vec::with_capacity(downloads.len());
@@ -185,10 +187,8 @@ fn load_records(file: &Path) -> Vec<DownloadRecord> {
             Err(_) => skipped = true,
         }
     }
-    if skipped {
-        backup(file);
-    }
-    records
+    let saved = if skipped { backup(file) } else { Ok(()) };
+    (records, saved)
 }
 
 /// `ytdlp` without the stored browser cookies.
@@ -309,9 +309,9 @@ impl Inner {
         let manager = Arc::downgrade(self);
         let run_id = id.clone();
         let handle = tokio::spawn(async move {
-            let panicked = AssertUnwindSafe(run).catch_unwind().await.err();
+            let panicked = AssertUnwindSafe(run).catch_unwind().await.is_err();
             if let Some(inner) = Weak::upgrade(&manager) {
-                inner.on_task_done(&run_id, panicked.as_deref().map(panic_message));
+                inner.on_task_done(&run_id, panicked);
             }
         });
         let abort = handle.abort_handle();
@@ -319,15 +319,15 @@ impl Inner {
         st.running.insert(id, Running { task, done, abort });
     }
 
-    fn on_task_done(self: &Arc<Self>, id: &str, panicked: Option<String>) {
+    fn on_task_done(self: &Arc<Self>, id: &str, panicked: bool) {
         let mut st = self.lock();
         let Some(run) = st.running.remove(id) else {
             return;
         };
         let mut record = run.task.record();
-        if let Some(message) = panicked {
+        if panicked {
             record.status = DownloadStatus::Error;
-            record.error = Some(message);
+            record.error = Some(PANIC_ERROR.to_string());
         }
         if st.stopping && record.status == DownloadStatus::Paused {
             // paused by shutdown: start again with the app
@@ -356,6 +356,53 @@ impl Inner {
         }
     }
 
+    async fn remove(self: Arc<Self>, ids: Vec<String>, delete_files: bool) {
+        let mut removed = Vec::new();
+        for id in &ids {
+            let done = {
+                let mut st = self.lock();
+                if st.index(id).is_none() {
+                    continue;
+                }
+                st.removing.insert(id.clone());
+                st.running.get(id).map(|run| {
+                    run.task.pause();
+                    run.done.clone()
+                })
+            };
+            if let Some(done) = done {
+                done.await;
+            }
+            let record = {
+                let mut st = self.lock();
+                st.removing.remove(id);
+                st.dirty.remove(id);
+                st.running.remove(id);
+                let Some(i) = st.index(id) else {
+                    continue;
+                };
+                st.records.remove(i)
+            };
+            removed.push(id.clone());
+            if delete_files {
+                let files = match &self.opts.files_of {
+                    Some(files_of) => files_of(&record),
+                    None => default_files_of(&record),
+                };
+                for file in files {
+                    // a file already gone is fine
+                    let _ = tokio::fs::remove_file(file).await;
+                }
+            }
+        }
+        let mut st = self.lock();
+        if !removed.is_empty() {
+            self.emit(ManagerEvent::Removed(removed));
+            self.persist(&st);
+        }
+        self.pump(&mut st);
+    }
+
     fn flush_updates(&self) {
         let mut st = self.lock();
         let dirty = std::mem::take(&mut st.dirty);
@@ -377,8 +424,13 @@ impl Inner {
     }
 }
 
-/// Owns the download list. Dropping it without `shutdown` aborts the running downloads, like the
-/// app being killed; `shutdown` is the orderly way out.
+/// Owns the download list. Dropping it aborts the downloads still running, like the app
+/// exiting; `shutdown` first is the orderly way out.
+///
+/// Every method that changes the list (`init`, `add`, `pause`, `resume`, `remove`, `refresh_url`,
+/// `start_all`, `stop_all`, `poke`, `flush_updates`, `shutdown`) must run inside a tokio runtime:
+/// they save `state.json` (debounced) and spawn downloads. See `ManagerOptions` for what its
+/// closures may not do.
 pub struct DownloadManager {
     inner: Arc<Inner>,
 }
@@ -400,9 +452,11 @@ impl DownloadManager {
     }
 
     /// Loads `state.json` (interrupted downloads go back to the queue), starts the timer and the
-    /// queue. Must run inside a tokio runtime.
-    pub fn init(&self) {
-        let mut records = load_records(self.inner.opts.store.path());
+    /// queue. A state file that can't be read or parsed is copied to `state.json.bak` and the list
+    /// starts empty; the error says that copy failed too (the manager runs anyway, and its next
+    /// save replaces the file).
+    pub fn init(&self) -> io::Result<()> {
+        let (mut records, loaded) = load_records(self.inner.opts.store.path());
         for record in &mut records {
             if record.status == DownloadStatus::Downloading {
                 record.status = DownloadStatus::Queued;
@@ -427,6 +481,7 @@ impl DownloadManager {
             old.abort();
         }
         self.inner.pump(&mut st);
+        loaded
     }
 
     pub fn get(&self, id: &str) -> Option<DownloadRecord> {
@@ -540,52 +595,15 @@ impl DownloadManager {
     }
 
     /// Stops (and waits for) running downloads, drops the records and, with `delete_files`,
-    /// their files.
+    /// their files. Cancel-safe: the work runs in its own task, so dropping this future (e.g. a
+    /// client that disconnects) still finishes the removal.
     pub async fn remove(&self, ids: &[String], delete_files: bool) {
-        let mut removed = Vec::new();
-        for id in ids {
-            let done = {
-                let mut st = self.inner.lock();
-                if st.index(id).is_none() {
-                    continue;
-                }
-                st.removing.insert(id.clone());
-                st.running.get(id).map(|run| {
-                    run.task.pause();
-                    run.done.clone()
-                })
-            };
-            if let Some(done) = done {
-                done.await;
-            }
-            let record = {
-                let mut st = self.inner.lock();
-                st.removing.remove(id);
-                st.dirty.remove(id);
-                st.running.remove(id);
-                let Some(i) = st.index(id) else {
-                    continue;
-                };
-                st.records.remove(i)
-            };
-            removed.push(id.clone());
-            if delete_files {
-                let files = match &self.inner.opts.files_of {
-                    Some(files_of) => files_of(&record),
-                    None => default_files_of(&record),
-                };
-                for file in files {
-                    // a file already gone is fine
-                    let _ = tokio::fs::remove_file(file).await;
-                }
-            }
+        let work = tokio::spawn(self.inner.clone().remove(ids.to_vec(), delete_files));
+        if let Err(err) = work.await
+            && err.is_panic()
+        {
+            std::panic::resume_unwind(err.into_panic());
         }
-        let mut st = self.inner.lock();
-        if !removed.is_empty() {
-            self.inner.emit(ManagerEvent::Removed(removed));
-            self.inner.persist(&st);
-        }
-        self.inner.pump(&mut st);
     }
 
     /// Points a stopped download at a new address and queues it again.
@@ -643,7 +661,9 @@ impl DownloadManager {
     }
 
     /// Pauses every running download, waits for them (at most 3 s), saves them as queued so they
-    /// start again with the app, and writes `state.json` now.
+    /// start again with the app, and writes `state.json` now. A run still going after the wait
+    /// keeps running until it ends (its end is saved as `queued` too) or the manager is dropped,
+    /// which aborts it; bytes it wrote after the last save are downloaded again on the next start.
     pub async fn shutdown(&self) -> io::Result<()> {
         let runs: Vec<(String, Arc<dyn TaskHandle>, Done)> = {
             let mut st = self.inner.lock();
@@ -677,8 +697,9 @@ impl DownloadManager {
                 record.status = DownloadStatus::Queued;
             }
         }
-        drop(st);
+        // saved before the lock is released, so a run that ends later saves after this snapshot
         self.inner.opts.store.save(state);
+        drop(st);
         self.inner.opts.store.flush()
     }
 }

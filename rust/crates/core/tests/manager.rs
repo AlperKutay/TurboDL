@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,19 +32,34 @@ use turbodl_core::settings::Settings;
 use turbodl_core::store::JsonStore;
 use turbodl_testkit::{FileSpec, TestServer};
 
+/// How the next fake tasks behave.
+#[derive(Clone, Copy, Default)]
+struct Behaviour {
+    /// `pause` only takes note; the run goes on until `finish`.
+    slow_pause: bool,
+    /// The run panics when it is finished.
+    panics: bool,
+}
+
 struct FakeTask {
     record: Mutex<DownloadRecord>,
-    started: AtomicBool,
+    behaviour: Behaviour,
+    pause_requested: AtomicBool,
     finished: Notify,
 }
 
 impl FakeTask {
-    fn new(record: DownloadRecord) -> Self {
+    fn new(record: DownloadRecord, behaviour: Behaviour) -> Self {
         Self {
             record: Mutex::new(record),
-            started: AtomicBool::new(false),
+            behaviour,
+            pause_requested: AtomicBool::new(false),
             finished: Notify::new(),
         }
+    }
+
+    fn pause_requested(&self) -> bool {
+        self.pause_requested.load(Ordering::SeqCst)
     }
 
     fn finish(&self, status: DownloadStatus) {
@@ -82,13 +98,20 @@ impl TaskHandle for FakeTask {
     }
 
     fn pause(&self) {
-        self.finish(DownloadStatus::Paused);
+        self.pause_requested.store(true, Ordering::SeqCst);
+        if !self.behaviour.slow_pause {
+            self.finish(DownloadStatus::Paused);
+        }
     }
 
     fn start(self: Arc<Self>) -> BoxFuture<'static, ()> {
-        self.started.store(true, Ordering::SeqCst);
         self.record.lock().unwrap().status = DownloadStatus::Downloading;
-        Box::pin(async move { self.finished.notified().await })
+        Box::pin(async move {
+            self.finished.notified().await;
+            if self.behaviour.panics {
+                panic!("fake task panicked");
+            }
+        })
     }
 }
 
@@ -97,12 +120,19 @@ type Tasks = Arc<Mutex<Vec<Arc<FakeTask>>>>;
 struct Setup {
     manager: DownloadManager,
     tasks: Tasks,
+    behaviour: Arc<Mutex<Behaviour>>,
     store: Arc<JsonStore<StateFile>>,
     file: PathBuf,
     dir: TempDir,
+    /// What `init` returned.
+    loaded: io::Result<()>,
 }
 
 impl Setup {
+    fn behave(&self, behaviour: Behaviour) {
+        *self.behaviour.lock().unwrap() = behaviour;
+    }
+
     fn task(&self, i: usize) -> Arc<FakeTask> {
         self.tasks.lock().unwrap()[i].clone()
     }
@@ -150,7 +180,7 @@ fn setup(max_concurrent: u32) -> Setup {
     setup_with(max_concurrent, None)
 }
 
-fn setup_with(max_concurrent: u32, initial: Option<&str>) -> Setup {
+fn setup_with(max_concurrent: u32, initial: Option<&[u8]>) -> Setup {
     let dir = tempfile::Builder::new()
         .prefix("turbodl-mgr-")
         .tempdir()
@@ -161,14 +191,16 @@ fn setup_with(max_concurrent: u32, initial: Option<&str>) -> Setup {
     }
     let store = Arc::new(JsonStore::new(file.clone(), Duration::from_millis(10)));
     let tasks: Tasks = Arc::default();
+    let behaviour: Arc<Mutex<Behaviour>> = Arc::default();
     let counter = Arc::new(AtomicU32::new(0));
     let mut opts = ManagerOptions::new(
         store.clone(),
         Arc::new(move || settings(max_concurrent)),
         Arc::new({
             let tasks = tasks.clone();
+            let behaviour = behaviour.clone();
             move |record| {
-                let task = Arc::new(FakeTask::new(record));
+                let task = Arc::new(FakeTask::new(record, *behaviour.lock().unwrap()));
                 tasks.lock().unwrap().push(task.clone());
                 task as Arc<dyn TaskHandle>
             }
@@ -179,13 +211,15 @@ fn setup_with(max_concurrent: u32, initial: Option<&str>) -> Setup {
     }));
     opts.tick = Duration::from_secs(60);
     let manager = DownloadManager::new(opts);
-    manager.init();
+    let loaded = manager.init();
     Setup {
         manager,
         tasks,
+        behaviour,
         store,
         file,
         dir,
+        loaded,
     }
 }
 
@@ -311,7 +345,7 @@ async fn resumes_interrupted_downloads_on_start_up() {
         version: 1,
         downloads: vec![record("old", DownloadStatus::Downloading)],
     };
-    let s = setup_with(2, Some(&serde_json::to_string(&state).unwrap()));
+    let s = setup_with(2, Some(serde_json::to_string(&state).unwrap().as_bytes()));
     assert_eq!(s.task_count(), 1);
     assert_eq!(s.status("old"), Some(DownloadStatus::Downloading));
 }
@@ -507,7 +541,7 @@ async fn loads_state_record_by_record_and_backs_up_a_file_with_bad_records() {
     let mut bad = serde_json::to_value(record("bad", DownloadStatus::Paused)).unwrap();
     bad["status"] = json!("exploded");
     let text = serde_json::to_string(&json!({"version": 1, "downloads": [bad, good]})).unwrap();
-    let s = setup_with(2, Some(&text));
+    let s = setup_with(2, Some(text.as_bytes()));
     let list = s.manager.list();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].record.id, "good");
@@ -521,17 +555,155 @@ async fn a_good_state_file_is_not_backed_up() {
         version: 1,
         downloads: vec![record("p", DownloadStatus::Paused)],
     };
-    let s = setup_with(2, Some(&serde_json::to_string(&state).unwrap()));
+    let s = setup_with(2, Some(serde_json::to_string(&state).unwrap().as_bytes()));
     assert_eq!(s.manager.list().len(), 1);
     assert!(!s.dir.path().join("state.json.bak").exists());
 }
 
 #[tokio::test]
 async fn a_corrupt_state_file_is_backed_up_and_starts_empty() {
-    let s = setup_with(2, Some("{not json"));
+    let s = setup_with(2, Some(b"{not json"));
     assert!(s.manager.list().is_empty());
     let bak = s.dir.path().join("state.json.bak");
     assert_eq!(fs::read_to_string(bak).unwrap(), "{not json");
+}
+
+#[tokio::test]
+async fn an_unreadable_state_file_is_backed_up_and_starts_empty() {
+    let bytes = b"{\"version\":1,\"downloads\":[{\"id\":\"\xff\xfe\"}]}";
+    let s = setup_with(2, Some(bytes));
+    assert!(s.loaded.is_ok());
+    assert!(s.manager.list().is_empty());
+    assert_eq!(
+        fs::read(s.dir.path().join("state.json.bak")).unwrap(),
+        bytes
+    );
+}
+
+#[tokio::test]
+async fn init_reports_a_state_file_it_could_neither_read_nor_back_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("state.json");
+    // a directory can be neither read as text nor copied
+    fs::create_dir(&file).unwrap();
+    let store = Arc::new(JsonStore::new(file, Duration::from_millis(10)));
+    let manager = DownloadManager::new(ManagerOptions::new(
+        store,
+        Arc::new(|| settings(2)),
+        Arc::new(|record| {
+            Arc::new(FakeTask::new(record, Behaviour::default())) as Arc<dyn TaskHandle>
+        }),
+    ));
+    assert!(manager.init().is_err());
+    assert!(manager.list().is_empty());
+}
+
+#[tokio::test]
+async fn remove_waits_for_the_run_and_keeps_the_id_out_of_the_queue() {
+    let s = setup(2);
+    s.behave(Behaviour {
+        slow_pause: true,
+        ..Behaviour::default()
+    });
+    let tmp = s.dir.path().to_string_lossy().into_owned();
+    let id = s.manager.add(input_in("a.bin", &tmp), Mode::Now).id;
+    let temp = s.dir.path().join(format!("a.bin{TEMP_SUFFIX}"));
+    fs::write(&temp, "partial").unwrap();
+    let ids = vec![id.clone()];
+    let mut removal = Box::pin(s.manager.remove(&ids, true));
+    assert!(futures_util::poll!(&mut removal).is_pending());
+    until(|| s.task(0).pause_requested()).await;
+    // the run has not ended: nothing is deleted yet
+    assert!(s.manager.is_removing(&id));
+    assert!(temp.exists());
+    assert!(s.manager.get(&id).is_some());
+    s.manager.resume(&ids);
+    assert_eq!(s.task_count(), 1);
+
+    // The run ends queued (as if resumed meanwhile): the queue pumps as the run ends, and must
+    // not start the download that is being removed.
+    s.task(0).finish(DownloadStatus::Queued);
+    removal.await;
+    assert!(s.manager.get(&id).is_none());
+    assert!(!s.manager.is_removing(&id));
+    assert!(!temp.exists());
+    assert_eq!(s.task_count(), 1);
+}
+
+#[tokio::test]
+async fn a_dropped_remove_still_finishes_the_removal() {
+    let s = setup(2);
+    s.behave(Behaviour {
+        slow_pause: true,
+        ..Behaviour::default()
+    });
+    let id = s.manager.add(input("a"), Mode::Now).id;
+    let mut rx = s.manager.subscribe();
+    let ids = vec![id.clone()];
+    {
+        let mut removal = Box::pin(s.manager.remove(&ids, false));
+        assert!(futures_util::poll!(&mut removal).is_pending());
+        until(|| s.task(0).pause_requested()).await;
+        // dropped mid-await, like a request handler whose client disconnected
+    }
+    s.task(0).finish(DownloadStatus::Paused);
+    until(|| s.manager.get(&id).is_none() && !s.manager.is_removing(&id)).await;
+    let removed: Vec<Vec<String>> = drain(&mut rx)
+        .into_iter()
+        .filter_map(|e| match e {
+            ManagerEvent::Removed(ids) => Some(ids),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(removed, [ids]);
+    assert!(s.saved().downloads.is_empty());
+    assert_eq!(s.task_count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_3_s_for_a_run_that_ignores_pause_and_saves_it_queued() {
+    let s = setup(2);
+    s.behave(Behaviour {
+        slow_pause: true,
+        ..Behaviour::default()
+    });
+    let id = s.manager.add(input("a"), Mode::Now).id;
+    let started = tokio::time::Instant::now();
+    s.manager.shutdown().await.unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    assert!(s.task(0).pause_requested());
+    let saved: StateFile = serde_json::from_str(&fs::read_to_string(&s.file).unwrap()).unwrap();
+    assert_eq!(saved.downloads[0].id, id);
+    assert_eq!(saved.downloads[0].status, DownloadStatus::Queued);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_paused_by_shutdown_that_ends_late_is_saved_queued() {
+    let s = setup(2);
+    s.behave(Behaviour {
+        slow_pause: true,
+        ..Behaviour::default()
+    });
+    let id = s.manager.add(input("a"), Mode::Now).id;
+    s.manager.shutdown().await.unwrap();
+    s.task(0).finish(DownloadStatus::Paused);
+    until(|| s.ended(&id, DownloadStatus::Queued)).await;
+    assert_eq!(s.saved().downloads[0].status, DownloadStatus::Queued);
+}
+
+#[tokio::test]
+async fn a_panicking_task_ends_in_error() {
+    let s = setup(2);
+    s.behave(Behaviour {
+        panics: true,
+        ..Behaviour::default()
+    });
+    let id = s.manager.add(input("a"), Mode::Now).id;
+    s.task(0).finish(DownloadStatus::Completed);
+    until(|| s.ended(&id, DownloadStatus::Error)).await;
+    let record = s.manager.get(&id).unwrap();
+    assert_eq!(record.error.as_deref(), Some("Unknown error."));
+    assert_eq!(s.saved().downloads[0].status, DownloadStatus::Error);
 }
 
 // ---- Review Focus 2: the app is killed mid-download ----
@@ -622,7 +794,7 @@ fn restart_requeues_and_resumes_from_temp() {
     let rt1 = runtime();
     let id = rt1.block_on(async {
         let (manager, store) = http_manager(&state_file, Arc::new(AtomicU32::new(3)));
-        manager.init();
+        manager.init().unwrap();
         let id = manager.add(new, Mode::Now).id;
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -647,7 +819,7 @@ fn restart_requeues_and_resumes_from_temp() {
     rt2.block_on(async {
         let max = Arc::new(AtomicU32::new(0));
         let (manager, _store) = http_manager(&state_file, max.clone());
-        manager.init();
+        manager.init().unwrap();
         let rec = manager.get(&id).unwrap();
         assert_eq!(rec.status, DownloadStatus::Queued);
         assert!(!rec.segments.is_empty());
