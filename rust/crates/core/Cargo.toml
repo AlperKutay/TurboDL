@@ -11,7 +11,7 @@ serde_json.workspace = true
 regex.workspace = true
 url.workspace = true
 percent-encoding.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros"] }
 tokio-util.workspace = true
 reqwest.workspace = true
 

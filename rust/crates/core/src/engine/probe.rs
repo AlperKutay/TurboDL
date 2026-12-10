@@ -55,11 +55,15 @@ pub async fn probe_cancellable(
         EngineError::network("The server is not responding (timeout).", Some("ETIMEDOUT"))
     })??;
 
+    // Node reads header bytes as latin1; `parse_content_disposition` repairs the UTF-8 mojibake that
+    // produces, so decode byte-per-char instead of requiring ASCII.
     let header = |name| {
-        res.headers()
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
+        res.headers().get(name).map(|v| {
+            v.as_bytes()
+                .iter()
+                .map(|&b| char::from(b))
+                .collect::<String>()
+        })
     };
     let status = res.status().as_u16();
     let content_range = header(CONTENT_RANGE).unwrap_or_default();

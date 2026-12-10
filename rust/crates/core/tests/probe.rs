@@ -99,6 +99,20 @@ async fn uses_content_disposition_for_the_name() {
 }
 
 #[tokio::test]
+async fn reads_raw_utf8_content_disposition_like_node() {
+    let server = TestServer::start().await;
+    server.set_file(
+        "/raw",
+        FileSpec {
+            content_disposition: Some("attachment; filename=\"über.txt\"".into()),
+            ..FileSpec::new(vec![0u8; 10])
+        },
+    );
+    let info = probe_url(&server, "/raw").await.unwrap();
+    assert_eq!(info.filename.as_deref(), Some("über.txt"));
+}
+
+#[tokio::test]
 async fn follows_redirects() {
     let server = TestServer::start().await;
     server.set_file("/final/f.zip", FileSpec::new(vec![0u8; 10]));
@@ -110,6 +124,10 @@ async fn follows_redirects() {
         },
     );
     let info = probe_url(&server, "/go").await.unwrap();
+    let log = server.requests();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[1].path, "/final/f.zip");
+    assert_eq!(log[1].range.as_deref(), Some("bytes=0-0"));
     assert_eq!(info.final_url, server.url("/final/f.zip"));
     assert_eq!(info.filename.as_deref(), Some("f.zip"));
 }

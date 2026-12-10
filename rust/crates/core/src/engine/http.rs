@@ -208,6 +208,8 @@ impl HttpClient {
     /// GET `url`, following up to ten redirects (the Cookie header is dropped when the host changes).
     /// `range` is an inclusive byte range; `None` as its end means "to the end". Any status is
     /// returned as a response; only transport problems are errors. Cancelling returns `Aborted`.
+    /// Caller headers with an invalid name or value are silently skipped. The Cookie comparison
+    /// mirrors JS `URL.host`: host plus non-default port, so http -> https on the same host keeps it.
     pub async fn get(
         &self,
         url: &str,
@@ -271,10 +273,7 @@ impl HttpClient {
 }
 
 fn host_key(url: &Url) -> (Option<String>, Option<u16>) {
-    (
-        url.host_str().map(str::to_string),
-        url.port_or_known_default(),
-    )
+    (url.host_str().map(str::to_string), url.port())
 }
 
 fn build_headers(extra: &Headers, range: Option<(u64, Option<u64>)>) -> HeaderMap {

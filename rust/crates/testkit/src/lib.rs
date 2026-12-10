@@ -268,7 +268,7 @@ fn plain(status: u16) -> Response {
 }
 
 fn set_header(res: &mut Response, name: HeaderName, value: &str) {
-    if let Ok(v) = HeaderValue::from_str(value) {
+    if let Ok(v) = HeaderValue::from_bytes(value.as_bytes()) {
         res.headers_mut().insert(name, v);
     }
 }
