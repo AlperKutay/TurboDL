@@ -95,7 +95,7 @@ export function NewDownloadWindow({ pendingId }: { pendingId: string }) {
           Size: <strong>{item.size === null ? "Unknown" : formatBytes(item.size)}</strong>
         </span>
         <span>
-          Kategori: <strong>{CATEGORY_LABELS[item.category]}</strong>
+          Category: <strong>{CATEGORY_LABELS[item.category]}</strong>
         </span>
         <span>{item.resumable ? "Can be resumed" : "Cannot be resumed"}</span>
       </div>
