@@ -236,6 +236,9 @@ pub fn show(ctx: &egui::Context, form: &mut SettingsForm, version: &str) -> Show
         form,
         |ui, form| {
             let height = (ui.ctx().content_rect().height() - CHROME).max(120.0);
+            // a bar that shows there is more below, as `overflow-y: auto` does (egui's floating
+            // bars hide until hovered)
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
             ScrollArea::vertical()
                 .max_height(height)
                 .auto_shrink([false, true])

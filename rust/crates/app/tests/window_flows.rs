@@ -455,6 +455,17 @@ fn settings_save_the_draft_and_cancel_drops_it() {
         Some(before.base_dir.as_str())
     );
     assert!(has(&out, &format!("TurboDL {}", s.core.snapshot().version)));
+    // `.field-row`: the input fills what Browse… leaves, from under its label
+    let [label, field] = <[Node; 2]>::try_from(nodes(&out, FOLDER))
+        .unwrap_or_else(|_| panic!("the label and the input"));
+    assert!(
+        (field.rect.min.x - label.rect.min.x).abs() < 1.0,
+        "input at {} under a label at {}",
+        field.rect.min.x,
+        label.rect.min.x
+    );
+    let browse = top(&out, "Browse…").rect;
+    assert!((browse.min.x - field.rect.max.x - 8.0).abs() < 1.0);
     for hidden in [
         "Instagram",
         "Telegram",

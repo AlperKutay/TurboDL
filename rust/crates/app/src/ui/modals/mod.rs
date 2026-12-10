@@ -255,7 +255,8 @@ fn text_edit(
             edit.id(id)
                 .hint_text(hint)
                 .margin(Margin::symmetric(9, 7))
-                .desired_width(width - 18.0)
+                // the whole width, margin included (`width: 100%`)
+                .desired_width(width)
                 .text_color(p.text)
                 .show(ui)
                 .response
