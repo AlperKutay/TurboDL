@@ -15,7 +15,7 @@ pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) 
 
 const MAX_REDIRECTS: usize = 10;
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const TIMEOUT_MESSAGE: &str = "The server is not responding (timeout).";
+pub(crate) const TIMEOUT_MESSAGE: &str = "The server is not responding (timeout).";
 
 /// Request headers by name, as the caller wants them sent.
 pub type Headers = HashMap<String, String>;

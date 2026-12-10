@@ -14,8 +14,11 @@ percent-encoding.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 tokio-util.workspace = true
 reqwest.workspace = true
+futures-util.workspace = true
+bytes = "1"
 
 [dev-dependencies]
+sha2 = "0.10"
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "test-util"] }
 turbodl-testkit.workspace = true
