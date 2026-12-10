@@ -1,0 +1,13 @@
+[package]
+name = "turbodl-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "turbodl-app"
+path = "src/main.rs"
+
+[dependencies]
+turbodl-core.workspace = true
