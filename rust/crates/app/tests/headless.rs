@@ -175,7 +175,8 @@ async fn headless_download_via_bridge() {
     let payload: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
     server.set_file("/blob.bin", FileSpec::new(payload.clone()));
     let base = tempfile::tempdir().unwrap();
-    let data = data_dir_with_settings(base.path(), "");
+    // the headless app has no confirmation window to answer
+    let data = data_dir_with_settings(base.path(), r#", "confirmBeforeDownload": false"#);
     let app = App::start(data.path(), 0);
     let port = app.port.expect("the app prints its port");
 

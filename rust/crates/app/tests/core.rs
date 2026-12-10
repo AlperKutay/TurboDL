@@ -1,0 +1,964 @@
+//! `AppCore`, the controller behind the window: port of the matching cases of
+//! `apps/desktop/test/controller.test.ts`.
+//!
+//! Translated: "asks for confirmation, then queues with the chosen name and mode", "downloads
+//! straight away when confirmation is off", "declines links that cannot be fetched so Chrome keeps
+//! the download", "declines an intercepted download whose link only returns a web page, so Chrome
+//! keeps it", "reports a busy bridge port and recovers when the port changes", and the
+//! confirmation part of "offers a copied download link in the confirmation window, even when
+//! confirmation is off" (manual and clipboard sources always confirm).
+//!
+//! Deferred to Task 8 (clipboard watcher): "offers a copied download link in the confirmation
+//! window, even when confirmation is off" (the watcher part), "ignores copied text that is not a
+//! listed download link, pages and dead links", "ignores a link TurboDL itself copied, such as
+//! 'Copy link' on a finished download", "does not watch the clipboard when switched off".
+//!
+//! Skipped (not in this slice: media/yt-dlp, Instagram, extension install, Telegram, scheduler,
+//! CLI, jobs API): "opens the media dialog for a manually added web page", "turns a detected media
+//! file into an http download named after the page title", "sends an HLS item to yt-dlp when no
+//! quality of it could be read", "turns a chosen page quality into a stream download TurboDL
+//! fetches itself, without cookies", "lists qualities without the browser session when the video
+//! does not need it", "uses the browser session only when the video asks for a login, and keeps it
+//! for the download", "explains what to do when a video needs a login and no browser session came
+//! with it", "says so when even the browser session cannot open the video", "does not use the
+//! browser session for other failures", "keeps the browser cookies of a right-clicked link that
+//! turns out to be a page", "copies the extension to Documents", every case of `describe("own
+//! video engine")`, `describe("Instagram links")`, `describe("Instagram Saved")`,
+//! `describe("Instagram profiles")` (with "profile lists"), `describe("Instagram highlights")`,
+//! `describe("Instagram signed out, and a folder per account")` and `describe("Telegram")`.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+use turbodl_app::core::{
+    AppCore, AppPaths, BridgeStatus, CoreEvent, Opened, Opener, StartError, StartOptions,
+};
+use turbodl_app::pending::DownloadDecision;
+use turbodl_core::consts::EXTENSION_ORIGIN;
+use turbodl_core::manager::Mode;
+use turbodl_core::model::{
+    CaptureSource, Category, DownloadRequest, DownloadResponse, DownloadStatus,
+};
+use turbodl_testkit::{FileSpec, TestServer};
+
+/// Records what would have been opened instead of opening Explorer/Finder.
+#[derive(Default)]
+struct FakeOpener {
+    calls: Mutex<Vec<(&'static str, PathBuf)>>,
+}
+
+impl FakeOpener {
+    fn calls(&self) -> Vec<(&'static str, PathBuf)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl Opener for FakeOpener {
+    fn open(&self, path: &Path) -> Result<(), String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(("open", path.to_path_buf()));
+        Ok(())
+    }
+
+    fn reveal(&self, path: &Path) -> Result<(), String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(("reveal", path.to_path_buf()));
+        Ok(())
+    }
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+    core: Arc<AppCore>,
+    events: broadcast::Receiver<CoreEvent>,
+    opener: Arc<FakeOpener>,
+}
+
+impl Fixture {
+    fn data_dir(&self) -> PathBuf {
+        self.root.path().join("user")
+    }
+
+    fn dl(&self) -> PathBuf {
+        self.root.path().join("dl")
+    }
+
+    /// The next event `pick` accepts, within 10 s.
+    async fn event<T>(&mut self, mut pick: impl FnMut(CoreEvent) -> Option<T>) -> T {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match tokio::time::timeout_at(deadline, self.events.recv()).await {
+                Ok(Ok(event)) => {
+                    if let Some(found) = pick(event) {
+                        return found;
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(err)) => panic!("events ended: {err}"),
+                Err(_) => panic!("no matching event within 10 s"),
+            }
+        }
+    }
+
+    async fn pending_opened(&mut self) -> String {
+        self.event(|e| match e {
+            CoreEvent::PendingOpened(id) => Some(id),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Events received so far, without waiting.
+    fn drain(&mut self) -> Vec<CoreEvent> {
+        let mut out = Vec::new();
+        loop {
+            match self.events.try_recv() {
+                Ok(event) => out.push(event),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => return out,
+            }
+        }
+    }
+
+    async fn wait_status(&self, id: &str, status: DownloadStatus) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let now = self
+                .core
+                .snapshot()
+                .downloads
+                .into_iter()
+                .find(|d| d.record.id == id)
+                .map(|d| d.record.status);
+            if now == Some(status) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{id} is {now:?}, not {status:?}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+struct Start {
+    settings: Value,
+    /// `--port`; `Some(0)` (any free port) unless the settings name a port.
+    port: Option<u16>,
+    save_debounce: Duration,
+}
+
+impl Start {
+    fn new(settings: Value) -> Self {
+        let port = if settings.get("bridgePort").is_some() {
+            None
+        } else {
+            Some(0)
+        };
+        Start {
+            settings,
+            port,
+            save_debounce: Duration::from_millis(50),
+        }
+    }
+
+    async fn run(self) -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        self.run_in(root).await
+    }
+
+    async fn run_in(self, root: tempfile::TempDir) -> Fixture {
+        let data = root.path().join("user");
+        std::fs::create_dir_all(&data).unwrap();
+        let mut settings = json!({ "baseDir": root.path().join("dl").to_string_lossy() });
+        for (k, v) in self.settings.as_object().unwrap() {
+            settings[k] = v.clone();
+        }
+        std::fs::write(data.join("settings.json"), settings.to_string()).unwrap();
+        let opener = Arc::new(FakeOpener::default());
+        let core = AppCore::start(
+            AppPaths {
+                data_dir: data,
+                downloads_dir: root.path().join("Downloads"),
+            },
+            StartOptions {
+                port: self.port,
+                version: "0.0.1".to_string(),
+                opener: opener.clone(),
+                save_debounce: self.save_debounce,
+            },
+        )
+        .await
+        .unwrap_or_else(|err| panic!("start: {err}"));
+        let events = core.subscribe();
+        Fixture {
+            root,
+            core,
+            events,
+            opener,
+        }
+    }
+}
+
+async fn start(settings: Value) -> Fixture {
+    Start::new(settings).run().await
+}
+
+async fn server_with_zip() -> TestServer {
+    let server = TestServer::start().await;
+    server.set_file(
+        "/files/a.zip",
+        FileSpec {
+            content_type: Some("application/zip".into()),
+            ..FileSpec::new(vec![7u8; 2000])
+        },
+    );
+    server.set_file(
+        "/page",
+        FileSpec {
+            content_type: Some("text/html; charset=utf-8".into()),
+            ..FileSpec::new(b"<html></html>".to_vec())
+        },
+    );
+    server
+}
+
+fn request(url: String, source: CaptureSource) -> DownloadRequest {
+    DownloadRequest {
+        url,
+        referrer: None,
+        cookies: None,
+        user_agent: None,
+        filename: None,
+        file_size: None,
+        mime: None,
+        source,
+        cookie_jar: None,
+    }
+}
+
+fn decision(filename: &str, dir: &Path, mode: Mode) -> DownloadDecision {
+    DownloadDecision {
+        filename: filename.to_string(),
+        dir: dir.to_string_lossy().into_owned(),
+        mode,
+    }
+}
+
+fn path_of(dir: &Path) -> String {
+    dir.to_string_lossy().into_owned()
+}
+
+async fn ping(port: u16) -> Option<u16> {
+    let res = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("http://127.0.0.1:{port}/v1/ping"))
+        .header("Origin", EXTENSION_ORIGIN)
+        .send()
+        .await
+        .ok()?;
+    Some(res.status().as_u16())
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asks_for_confirmation_then_queues_with_the_chosen_name_and_mode() {
+    let server = server_with_zip().await;
+    let mut f = start(json!({})).await;
+    let res = f
+        .core
+        .handle_download_request(DownloadRequest {
+            cookies: Some("s=1".into()),
+            referrer: Some("https://site.example/".into()),
+            ..request(server.url("/files/a.zip"), CaptureSource::Intercept)
+        })
+        .await;
+    assert_eq!(res, DownloadResponse::accepted());
+    let id = f.pending_opened().await;
+    let pending = f.core.get_pending(&id).expect("pending");
+    assert_eq!(pending.pending_id, id);
+    assert_eq!(pending.source, CaptureSource::Intercept);
+    assert_eq!(pending.item.filename, "a.zip");
+    assert_eq!(pending.item.category, Category::Archives);
+    assert_eq!(pending.item.size, Some(2000));
+    assert_eq!(pending.item.dir, path_of(&f.dl().join("Archives")));
+    assert_eq!(pending.item.headers.len(), 2);
+    assert_eq!(pending.item.headers["Cookie"], "s=1");
+    assert_eq!(pending.item.headers["Referer"], "https://site.example/");
+    assert!(f.core.snapshot().downloads.is_empty(), "nothing added yet");
+
+    let x = f.root.path().join("x");
+    assert_eq!(
+        f.core
+            .confirm_download(&id, decision("b.zip", &x, Mode::Later)),
+        Ok(())
+    );
+    let downloads = f.core.snapshot().downloads;
+    assert_eq!(downloads.len(), 1);
+    assert_eq!(downloads[0].record.filename, "b.zip");
+    assert_eq!(downloads[0].record.status, DownloadStatus::Scheduled);
+    assert_eq!(downloads[0].record.dir, path_of(&x));
+    assert!(f.core.get_pending(&id).is_none());
+    // the same confirmation can't add it twice
+    assert_eq!(
+        f.core
+            .confirm_download(&id, decision("b.zip", &x, Mode::Later)),
+        Err("This download no longer exists.".to_string())
+    );
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn confirm_now_downloads_into_the_chosen_folder_with_the_categorys_name() {
+    let server = server_with_zip().await;
+    let mut f = start(json!({})).await;
+    f.core
+        .handle_download_request(request(
+            server.url("/files/a.zip"),
+            CaptureSource::Intercept,
+        ))
+        .await;
+    let id = f.pending_opened().await;
+    // a blank folder keeps the proposed one; a name with no category keeps the item's category
+    f.core
+        .confirm_download(
+            &id,
+            DownloadDecision {
+                filename: "renamed".into(),
+                dir: "   ".into(),
+                mode: Mode::Now,
+            },
+        )
+        .unwrap();
+    let record = f.core.snapshot().downloads[0].record.clone();
+    assert_eq!(record.category, Category::Archives);
+    assert_eq!(record.dir, path_of(&f.dl().join("Archives")));
+    f.wait_status(&record.id, DownloadStatus::Completed).await;
+    assert_eq!(
+        std::fs::read(f.dl().join("Archives").join("renamed"))
+            .unwrap()
+            .len(),
+        2000
+    );
+
+    // a name that says another category wins
+    f.core
+        .handle_download_request(request(
+            server.url("/files/a.zip"),
+            CaptureSource::Intercept,
+        ))
+        .await;
+    let id = f.pending_opened().await;
+    let y = f.root.path().join("y");
+    f.core
+        .confirm_download(&id, decision("clip.mp4", &y, Mode::Later))
+        .unwrap();
+    let clip = f
+        .core
+        .snapshot()
+        .downloads
+        .into_iter()
+        .find(|d| d.record.filename == "clip.mp4")
+        .unwrap();
+    assert_eq!(clip.record.category, Category::Video);
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_straight_away_when_confirmation_is_off() {
+    let server = server_with_zip().await;
+    let mut f = start(json!({ "confirmBeforeDownload": false })).await;
+    let res = f
+        .core
+        .handle_download_request(request(
+            server.url("/files/a.zip"),
+            CaptureSource::Intercept,
+        ))
+        .await;
+    assert_eq!(res, DownloadResponse::accepted());
+    let id = f.core.snapshot().downloads[0].record.id.clone();
+    // the UI hears of the completion
+    let done = f
+        .event(|e| match e {
+            CoreEvent::Completed(view) => Some(view),
+            _ => None,
+        })
+        .await;
+    assert_eq!(done.record.id, id);
+    assert!(done.record.headers.is_empty(), "a view carries no headers");
+    assert_eq!(
+        std::fs::read(f.dl().join("Archives").join("a.zip"))
+            .unwrap()
+            .len(),
+        2000
+    );
+    assert!(
+        !f.drain()
+            .iter()
+            .any(|e| matches!(e, CoreEvent::PendingOpened(_))),
+        "no confirmation window"
+    );
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_and_clipboard_links_always_ask_even_when_confirmation_is_off() {
+    let server = server_with_zip().await;
+    let mut f = start(json!({ "confirmBeforeDownload": false })).await;
+    for source in [CaptureSource::Manual, CaptureSource::Clipboard] {
+        let res = f
+            .core
+            .handle_download_request(request(server.url("/files/a.zip"), source))
+            .await;
+        assert_eq!(res, DownloadResponse::accepted());
+        let id = f.pending_opened().await;
+        assert_eq!(f.core.get_pending(&id).unwrap().source, source);
+    }
+    assert!(f.core.snapshot().downloads.is_empty());
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_drops_the_pending_download() {
+    let server = server_with_zip().await;
+    let mut f = start(json!({})).await;
+    f.core.add_url(server.url("/files/a.zip")).await.unwrap();
+    let id = f.pending_opened().await;
+    f.core.cancel_pending(&id);
+    assert!(f.core.get_pending(&id).is_none());
+    assert_eq!(
+        f.core
+            .confirm_download(&id, decision("a.zip", &f.root.path().join("x"), Mode::Now)),
+        Err("This download no longer exists.".to_string())
+    );
+    assert!(f.core.snapshot().downloads.is_empty());
+    // cancelling twice is harmless
+    f.core.cancel_pending(&id);
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn declines_links_that_cannot_be_fetched_so_chrome_keeps_the_download() {
+    let server = server_with_zip().await;
+    let f = start(json!({})).await;
+    let res = f
+        .core
+        .handle_download_request(request(server.url("/nope.zip"), CaptureSource::Intercept))
+        .await;
+    let DownloadResponse::Rejected { reason } = res else {
+        panic!("accepted a 404");
+    };
+    assert!(reason.contains("404"), "{reason}");
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn declines_an_intercepted_download_whose_link_only_returns_a_web_page() {
+    let server = server_with_zip().await;
+    let mut f = start(json!({})).await;
+    let res = f
+        .core
+        .handle_download_request(request(server.url("/page"), CaptureSource::Intercept))
+        .await;
+    assert_eq!(
+        res,
+        DownloadResponse::rejected("This address returns a web page instead of a file.")
+    );
+    assert!(
+        !f.drain()
+            .iter()
+            .any(|e| matches!(e, CoreEvent::PendingOpened(_))),
+        "no confirmation window"
+    );
+    assert!(f.core.snapshot().downloads.is_empty());
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn add_url_checks_the_address_and_always_asks() {
+    let server = server_with_zip().await;
+    let mut f = start(json!({ "confirmBeforeDownload": false })).await;
+    let invalid = Err("Enter a valid http(s) address.".to_string());
+    assert_eq!(f.core.add_url("ftp://host/a.zip".into()).await, invalid);
+    assert_eq!(f.core.add_url("   ".into()).await, invalid);
+    assert_eq!(f.core.add_url("example.com/a.zip".into()).await, invalid);
+    // a refused link answers why
+    let err = f.core.add_url(server.url("/nope.zip")).await.unwrap_err();
+    assert!(err.contains("404"), "{err}");
+    // trimmed, any case of the scheme
+    let url = server.url("/files/a.zip").replacen("http://", "HTTP://", 1);
+    assert_eq!(f.core.add_url(format!("  {url}\n")).await, Ok(()));
+    let id = f.pending_opened().await;
+    let pending = f.core.get_pending(&id).unwrap();
+    assert_eq!(pending.source, CaptureSource::Manual);
+    assert_eq!(pending.item.url, url);
+    assert!(f.core.snapshot().downloads.is_empty());
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refresh_url_points_a_stopped_download_at_a_new_link() {
+    let server = server_with_zip().await;
+    server.set_file("/files/b.zip", FileSpec::new(vec![1u8; 500]));
+    let mut f = start(json!({})).await;
+    let invalid = Err("Enter a valid http(s) address.".to_string());
+    let cannot = Err("This download's link cannot be changed right now.".to_string());
+    assert_eq!(f.core.refresh_url("missing", &server.url("/x")), cannot);
+
+    f.core.add_url(server.url("/files/a.zip")).await.unwrap();
+    let pending = f.pending_opened().await;
+    f.core
+        .confirm_download(&pending, decision("a.zip", &f.dl(), Mode::Later))
+        .unwrap();
+    let id = f.core.snapshot().downloads[0].record.id.clone();
+    assert_eq!(f.core.refresh_url(&id, "not a link"), invalid);
+    let fresh = server.url("/files/b.zip");
+    assert_eq!(f.core.refresh_url(&id, &format!(" {fresh} ")), Ok(()));
+    f.wait_status(&id, DownloadStatus::Completed).await;
+    let record = f.core.snapshot().downloads[0].record.clone();
+    assert_eq!(record.url, fresh);
+    assert_eq!(std::fs::read(f.dl().join("a.zip")).unwrap().len(), 500);
+    // a finished download keeps its link
+    assert_eq!(f.core.refresh_url(&id, &fresh), cannot);
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn knows_links_that_wait_for_confirmation_or_are_unfinished() {
+    let server = server_with_zip().await;
+    server.set_file("/files/b.zip", FileSpec::new(vec![1u8; 500]));
+    let mut f = start(json!({})).await;
+    let a = server.url("/files/a.zip");
+    let b = server.url("/files/b.zip");
+    assert!(!f.core.is_known_url(&a));
+    f.core.add_url(a.clone()).await.unwrap();
+    let pending = f.pending_opened().await;
+    assert!(f.core.is_known_url(&a), "waiting for confirmation");
+    f.core
+        .confirm_download(&pending, decision("a.zip", &f.dl(), Mode::Later))
+        .unwrap();
+    assert!(f.core.is_known_url(&a), "scheduled");
+
+    f.core.add_url(b.clone()).await.unwrap();
+    let pending = f.pending_opened().await;
+    f.core
+        .confirm_download(&pending, decision("b.zip", &f.dl(), Mode::Now))
+        .unwrap();
+    let id = f
+        .core
+        .snapshot()
+        .downloads
+        .into_iter()
+        .find(|d| d.record.url == b)
+        .unwrap()
+        .record
+        .id;
+    f.wait_status(&id, DownloadStatus::Completed).await;
+    assert!(
+        !f.core.is_known_url(&b),
+        "a completed download may come again"
+    );
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_a_busy_bridge_port_and_recovers_when_the_port_changes() {
+    let blocker = TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy = blocker.local_addr().unwrap().port();
+    let mut f = start(json!({ "bridgePort": busy })).await;
+    assert_eq!(
+        f.core.snapshot().bridge,
+        BridgeStatus {
+            ok: false,
+            port: busy,
+            error: Some(format!(
+                "Port {busy} is used by another program. Choose another port in Settings."
+            )),
+        }
+    );
+    let next = free_port();
+    let settings = f.core.update_settings(json!({ "bridgePort": next })).await;
+    assert_eq!(settings.bridge_port, next);
+    let ok = BridgeStatus {
+        ok: true,
+        port: next,
+        error: None,
+    };
+    assert_eq!(f.core.snapshot().bridge, ok);
+    assert_eq!(ping(next).await, Some(200));
+    let events = f.drain();
+    assert!(events.contains(&CoreEvent::Bridge(ok)), "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, CoreEvent::Settings(s) if s.bridge_port == next)),
+        "{events:?}"
+    );
+
+    // and back onto a busy port: the old one is let go, the banner comes back
+    f.core.update_settings(json!({ "bridgePort": busy })).await;
+    assert!(!f.core.snapshot().bridge.ok);
+    assert_eq!(ping(next).await, None, "the old port is closed");
+    drop(blocker);
+    f.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_port_change_rebinds_the_bridge() {
+    let mut f = start(json!({ "bridgePort": free_port() })).await;
+    let first = f.core.snapshot().bridge.port;
+    assert_eq!(ping(first).await, Some(200));
+    let next = free_port();
+    f.core.update_settings(json!({ "bridgePort": next })).await;
+    assert_eq!(ping(next).await, Some(200));
+    assert_eq!(ping(first).await, None);
+    // other changes leave the bridge alone
+    f.drain();
+    f.core
+        .update_settings(json!({ "notifyOnComplete": false }))
+        .await;
+    assert!(
+        !f.drain().iter().any(|e| matches!(e, CoreEvent::Bridge(_))),
+        "no rebind"
+    );
+    assert_eq!(ping(next).await, Some(200));
+    f.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_are_saved_normalized_and_max_concurrent_takes_effect_at_once() {
+    let server = TestServer::start().await;
+    for name in ["/one.bin", "/two.bin"] {
+        server.set_file(
+            name,
+            FileSpec {
+                throttle_bytes_per_sec: Some(20_000),
+                ..FileSpec::new(vec![3u8; 2_000_000])
+            },
+        );
+    }
+    let f = start(json!({ "confirmBeforeDownload": false, "maxConcurrent": 1 })).await;
+    for name in ["/one.bin", "/two.bin"] {
+        f.core
+            .handle_download_request(request(server.url(name), CaptureSource::Intercept))
+            .await;
+    }
+    let ids: Vec<String> = f
+        .core
+        .snapshot()
+        .downloads
+        .iter()
+        .map(|d| d.record.id.clone())
+        .collect();
+    f.wait_status(&ids[0], DownloadStatus::Downloading).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        f.core.snapshot().downloads[1].record.status,
+        DownloadStatus::Queued,
+        "one at a time"
+    );
+
+    // an out-of-range value is normalized, the rest of the patch applies
+    let settings = f
+        .core
+        .update_settings(json!({ "maxConcurrent": 2, "maxConnections": 999 }))
+        .await;
+    assert_eq!(settings.max_concurrent, 2);
+    assert_eq!(settings.max_connections, 16);
+    f.wait_status(&ids[1], DownloadStatus::Downloading).await;
+    assert_eq!(f.core.snapshot().settings, settings);
+
+    // settings.json holds the whole normalized settings
+    let file = f.data_dir().join("settings.json");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let saved = loop {
+        let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        if saved["maxConcurrent"] == 2 || Instant::now() > deadline {
+            break saved;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(saved, serde_json::to_value(&settings).unwrap());
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_base_dir_applies_to_new_downloads_only() {
+    let server = server_with_zip().await;
+    let mut f = start(json!({})).await;
+    f.core.add_url(server.url("/files/a.zip")).await.unwrap();
+    let before = f.pending_opened().await;
+    let other = f.root.path().join("other");
+    f.core
+        .update_settings(json!({ "baseDir": path_of(&other) }))
+        .await;
+    // the open confirmation keeps the folder it showed
+    assert_eq!(
+        f.core.get_pending(&before).unwrap().item.dir,
+        path_of(&f.dl().join("Archives"))
+    );
+    f.core.add_url(server.url("/files/a.zip")).await.unwrap();
+    let after = f.pending_opened().await;
+    assert_eq!(
+        f.core.get_pending(&after).unwrap().item.dir,
+        path_of(&other.join("Archives"))
+    );
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_and_show_in_folder_like_the_electron_app() {
+    let server = server_with_zip().await;
+    let mut f = start(json!({})).await;
+    assert_eq!(f.core.open_file("missing").await, Ok(Opened::Nothing));
+    assert_eq!(f.core.show_in_folder("missing").await, Ok(Opened::Nothing));
+
+    // an unfinished download: no file to open; its folder opens once it exists
+    f.core.add_url(server.url("/files/a.zip")).await.unwrap();
+    let pending = f.pending_opened().await;
+    let later_dir = f.root.path().join("later");
+    f.core
+        .confirm_download(&pending, decision("a.zip", &later_dir, Mode::Later))
+        .unwrap();
+    let later = f.core.snapshot().downloads[0].record.id.clone();
+    assert_eq!(f.core.open_file(&later).await, Ok(Opened::Nothing));
+    assert_eq!(f.core.show_in_folder(&later).await, Ok(Opened::Nothing));
+    std::fs::create_dir_all(&later_dir).unwrap();
+    assert_eq!(f.core.show_in_folder(&later).await, Ok(Opened::Folder));
+
+    // a finished one: open the file, select it in its folder
+    f.core.add_url(server.url("/files/a.zip")).await.unwrap();
+    let pending = f.pending_opened().await;
+    f.core
+        .confirm_download(&pending, decision("done.zip", &f.dl(), Mode::Now))
+        .unwrap();
+    let done = f
+        .core
+        .snapshot()
+        .downloads
+        .into_iter()
+        .find(|d| d.record.filename == "done.zip")
+        .unwrap()
+        .record
+        .id;
+    f.wait_status(&done, DownloadStatus::Completed).await;
+    let file = f.dl().join("done.zip");
+    assert_eq!(f.core.open_file(&done).await, Ok(Opened::File));
+    assert_eq!(f.core.show_in_folder(&done).await, Ok(Opened::File));
+
+    // moved or deleted: nothing to open, its folder instead of the file
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(f.core.open_file(&done).await, Ok(Opened::Nothing));
+    assert_eq!(f.core.show_in_folder(&done).await, Ok(Opened::Folder));
+
+    assert_eq!(
+        f.opener.calls(),
+        vec![
+            ("open", later_dir.clone()),
+            ("open", file.clone()),
+            ("reveal", file.clone()),
+            ("open", f.dl()),
+        ]
+    );
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
+/// A server that answers each request only once `release` gets a message.
+fn slow_server() -> (String, mpsc::Sender<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/slow.zip",
+        listener.local_addr().unwrap().port()
+    );
+    let (release, wait) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+        }
+        if wait.recv().is_err() {
+            return;
+        }
+        let _ = stream.write_all(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/zip\r\n\
+              Content-Range: bytes 0-0/2000\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+        );
+    });
+    (url, release)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_do_not_block_the_caller() {
+    let server = TestServer::start().await;
+    server.set_file(
+        "/big.bin",
+        FileSpec {
+            throttle_bytes_per_sec: Some(50_000),
+            ..FileSpec::new(vec![5u8; 2_000_000])
+        },
+    );
+    let mut f = start(json!({})).await;
+    f.core.add_url(server.url("/big.bin")).await.unwrap();
+    let pending = f.pending_opened().await;
+    let dir = f.dl();
+
+    let (slow_url, release) = slow_server();
+    let core = f.core.clone();
+    // the UI thread: no tokio runtime on it
+    let ui = std::thread::spawn(move || {
+        let started = Instant::now();
+        let mut reply = core.spawn(move |c| async move { c.add_url(slow_url).await });
+        let spawned = started.elapsed();
+        // plain commands neither block nor panic without a runtime; each one runs after the
+        // previous save was written, so each schedules a save of its own
+        let mut slowest = Duration::ZERO;
+        let mut timed = |command: &dyn Fn()| {
+            let started = Instant::now();
+            command();
+            slowest = slowest.max(started.elapsed());
+            std::thread::sleep(Duration::from_millis(150));
+        };
+        timed(&|| {
+            core.confirm_download(&pending, decision("big.bin", &dir, Mode::Now))
+                .unwrap()
+        });
+        let id = core.snapshot().downloads[0].record.id.clone();
+        timed(&|| core.stop_all());
+        timed(&|| core.start_all());
+        timed(&|| core.pause(vec![id.clone()]));
+        timed(&|| core.resume(vec![id.clone()]));
+        let early = reply.try_take();
+        release.send(()).unwrap();
+        (spawned, slowest, early, reply.wait())
+    });
+    let (spawned, slowest, early, result) = tokio::task::spawn_blocking(move || ui.join().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        spawned < Duration::from_millis(50),
+        "spawn took {spawned:?}"
+    );
+    assert!(
+        slowest < Duration::from_millis(100),
+        "a command took {slowest:?}"
+    );
+    assert_eq!(early, None, "the probe was still waiting on the server");
+    assert_eq!(result, Some(Ok(())));
+    let pending = f.pending_opened().await;
+    assert_eq!(
+        f.core.get_pending(&pending).unwrap().item.filename,
+        "slow.zip"
+    );
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quit_flushes_state() {
+    let server = server_with_zip().await;
+    let root = tempfile::tempdir().unwrap();
+    let mut start = Start::new(json!({}));
+    // nothing is written by the timer during this test: only the shutdown's flush
+    start.save_debounce = Duration::from_secs(600);
+    let mut f = start.run_in(root).await;
+    f.core.add_url(server.url("/files/a.zip")).await.unwrap();
+    let pending = f.pending_opened().await;
+    f.core
+        .confirm_download(&pending, decision("a.zip", &f.dl(), Mode::Later))
+        .unwrap();
+    f.core.update_settings(json!({ "maxConcurrent": 7 })).await;
+    let port = f.core.snapshot().bridge.port;
+    assert_eq!(ping(port).await, Some(200));
+    let state = f.data_dir().join("state.json");
+    assert!(!state.exists(), "not written before the quit");
+
+    f.core.shutdown().await.unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    assert_eq!(saved["downloads"][0]["filename"], "a.zip");
+    assert_eq!(saved["downloads"][0]["status"], "scheduled");
+    let settings: Value =
+        serde_json::from_slice(&std::fs::read(f.data_dir().join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(settings["maxConcurrent"], 7);
+    assert_eq!(ping(port).await, None, "the bridge is closed");
+
+    // the data folder is free again for the next start, which finds the download
+    let Fixture { root, core, .. } = f;
+    let again = Start::new(json!({})).run_in(root).await;
+    assert_eq!(again.core.snapshot().downloads.len(), 1);
+    again.core.shutdown().await.unwrap();
+    drop(core);
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_core_per_data_folder() {
+    let f = start(json!({})).await;
+    let second = AppCore::start(
+        AppPaths {
+            data_dir: f.data_dir(),
+            downloads_dir: f.root.path().join("Downloads"),
+        },
+        StartOptions {
+            port: Some(0),
+            ..StartOptions::default()
+        },
+    )
+    .await;
+    let Err(err) = second else {
+        panic!("a second core started");
+    };
+    assert!(matches!(err, StartError::AlreadyRunning), "{err}");
+    assert_eq!(
+        err.to_string(),
+        "TurboDL is already running with this data folder."
+    );
+    f.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_snapshot_carries_the_version_and_the_bound_port() {
+    let f = start(json!({})).await;
+    let snapshot = f.core.snapshot();
+    assert_eq!(snapshot.version, "0.0.1");
+    assert!(snapshot.bridge.ok);
+    assert_ne!(snapshot.bridge.port, 0);
+    assert_eq!(ping(snapshot.bridge.port).await, Some(200));
+    f.core.shutdown().await.unwrap();
+}

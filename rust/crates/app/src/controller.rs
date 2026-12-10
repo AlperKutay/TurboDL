@@ -1,63 +1,37 @@
-//! The app's brain: answers the extension's requests (port of `handleDownloadRequest` in
-//! `controller.ts`, without Instagram, video downloads or pending windows).
+//! The extension bridge's handlers: a thin adapter over `AppCore`, plus the helpers that turn an
+//! extension request into a download (port of the request half of `controller.ts`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Weak;
 
 use async_trait::async_trait;
 use turbodl_core::bridge::BridgeHandlers;
-use turbodl_core::categories::categorize;
 use turbodl_core::consts::EXTENSION_ORIGIN;
-use turbodl_core::engine::http::HttpClient;
-use turbodl_core::engine::probe::probe;
-use turbodl_core::filename::sanitize_filename;
-use turbodl_core::manager::{DownloadManager, Mode};
 use turbodl_core::model::{
-    BridgeConfig, Category, DownloadKind, DownloadRequest, DownloadResponse, MediaRequest,
-    NewDownload,
+    BridgeConfig, Category, DownloadRequest, DownloadResponse, MediaRequest,
 };
-use turbodl_core::settings::Settings;
 
+use crate::core::AppCore;
 use crate::tasks::VIDEO_NOT_SUPPORTED;
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-
-pub type SharedSettings = Arc<Mutex<Settings>>;
-
-pub struct Controller {
-    manager: Arc<DownloadManager>,
-    settings: SharedSettings,
-    client: HttpClient,
+/// What the bridge calls. Holds the core weakly: the core owns the bridge.
+pub struct BridgeAdapter {
+    core: Weak<AppCore>,
     version: String,
 }
 
-impl Controller {
-    pub fn new(
-        manager: Arc<DownloadManager>,
-        settings: SharedSettings,
-        client: HttpClient,
-        version: &str,
-    ) -> Self {
+impl BridgeAdapter {
+    pub fn new(core: Weak<AppCore>, version: &str) -> Self {
         Self {
-            manager,
-            settings,
-            client,
+            core,
             version: version.to_string(),
         }
-    }
-
-    fn settings(&self) -> Settings {
-        self.settings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
     }
 }
 
 /// Instagram's own pages (not its CDN).
-fn is_instagram_page(url: &str) -> bool {
+pub fn is_instagram_page(url: &str) -> bool {
     url::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_lowercase))
@@ -97,7 +71,7 @@ pub fn category_dir(base_dir: &str, category: Category) -> String {
 }
 
 #[async_trait]
-impl BridgeHandlers for Controller {
+impl BridgeHandlers for BridgeAdapter {
     fn version(&self) -> String {
         self.version.clone()
     }
@@ -107,60 +81,22 @@ impl BridgeHandlers for Controller {
     }
 
     fn config(&self) -> BridgeConfig {
-        let s = self.settings();
-        BridgeConfig {
-            capture_enabled: s.capture_enabled,
-            capture_extensions: s.capture_extensions,
-            min_capture_size: s.min_capture_size,
+        match self.core.upgrade() {
+            Some(core) => core.bridge_config(),
+            // the app is going away: capture nothing
+            None => BridgeConfig {
+                capture_enabled: false,
+                capture_extensions: Vec::new(),
+                min_capture_size: 0,
+            },
         }
     }
 
     async fn on_download(&self, req: DownloadRequest) -> DownloadResponse {
-        if is_instagram_page(&req.url) {
-            return DownloadResponse::rejected("Instagram is not supported in this build yet.");
+        match self.core.upgrade() {
+            Some(core) => core.handle_download_request(req).await,
+            None => DownloadResponse::rejected("TurboDL is closing."),
         }
-        let headers = build_headers(
-            req.cookies.as_deref(),
-            req.referrer.as_deref(),
-            req.user_agent.as_deref(),
-        );
-        let probe_headers: HashMap<String, String> = headers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let info = match probe(&self.client, &req.url, &probe_headers, PROBE_TIMEOUT).await {
-            Ok(info) => info,
-            Err(err) => return DownloadResponse::rejected(err.describe()),
-        };
-        if info.mime.as_deref() == Some("text/html") {
-            return DownloadResponse::rejected(
-                "This address returns a web page instead of a file.",
-            );
-        }
-        let name = req
-            .filename
-            .as_deref()
-            .filter(|n| !n.is_empty())
-            .or(info.filename.as_deref().filter(|n| !n.is_empty()))
-            .unwrap_or("download");
-        let filename = sanitize_filename(name);
-        let category = categorize(&filename, info.mime.as_deref().or(req.mime.as_deref()));
-        let item = NewDownload {
-            kind: DownloadKind::Http,
-            url: req.url,
-            page_url: None,
-            filename,
-            dir: category_dir(&self.settings().base_dir, category),
-            category,
-            size: info.size,
-            resumable: info.resumable,
-            headers,
-            ytdlp: None,
-            stream: None,
-        };
-        // no confirmation window yet: every accepted request starts
-        self.manager.add(item, Mode::Now);
-        DownloadResponse::accepted()
     }
 
     async fn on_media(&self, _req: MediaRequest) -> Result<(), String> {
