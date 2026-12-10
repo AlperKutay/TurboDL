@@ -108,6 +108,7 @@ fn tool_button(
         Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(size, sense);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     if ui.is_rect_visible(rect) {
         if enabled && response.hovered() {
             ui.painter()

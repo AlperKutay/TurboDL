@@ -182,3 +182,38 @@ pub fn install(ctx: &egui::Context) {
     ctx.options_mut(|options| options.fallback_theme = Theme::Light);
     ctx.set_theme(ThemePreference::System);
 }
+
+/// Texels of the accent gradient's texture.
+const GRADIENT_TEXELS: usize = 64;
+
+/// `linear-gradient(90deg, --accent, --accent-2)` across `rect`, at `opacity` (the progress fill
+/// and the segment bar): a texture per theme, mixed in sRGB as CSS does, made on first use.
+pub fn paint_gradient(ui: &egui::Ui, rect: egui::Rect, radius: CornerRadius, opacity: f32) {
+    let dark = ui.visuals().dark_mode;
+    let id = egui::Id::unique(("turbodl-accent-gradient", dark));
+    let ctx = ui.ctx();
+    let texture = match ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        Some(texture) => texture,
+        None => {
+            let p = palette(dark);
+            let last = (GRADIENT_TEXELS - 1) as f32;
+            let pixels = (0..GRADIENT_TEXELS)
+                .map(|x| p.accent.lerp_to_gamma(p.accent_2, x as f32 / last))
+                .collect();
+            let texture = ctx.load_texture(
+                "accent-gradient",
+                egui::ColorImage::new([GRADIENT_TEXELS, 1], pixels),
+                egui::TextureOptions::LINEAR,
+            );
+            ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+            texture
+        }
+    };
+    // from the first texel's centre to the last one's: the edges get exactly the two colours
+    let half = 0.5 / GRADIENT_TEXELS as f32;
+    let uv = egui::Rect::from_min_max(egui::pos2(half, 0.0), egui::pos2(1.0 - half, 1.0));
+    ui.painter().add(
+        egui::epaint::RectShape::filled(rect, radius, Color32::WHITE.gamma_multiply(opacity))
+            .with_texture(texture.id(), uv),
+    );
+}

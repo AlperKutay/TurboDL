@@ -305,7 +305,7 @@ fn snapshot(downloads: Vec<DownloadView>, pending: Vec<&str>) -> Snapshot {
 
 fn ids(state: &UiState) -> Vec<&str> {
     state
-        .downloads
+        .downloads()
         .iter()
         .map(|d| d.record.id.as_str())
         .collect()
@@ -326,7 +326,7 @@ fn download_updates_replace_known_rows_and_add_new_ones() {
     ]));
     assert_eq!(ids(&state), ["a", "b", "c"]);
     assert_eq!(
-        state.downloads[1].record.status,
+        state.downloads()[1].record.status,
         DownloadStatus::Downloading
     );
 
@@ -334,7 +334,10 @@ fn download_updates_replace_known_rows_and_add_new_ones() {
         "b",
         DownloadStatus::Completed,
     ))));
-    assert_eq!(state.downloads[1].record.status, DownloadStatus::Completed);
+    assert_eq!(
+        state.downloads()[1].record.status,
+        DownloadStatus::Completed
+    );
 
     state.apply(CoreEvent::Removed(vec!["a".into(), "x".into()]));
     assert_eq!(ids(&state), ["b", "c"]);
