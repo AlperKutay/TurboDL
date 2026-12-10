@@ -13,7 +13,7 @@ use turbodl_core::engine::http::HttpClient;
 use turbodl_core::engine::task::{HttpDownloadTask, HttpTaskOptions, TaskHandle};
 use turbodl_core::manager::{DownloadManager, ManagerOptions};
 use turbodl_core::model::StateFile;
-use turbodl_core::settings::{Settings, normalize_settings};
+use turbodl_core::settings::normalize_settings;
 use turbodl_core::store::JsonStore;
 
 use controller::Controller;
@@ -53,7 +53,7 @@ async fn main() {
     let data_dir = paths::user_data_dir();
 
     // settings.json is read as plain JSON and normalized, so an older or newer file is never thrown away
-    let defaults = Settings::defaults(&paths::downloads_dir());
+    let defaults = paths::default_settings(&paths::downloads_dir());
     let settings_store: JsonStore<Value> =
         JsonStore::new(data_dir.join("settings.json"), SAVE_DEBOUNCE);
     let settings = normalize_settings(&settings_store.load(|| Value::Null), &defaults);
