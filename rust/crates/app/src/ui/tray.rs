@@ -1,4 +1,5 @@
-//! The tray icon (`tray.ts`): tooltip `TurboDL`, a menu with Show TurboDL, Pause all and Quit, and
+//! The tray icon (`tray.ts`): tooltip `TurboDL (Rust preview)` (so it can be told apart from the
+//! Electron app's `TurboDL` while both run), a menu with Show TurboDL, Pause all and Quit, and
 //! on Windows and Linux a left click shows the window (on macOS a click opens the menu, as
 //! Electron's does). Its handlers run on whatever thread the platform calls them on and only send
 //! a [`WindowCommand`] to the main window, which runs it in its next pass.
@@ -15,8 +16,8 @@ pub use tray_icon::{MouseButton, MouseButtonState};
 
 use super::{WindowCommand, WindowRemote};
 
-/// The tray icon's tooltip (`tray.ts`).
-pub const TOOLTIP: &str = "TurboDL";
+/// The tray icon's tooltip: the preview's name (`autostart::NAME`), not `tray.ts`'s `TurboDL`.
+pub const TOOLTIP: &str = crate::autostart::NAME;
 /// The tray icon's id: the preview's own, never the Electron app's.
 pub const ID: &str = "TurboDL.RustPreview";
 
@@ -146,8 +147,26 @@ impl Tray {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    /// Whether a tray host (a panel that shows StatusNotifierItems) is on the session bus.
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// How long the first frame may wait for the session bus's answer.
+    const PROBE_WAIT: Duration = Duration::from_secs(1);
+
+    /// Whether a tray host (a panel that shows StatusNotifierItems) is on the session bus. Asked
+    /// on a thread of its own: a bus or watcher that never answers counts as no host after
+    /// `PROBE_WAIT` (the thread is left to finish on its own).
     pub fn host_registered() -> bool {
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("tray-host-probe".into())
+            .spawn(move || {
+                let _ = tx.send(ask_bus());
+            });
+        spawned.is_ok() && rx.recv_timeout(PROBE_WAIT).unwrap_or(false)
+    }
+
+    fn ask_bus() -> bool {
         let Ok(bus) = zbus::blocking::Connection::session() else {
             return false;
         };

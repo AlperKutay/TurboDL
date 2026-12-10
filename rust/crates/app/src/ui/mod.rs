@@ -99,11 +99,13 @@ pub struct WindowRemote {
 }
 
 impl WindowRemote {
-    /// Does nothing once the window is gone.
-    pub fn send(&self, command: WindowCommand) {
-        if self.tx.send(command).is_ok() {
+    /// False (and nothing done) once the window is gone.
+    pub fn send(&self, command: WindowCommand) -> bool {
+        let sent = self.tx.send(command).is_ok();
+        if sent {
             self.ctx.request_repaint_of(ViewportId::ROOT);
         }
+        sent
     }
 }
 

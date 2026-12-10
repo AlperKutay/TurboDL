@@ -15,7 +15,8 @@ fn closing_hides_only_with_close_to_tray_and_a_tray() {
 
 #[test]
 fn the_menu_is_show_pause_all_and_quit() {
-    assert_eq!(tray::TOOLTIP, "TurboDL");
+    // told apart from the Electron app's `TurboDL` icon while both run (the preview identity)
+    assert_eq!(tray::TOOLTIP, "TurboDL (Rust preview)");
     let shown: Vec<Option<(&str, WindowCommand)>> = tray::MENU
         .iter()
         .map(|entry| match entry {

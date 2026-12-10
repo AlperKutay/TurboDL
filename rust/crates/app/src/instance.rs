@@ -7,10 +7,10 @@
 //!
 //! The listener is not the browser bridge: the bridge's port and rules stay as they are.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -19,10 +19,16 @@ pub const FILE_NAME: &str = "instance.json";
 
 /// The answer to the right secret.
 const SHOWN: &[u8] = b"shown\n";
-/// How long either side waits for the other.
-const WAIT: Duration = Duration::from_secs(2);
+/// How long the listener gives a client for its whole line; clients are served one at a time.
+const LINE_DEADLINE: Duration = Duration::from_secs(2);
+/// How long a second launch waits to connect, and then for the answer: long enough for a couple
+/// of clients the listener serves first.
+const CONNECT_WAIT: Duration = Duration::from_secs(2);
+const ANSWER_WAIT: Duration = Duration::from_secs(10);
+/// The pause after a failed accept (e.g. out of file handles), so it can't spin.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// The longest line a client may send (the secret is 64 hex digits).
-const MAX_LINE: u64 = 128;
+const MAX_LINE: usize = 128;
 
 /// The running copy's listener. Its thread lives as long as the process.
 pub struct ShowServer {
@@ -32,8 +38,13 @@ pub struct ShowServer {
 
 impl ShowServer {
     /// Listens, then writes the port and a new secret to the data folder (which this copy has
-    /// locked). `on_show` runs on the listener's thread, once per right secret.
-    pub fn start(data_dir: &Path, on_show: impl Fn() + Send + 'static) -> io::Result<ShowServer> {
+    /// locked). `on_show` runs on the listener's thread, once per right secret, and says whether
+    /// it reached the window: only then does the second launch hear `shown` (otherwise it says
+    /// TurboDL is already running).
+    pub fn start(
+        data_dir: &Path,
+        on_show: impl Fn() -> bool + Send + 'static,
+    ) -> io::Result<ShowServer> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         let token = new_token()?;
@@ -50,11 +61,16 @@ impl ShowServer {
             .name("show-server".into())
             .spawn(move || {
                 for stream in listener.incoming() {
-                    // one at a time: a client that never writes holds it for `WAIT` at most
-                    if let Ok(stream) = stream
-                        && sent_secret(&stream, &token)
-                    {
-                        on_show();
+                    let stream = match stream {
+                        Ok(stream) => stream,
+                        Err(_) => {
+                            // e.g. out of file handles: don't spin on it
+                            std::thread::sleep(ACCEPT_PAUSE);
+                            continue;
+                        }
+                    };
+                    // one at a time: a client holds it for `LINE_DEADLINE` at most
+                    if sent_secret(&stream, &token) && on_show() {
                         let _ = (&stream).write_all(SHOWN);
                     }
                 }
@@ -92,21 +108,30 @@ fn new_token() -> io::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Reads one line: is it the secret?
-fn sent_secret(stream: &TcpStream, token: &str) -> bool {
-    if stream.set_read_timeout(Some(WAIT)).is_err() || stream.set_write_timeout(Some(WAIT)).is_err()
-    {
+/// Reads one line within `LINE_DEADLINE` (however slowly it trickles in): is it the secret?
+fn sent_secret(mut stream: &TcpStream, token: &str) -> bool {
+    let deadline = Instant::now() + LINE_DEADLINE;
+    if stream.set_write_timeout(Some(LINE_DEADLINE)).is_err() {
         return false;
     }
     let mut line = Vec::new();
-    if BufReader::new(stream.take(MAX_LINE))
-        .read_until(b'\n', &mut line)
-        .is_err()
-    {
-        return false;
+    let mut buf = [0u8; MAX_LINE];
+    while !line.contains(&b'\n') && line.len() < MAX_LINE {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            return false;
+        }
+        match stream.read(&mut buf[..MAX_LINE - line.len()]) {
+            Ok(0) => break,
+            Ok(n) => line.extend_from_slice(&buf[..n]),
+            Err(_) => return false,
+        }
     }
-    let sent = line.strip_suffix(b"\n").unwrap_or(&line);
-    same(sent, token.as_bytes())
+    let line = match line.iter().position(|&b| b == b'\n') {
+        Some(end) => &line[..end],
+        None => &line[..],
+    };
+    same(line, token.as_bytes())
 }
 
 /// Compares without stopping at the first difference.
@@ -115,7 +140,7 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Asks the copy that holds `data_dir` to show its window. False when no copy answers: no file,
-/// a file left by a copy that died, or a wrong secret.
+/// a file left by a copy that died, a wrong secret, or a window it couldn't reach.
 pub fn ask_to_show(data_dir: &Path) -> bool {
     let Ok(text) = std::fs::read(data_dir.join(FILE_NAME)) else {
         return false;
@@ -130,11 +155,11 @@ pub fn ask_to_show(data_dir: &Path) -> bool {
         return false;
     };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&address, WAIT) else {
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, CONNECT_WAIT) else {
         return false;
     };
-    if stream.set_read_timeout(Some(WAIT)).is_err()
-        || stream.set_write_timeout(Some(WAIT)).is_err()
+    if stream.set_read_timeout(Some(ANSWER_WAIT)).is_err()
+        || stream.set_write_timeout(Some(CONNECT_WAIT)).is_err()
         || stream.write_all(format!("{token}\n").as_bytes()).is_err()
     {
         return false;

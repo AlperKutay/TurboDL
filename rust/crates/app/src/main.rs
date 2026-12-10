@@ -116,10 +116,12 @@ fn main() {
         let remote: Arc<OnceLock<WindowRemote>> = Arc::default();
         let server = ShowServer::start(&data_dir, {
             let remote = remote.clone();
+            // not "shown" before the window exists or once it is gone: the second launch then
+            // says TurboDL is already running
             move || {
-                if let Some(remote) = remote.get() {
-                    remote.send(WindowCommand::Show);
-                }
+                remote
+                    .get()
+                    .is_some_and(|remote| remote.send(WindowCommand::Show))
             }
         });
         let server = server
