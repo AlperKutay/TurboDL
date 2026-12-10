@@ -208,8 +208,9 @@ impl HttpClient {
     /// GET `url`, following up to ten redirects (the Cookie header is dropped when the host changes).
     /// `range` is an inclusive byte range; `None` as its end means "to the end". Any status is
     /// returned as a response; only transport problems are errors. Cancelling returns `Aborted`.
-    /// Caller headers with an invalid name or value are silently skipped. The Cookie comparison
-    /// mirrors JS `URL.host`: host plus non-default port, so http -> https on the same host keeps it.
+    /// Caller headers with an invalid name are skipped; a value is sent the way Node sends it (see
+    /// `header_value`), and one Node refuses fails the request. The Cookie comparison mirrors JS
+    /// `URL.host`: host plus non-default port, so http -> https on the same host keeps it.
     pub async fn get(
         &self,
         url: &str,
@@ -234,7 +235,7 @@ impl HttpClient {
             let request = self
                 .client
                 .get(target.clone())
-                .headers(build_headers(&headers, range));
+                .headers(build_headers(&headers, range)?);
             let response = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(EngineError::Aborted),
@@ -276,7 +277,30 @@ fn host_key(url: &Url) -> (Option<String>, Option<u16>) {
     (url.host_str().map(str::to_string), url.port())
 }
 
-fn build_headers(extra: &Headers, range: Option<(u64, Option<u64>)>) -> HeaderMap {
+/// A header value as Node's `http` sends it: every character up to U+00FF as one latin1 byte.
+/// A value Node refuses (a character above U+00FF, a control character other than tab, DEL) is
+/// Node's `Invalid character in header content` error.
+fn header_value(name: &str, value: &str) -> Result<HeaderValue, EngineError> {
+    let invalid = || {
+        EngineError::network(
+            format!("Invalid character in header content [\"{name}\"]"),
+            None,
+        )
+    };
+    let bytes = value
+        .chars()
+        .map(|c| match u32::from(c) {
+            n @ (0x09 | 0x20..=0x7e | 0x80..=0xff) => Ok(n as u8),
+            _ => Err(invalid()),
+        })
+        .collect::<Result<Vec<u8>, _>>()?;
+    HeaderValue::from_bytes(&bytes).map_err(|_| invalid())
+}
+
+fn build_headers(
+    extra: &Headers,
+    range: Option<(u64, Option<u64>)>,
+) -> Result<HeaderMap, EngineError> {
     let mut map = HeaderMap::new();
     map.insert(
         reqwest::header::USER_AGENT,
@@ -284,11 +308,8 @@ fn build_headers(extra: &Headers, range: Option<(u64, Option<u64>)>) -> HeaderMa
     );
     map.insert(reqwest::header::ACCEPT, HeaderValue::from_static("*/*"));
     for (name, value) in extra {
-        if let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(value),
-        ) {
-            map.insert(name, value);
+        if let Ok(header) = HeaderName::from_bytes(name.as_bytes()) {
+            map.insert(header, header_value(name, value)?);
         }
     }
     map.insert(
@@ -301,5 +322,5 @@ fn build_headers(extra: &Headers, range: Option<(u64, Option<u64>)>) -> HeaderMa
             map.insert(reqwest::header::RANGE, value);
         }
     }
-    map
+    Ok(map)
 }

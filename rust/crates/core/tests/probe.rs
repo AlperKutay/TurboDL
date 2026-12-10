@@ -209,6 +209,49 @@ async fn sends_identity_encoding_and_caller_headers() {
     assert!(DEFAULT_USER_AGENT.contains("Mozilla/5.0"));
 }
 
+/// Like Node: characters up to U+00FF go out as single latin1 bytes.
+#[tokio::test]
+async fn sends_latin1_header_values_as_single_bytes() {
+    let server = TestServer::start().await;
+    server.set_file("/h", FileSpec::new(vec![0u8; 10]));
+    let extra = headers(&[("Cookie", "name=M\u{fc}ller")]);
+    HttpClient::new()
+        .get(&server.url("/h"), &extra, None, &CancellationToken::new())
+        .await
+        .unwrap();
+    let req = &server.requests()[0];
+    let cookie = req
+        .headers
+        .get("cookie")
+        .expect("the Cookie header arrives");
+    assert_eq!(cookie.as_bytes(), b"name=M\xfcller");
+}
+
+/// Like Node: a character above U+00FF (or a control character) fails the request.
+#[tokio::test]
+async fn header_values_node_cannot_send_fail_the_request() {
+    let server = TestServer::start().await;
+    server.set_file("/h", FileSpec::new(vec![0u8; 10]));
+    let client = HttpClient::new();
+    let cancel = CancellationToken::new();
+    for value in ["a=\u{11f}", "a=1\r\nX-Evil: 1", "a=\u{7f}"] {
+        let extra = headers(&[("Cookie", value)]);
+        let err = client
+            .get(&server.url("/h"), &extra, None, &cancel)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, EngineError::Network { code: None, .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.describe(),
+            "Invalid character in header content [\"Cookie\"]"
+        );
+    }
+    assert!(server.requests().is_empty());
+}
+
 #[tokio::test]
 async fn sends_the_range_header() {
     let server = TestServer::start().await;
