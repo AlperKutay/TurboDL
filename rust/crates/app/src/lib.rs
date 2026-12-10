@@ -6,3 +6,4 @@ mod paths;
 pub mod pending;
 pub mod settings_io;
 mod tasks;
+pub mod ui;
