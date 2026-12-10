@@ -1,4 +1,5 @@
-//! Runs the built `turbodl-app` binary against a temp data dir and the test HTTP server.
+//! Runs the built `turbodl-app` binary (`--headless`: no window) against a temp data dir and the
+//! test HTTP server.
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -21,7 +22,7 @@ struct App {
 impl App {
     fn start(data: &Path, port: u16) -> App {
         let mut child = Command::new(env!("CARGO_BIN_EXE_turbodl-app"))
-            .args(["--port", &port.to_string()])
+            .args(["--headless", "--port", &port.to_string()])
             .env("TURBODL_USER_DATA", data)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -95,7 +96,7 @@ struct Exited {
 
 fn run_to_exit(data: &Path, port: u16) -> Exited {
     let mut child = Command::new(env!("CARGO_BIN_EXE_turbodl-app"))
-        .args(["--port", &port.to_string()])
+        .args(["--headless", "--port", &port.to_string()])
         .env("TURBODL_USER_DATA", data)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
