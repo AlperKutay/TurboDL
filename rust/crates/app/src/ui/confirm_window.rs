@@ -449,7 +449,7 @@ fn run(
 
 /// The system's folder picker (TS `chooseFolder`), on a thread of its own so no window waits for
 /// it; repaints the window that asked when it answers.
-fn pick_folder(ctx: &egui::Context, start: String) -> mpsc::Receiver<Option<PathBuf>> {
+pub(crate) fn pick_folder(ctx: &egui::Context, start: String) -> mpsc::Receiver<Option<PathBuf>> {
     let (tx, rx) = mpsc::channel();
     let ctx = ctx.clone();
     let viewport = ctx.viewport_id();

@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use turbodl_app::autostart::LaunchAtLogin;
 use turbodl_app::core::{
     AppCore, AppPaths, BridgeStatus, CoreEvent, Events, Opened, Opener, StartError, StartOptions,
 };
@@ -151,6 +152,7 @@ struct Start {
     port: Option<u16>,
     save_debounce: Duration,
     quit_wait: Duration,
+    launch_at_login: Option<Arc<dyn LaunchAtLogin>>,
 }
 
 impl Start {
@@ -165,6 +167,7 @@ impl Start {
             port,
             save_debounce: Duration::from_millis(50),
             quit_wait: StartOptions::default().quit_wait,
+            launch_at_login: None,
         }
     }
 
@@ -193,6 +196,7 @@ impl Start {
                 opener: opener.clone(),
                 save_debounce: self.save_debounce,
                 quit_wait: self.quit_wait,
+                launch_at_login: self.launch_at_login,
             },
         )
         .await
@@ -1146,4 +1150,105 @@ async fn quitting_waits_for_commands_only_so_long() {
     let mut late = f.core.spawn(|_| async { 1 });
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(late.try_take(), None);
+}
+
+/// Records what launch at login was set to instead of touching the system.
+#[derive(Default)]
+struct FakeLogin {
+    calls: Mutex<Vec<bool>>,
+    refresh_at_start: bool,
+    fail: bool,
+}
+
+impl FakeLogin {
+    fn calls(&self) -> Vec<bool> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl LaunchAtLogin for FakeLogin {
+    fn apply(&self, enabled: bool) -> std::io::Result<()> {
+        self.calls.lock().unwrap().push(enabled);
+        if self.fail {
+            return Err(std::io::Error::other("denied"));
+        }
+        Ok(())
+    }
+
+    fn refresh_at_start(&self) -> bool {
+        self.refresh_at_start
+    }
+}
+
+/// TS `updateSettings`: `setLaunchAtLogin` runs when `launchAtLogin` changed, and only then.
+#[tokio::test(flavor = "multi_thread")]
+async fn launch_at_login_follows_the_setting_when_it_changes() {
+    let login = Arc::new(FakeLogin::default());
+    let mut start = Start::new(json!({}));
+    start.launch_at_login = Some(login.clone());
+    let f = start.run().await;
+    // Windows and macOS: nothing at start
+    assert_eq!(login.calls(), Vec::<bool>::new());
+    f.core
+        .update_settings(json!({ "notifyOnComplete": false }))
+        .await;
+    assert_eq!(login.calls(), Vec::<bool>::new());
+    let s = f
+        .core
+        .update_settings(json!({ "launchAtLogin": true }))
+        .await;
+    assert!(s.launch_at_login);
+    assert_eq!(login.calls(), [true]);
+    f.core
+        .update_settings(json!({ "launchAtLogin": true }))
+        .await;
+    assert_eq!(login.calls(), [true]);
+    f.core
+        .update_settings(json!({ "launchAtLogin": false }))
+        .await;
+    assert_eq!(login.calls(), [true, false]);
+    f.core.shutdown().await.unwrap();
+    f.core
+        .update_settings(json!({ "launchAtLogin": true }))
+        .await;
+    assert_eq!(login.calls(), [true, false]);
+}
+
+/// A failure is logged, as TS warns: the setting is still changed and saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_launch_at_login_still_saves_the_setting() {
+    let login = Arc::new(FakeLogin {
+        fail: true,
+        ..FakeLogin::default()
+    });
+    let mut start = Start::new(json!({}));
+    start.launch_at_login = Some(login.clone());
+    let f = start.run().await;
+    let s = f
+        .core
+        .update_settings(json!({ "launchAtLogin": true }))
+        .await;
+    assert!(s.launch_at_login);
+    assert_eq!(login.calls(), [true]);
+    f.core.shutdown().await.unwrap();
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(f.data_dir().join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["launchAtLogin"], true);
+}
+
+/// TS `index.ts` on Linux: the entry is written again at every start (a moved AppImage).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_refreshed_at_start_follows_the_saved_setting() {
+    for enabled in [true, false] {
+        let login = Arc::new(FakeLogin {
+            refresh_at_start: true,
+            ..FakeLogin::default()
+        });
+        let mut start = Start::new(json!({ "launchAtLogin": enabled }));
+        start.launch_at_login = Some(login.clone());
+        let f = start.run().await;
+        assert_eq!(login.calls(), [enabled]);
+        f.core.shutdown().await.unwrap();
+    }
 }

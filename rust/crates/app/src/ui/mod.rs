@@ -11,6 +11,7 @@ pub mod icons;
 pub mod modals;
 pub mod model;
 pub mod selection;
+pub mod settings;
 pub mod sidebar;
 pub mod state;
 pub mod status_bar;
@@ -18,18 +19,21 @@ pub mod table;
 pub mod theme;
 pub mod toolbar;
 
+use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
 use eframe::egui::{self, Frame, ViewportCommand, ViewportId};
+use turbodl_core::settings::Settings;
 
 use crate::core::{AppCore, Events, Reply};
-use confirm_window::ConfirmWindows;
+use confirm_window::{ConfirmWindows, pick_folder};
 use context_menu::{MenuAction, MenuState};
 use modals::add_url::{self, AddUrlForm, clipboard_url};
 use modals::delete::{self, DeleteAction, DeleteForm};
 use modals::refresh_url::{self, RefreshForm};
 use model::{Counts, Filter, sidebar_counts};
 use selection::Selection;
+use settings::{SaveRequest, SettingsAction, SettingsForm};
 use state::UiState;
 use table::{OpenAction, Shortcut, TableInput, TableRows, open_action};
 use toolbar::ToolbarAction;
@@ -66,6 +70,12 @@ enum Modal {
         reply: Option<Reply<()>>,
     },
     Refresh(RefreshForm),
+    Settings {
+        form: Box<SettingsForm>,
+        reply: Option<Reply<Settings>>,
+        /// Browse…'s folder picker, open.
+        pick: Option<mpsc::Receiver<Option<PathBuf>>>,
+    },
 }
 
 pub struct MainWindow {
@@ -276,8 +286,14 @@ impl MainWindow {
         });
     }
 
-    /// Settings: the modal comes with Task 6.
-    fn open_settings(&mut self) {}
+    /// Settings, with a draft of the settings as they are now.
+    fn open_settings(&mut self) {
+        self.modal = Some(Modal::Settings {
+            form: Box::new(SettingsForm::new(&self.state.settings)),
+            reply: None,
+            pick: None,
+        });
+    }
 
     /// Closes the dialog; the selection goes with a Delete dialog, whatever its answer
     /// (`DeleteModal`'s `onClose` in `MainWindow.tsx`).
@@ -300,6 +316,26 @@ impl MainWindow {
                 None => false,
             },
             Some(Modal::Delete { reply, .. }) => reply.as_mut().and_then(Reply::try_take).is_some(),
+            Some(Modal::Settings { form, reply, pick }) => {
+                if let Some(rx) = pick {
+                    let answer = match rx.try_recv() {
+                        Ok(folder) => Some(folder),
+                        Err(mpsc::TryRecvError::Empty) => None,
+                        Err(mpsc::TryRecvError::Disconnected) => Some(None),
+                    };
+                    if let Some(folder) = answer {
+                        *pick = None;
+                        form.picked(folder);
+                    }
+                }
+                match reply.as_mut().and_then(Reply::try_take) {
+                    Some(_) => {
+                        form.finish();
+                        true
+                    }
+                    None => false,
+                }
+            }
             _ => false,
         };
         if done {
@@ -335,6 +371,28 @@ impl MainWindow {
                 let saved =
                     shown.action.is_some() && form.submit(|id, url| core.refresh_url(id, url));
                 shown.close || saved
+            }
+            Some(Modal::Settings { form, reply, pick }) => {
+                let shown = settings::show(ctx, form, &self.state.version);
+                let mut unchanged = false;
+                match shown.action {
+                    Some(SettingsAction::Save) => match form.save() {
+                        SaveRequest::Patch(patch) => {
+                            *reply = Some(
+                                core.spawn(move |c| async move { c.update_settings(patch).await }),
+                            );
+                        }
+                        SaveRequest::Unchanged => unchanged = true,
+                        SaveRequest::Busy => {}
+                    },
+                    Some(SettingsAction::Browse) => {
+                        if let Some(dir) = form.start_pick() {
+                            *pick = Some(pick_folder(ctx, dir));
+                        }
+                    }
+                    None => {}
+                }
+                shown.close || unchanged
             }
         };
         if close {

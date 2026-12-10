@@ -38,9 +38,10 @@
 //! still drops the download and its files before state.json is written: abandoned half-way, the
 //! download would come back at the next start or its file would stay behind. Link checks are
 //! called off at once instead (they answer `TurboDL is quitting.`): nothing of theirs is saved.
-//! New `spawn`s from then on never run. After that, commands do nothing: `add_url` and extension
-//! requests answer `TurboDL is quitting.`, settings are neither changed nor saved, the bridge
-//! never binds again.
+//! New `spawn`s from then on never run. A settings change still running then (e.g. stuck in a
+//! bridge rebind) holds the quit no longer than `quit_wait` either. After that, commands do
+//! nothing: `add_url` and extension requests answer `TurboDL is quitting.`, settings are neither
+//! changed nor saved, the bridge never binds again.
 
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -70,6 +71,7 @@ use turbodl_core::model::{
 use turbodl_core::settings::{Settings, merge_settings};
 use turbodl_core::store::JsonStore;
 
+use crate::autostart::LaunchAtLogin;
 use crate::controller::{BridgeAdapter, build_headers, category_dir, is_instagram_page};
 use crate::paths;
 use crate::pending::{DownloadDecision, PendingDownload, PendingList};
@@ -129,8 +131,12 @@ pub struct StartOptions {
     pub opener: Arc<dyn Opener>,
     /// How long `settings.json` and `state.json` saves wait before writing.
     pub save_debounce: Duration,
-    /// How long `shutdown` waits for commands started with [`AppCore::spawn`] to finish.
+    /// How long `shutdown` waits for commands started with [`AppCore::spawn`] to finish, and
+    /// then for a settings change still running (e.g. a bridge rebind).
     pub quit_wait: Duration,
+    /// Turns launch at login on and off when the setting changes; `None` touches nothing (the
+    /// default, so tests and `TURBODL_USER_DATA` runs never change the system's login items).
+    pub launch_at_login: Option<Arc<dyn LaunchAtLogin>>,
 }
 
 impl Default for StartOptions {
@@ -141,6 +147,7 @@ impl Default for StartOptions {
             opener: Arc::new(SystemOpener),
             save_debounce: Duration::from_millis(250),
             quit_wait: Duration::from_secs(5),
+            launch_at_login: None,
         }
     }
 }
@@ -286,6 +293,7 @@ pub struct AppCore {
     /// The commands started with `spawn`; closed when `shutdown` begins.
     commands: TaskTracker,
     quit_wait: Duration,
+    launch_at_login: Option<Arc<dyn LaunchAtLogin>>,
     events: broadcast::Sender<CoreEvent>,
     waker: Mutex<Option<Waker>>,
     forwarder: Mutex<Option<JoinHandle<()>>>,
@@ -387,6 +395,7 @@ impl AppCore {
             quitting: CancellationToken::new(),
             commands: TaskTracker::new(),
             quit_wait: options.quit_wait,
+            launch_at_login: options.launch_at_login,
             events,
             waker: Mutex::new(None),
             forwarder: Mutex::new(None),
@@ -400,6 +409,15 @@ impl AppCore {
         {
             let mut slot = core.bridge.lock().await;
             core.bind_bridge(&mut slot, port).await;
+        }
+        // TS `index.ts` on Linux: a moved or newer AppImage rewrites the entry
+        if core
+            .launch_at_login
+            .as_ref()
+            .is_some_and(|login| login.refresh_at_start())
+        {
+            let enabled = lock(&core.settings).launch_at_login;
+            core.apply_launch_at_login(enabled).await;
         }
         Ok(core)
     }
@@ -646,8 +664,9 @@ impl AppCore {
     }
 
     /// TS `updateSettings`: merges `patch` (camelCase keys, as in settings.json), saves the
-    /// normalized result, rebinds the bridge when the port changed and lets the queue start what
-    /// a higher `maxConcurrent` allows. A new `baseDir` applies to downloads proposed from now on.
+    /// normalized result, rebinds the bridge when the port changed, turns launch at login on or
+    /// off when that changed and lets the queue start what a higher `maxConcurrent` allows. A new
+    /// `baseDir` applies to downloads proposed from now on.
     pub async fn update_settings(&self, patch: Value) -> Settings {
         let _one_at_a_time = self.updating.lock().await;
         if self.is_closed() {
@@ -665,7 +684,9 @@ impl AppCore {
             let mut slot = self.bridge.lock().await;
             self.bind_bridge(&mut slot, next.bridge_port).await;
         }
-        // `launchAtLogin` is applied by the launch-at-login task
+        if previous.launch_at_login != next.launch_at_login {
+            self.apply_launch_at_login(next.launch_at_login).await;
+        }
         self.manager.poke();
         self.emit(CoreEvent::Settings(next.clone()));
         next
@@ -779,11 +800,20 @@ impl AppCore {
         self.quitting.cancel();
         let _ = tokio::time::timeout(self.quit_wait, self.commands.wait()).await;
         self.closed.store(true, Ordering::SeqCst);
-        // a settings change in flight finishes (and saves) before the flush below
-        let _no_more_changes = self.updating.lock().await;
+        // a settings change in flight finishes (and saves) before the flush below, unless it is
+        // stuck (e.g. in a bridge rebind): the quit goes on without it after `quit_wait`. (A
+        // change saves before it rebinds, and nothing it does later is saved or listens.)
+        let deadline = tokio::time::Instant::now() + self.quit_wait;
+        let _no_more_changes = tokio::time::timeout_at(deadline, self.updating.lock())
+            .await
+            .ok();
         let state = self.manager.shutdown().await;
         let settings = self.settings_file.flush();
-        if let Some(mut bridge) = self.bridge.lock().await.take() {
+        // a free lock is taken even past the deadline (the lock is polled first); a rebind
+        // stuck with it keeps the old bridge, which closes when the core is dropped
+        if let Ok(mut slot) = tokio::time::timeout_at(deadline, self.bridge.lock()).await
+            && let Some(mut bridge) = slot.take()
+        {
             bridge.close().await;
         }
         if let Some(forwarder) = lock(&self.forwarder).take() {
@@ -805,6 +835,11 @@ impl AppCore {
         }
         let handlers = Arc::new(BridgeAdapter::new(self.me.clone(), &self.version));
         let status = match BridgeServer::listen(handlers, port).await {
+            Ok(mut server) if self.is_closed() => {
+                // the quit began while it bound
+                server.close().await;
+                return;
+            }
             Ok(server) => {
                 let status = BridgeStatus {
                     ok: true,
@@ -822,6 +857,21 @@ impl AppCore {
         };
         *lock(&self.bridge_status) = status.clone();
         self.emit(CoreEvent::Bridge(status));
+    }
+
+    /// Turns launch at login on or off, off the runtime's threads. A failure is only logged, as
+    /// TS does: the setting stays changed.
+    async fn apply_launch_at_login(&self, enabled: bool) {
+        let Some(login) = self.launch_at_login.clone() else {
+            return;
+        };
+        let applied = self
+            .blocking(move || login.apply(enabled).map_err(|err| err.to_string()))
+            .await
+            .and_then(|applied| applied);
+        if let Err(err) = applied {
+            eprintln!("Could not update the autostart entry: {err}");
+        }
     }
 
     /// Runs file-system and shell work off the runtime's worker threads. `Err` when the runtime
@@ -919,6 +969,45 @@ mod tests {
         assert!(!is_http_address("httpx://a"));
         assert!(!is_http_address("example.com"));
         assert!(!is_http_address(""));
+    }
+
+    /// A settings change stuck in a bridge rebind holds both the settings lock and the bridge's:
+    /// the quit waits for them no longer than `quit_wait`, and still writes state and settings.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stuck_settings_change_holds_the_quit_no_longer_than_quit_wait() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("user");
+        let core = AppCore::start(
+            AppPaths {
+                data_dir: data_dir.clone(),
+                downloads_dir: root.path().join("Downloads"),
+            },
+            StartOptions {
+                port: Some(0),
+                // only the quit's flush writes
+                save_debounce: Duration::from_secs(60),
+                quit_wait: Duration::from_millis(300),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        core.update_settings(serde_json::json!({ "maxConcurrent": 7 }))
+            .await;
+        let updating = core.updating.lock().await;
+        let bridge = core.bridge.lock().await;
+        let started = std::time::Instant::now();
+        let quit = tokio::time::timeout(Duration::from_secs(5), core.shutdown()).await;
+        let took = started.elapsed();
+        assert!(quit.expect("the quit hung").is_ok());
+        assert!(
+            took >= Duration::from_millis(250) && took < Duration::from_secs(2),
+            "quit took {took:?}"
+        );
+        let saved = std::fs::read_to_string(data_dir.join("settings.json")).unwrap();
+        let saved: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved["maxConcurrent"], 7);
+        drop((updating, bridge));
     }
 
     #[test]

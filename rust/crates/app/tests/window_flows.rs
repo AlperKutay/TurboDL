@@ -2,7 +2,8 @@
 //! widgets found through their accessibility nodes, the core on its own runtime as in the app
 //! (the test thread has none, like the UI thread). Covers Add URL (clipboard pre-fill and paste),
 //! the confirmation window opening once per pending download, the Delete dialog closing and
-//! clearing the selection, and a selection that a filter hides but keeps (`MainWindow.tsx`).
+//! clearing the selection, a selection that a filter hides but keeps (`MainWindow.tsx`), and
+//! Settings saving its draft (`SettingsModal.tsx`).
 //!
 //! A plain `egui::Context` embeds deferred viewports, so the confirmation window shows inside the
 //! main one here, titled as its OS window would be.
@@ -12,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use eframe::App;
 use eframe::egui::{
-    self, Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, pos2,
+    self, Event, FullOutput, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2,
+    RawInput, Rect, TouchPhase, Vec2, pos2,
 };
 use serde_json::json;
 use turbodl_app::core::{AppCore, AppPaths, StartOptions};
@@ -432,4 +434,95 @@ fn a_selection_hidden_by_a_filter_comes_back_with_it() {
     assert!(!top(&out, "Delete").disabled, "selected again");
     // the details panel shows it too
     assert_eq!(nodes(&out, "a.zip").len(), 2);
+}
+
+const FOLDER: &str = "Download folder (files are sorted into subfolders by type)";
+const TRAY: &str = "Keep running in the system tray when the window is closed";
+
+/// `SettingsModal.tsx`: Save sends the draft and closes once it is applied; Cancel drops it. The
+/// sections of features this build lacks are not there.
+#[test]
+fn settings_save_the_draft_and_cancel_drops_it() {
+    let mut s = Shell::start();
+    let before = s.core.snapshot().settings;
+    let out = s.frame(vec![]);
+    s.click(top(&out, "Settings").rect.center());
+    s.frame(vec![]);
+    let out = s.frame(vec![]);
+    assert!(has(&out, FOLDER));
+    assert_eq!(
+        field_value(&out, FOLDER).as_deref(),
+        Some(before.base_dir.as_str())
+    );
+    assert!(has(&out, &format!("TurboDL {}", s.core.snapshot().version)));
+    for hidden in [
+        "Instagram",
+        "Telegram",
+        "Command line",
+        "Install the browser extension…",
+    ] {
+        assert!(!has(&out, hidden), "{hidden}");
+    }
+
+    // Cancel: nothing changes
+    s.click(top(&out, "Notify when a download finishes").rect.center());
+    let out = s.frame(vec![]);
+    s.click(bottom(&out, "Cancel").rect.center());
+    let out = s.frame(vec![]);
+    assert!(!has(&out, FOLDER), "closed");
+    assert_eq!(s.core.snapshot().settings, before);
+
+    // Save: applied, then closed
+    s.click(top(&out, "Settings").rect.center());
+    let out = s.frame(vec![]);
+    s.click(top(&out, "Notify when a download finishes").rect.center());
+    let out = s.frame(vec![]);
+    s.click(bottom(&out, "Save").rect.center());
+    s.until("saved and closed", |out, core| {
+        core.snapshot().settings.notify_on_complete != before.notify_on_complete
+            && !has(out, FOLDER)
+    });
+    let after = s.core.snapshot().settings;
+    assert_eq!(
+        turbodl_core::settings::Settings {
+            notify_on_complete: before.notify_on_complete,
+            ..after
+        },
+        before,
+        "only that field changed"
+    );
+
+    // nothing changed: Save just closes
+    let out = s.frame(vec![]);
+    s.click(top(&out, "Settings").rect.center());
+    let out = s.frame(vec![]);
+    s.click(bottom(&out, "Save").rect.center());
+    let out = s.frame(vec![]);
+    assert!(!has(&out, FOLDER));
+
+    // the body scrolls to the System section, below the fold in a 700-high window
+    s.click(top(&out, "Settings").rect.center());
+    s.frame(vec![]);
+    let out = s.frame(vec![]);
+    assert!(top(&out, TRAY).rect.max.y > bottom(&out, "Save").rect.min.y);
+    let over = top(&out, "Notify when a download finishes").rect.center();
+    s.frame(vec![
+        Event::PointerMoved(over),
+        Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -1000.0),
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    let out = s.until("the System section in view", |out, _| {
+        top(out, TRAY).rect.max.y < bottom(out, "Save").rect.min.y
+    });
+    s.click(top(&out, TRAY).rect.center());
+    let out = s.frame(vec![]);
+    s.click(bottom(&out, "Save").rect.center());
+    s.until("saved and closed", |out, core| {
+        core.snapshot().settings.close_to_tray != before.close_to_tray && !has(out, FOLDER)
+    });
 }

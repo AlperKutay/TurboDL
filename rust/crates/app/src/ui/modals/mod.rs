@@ -36,6 +36,18 @@ pub fn show<S, A>(
     body: impl FnOnce(&mut egui::Ui, &mut S) -> Option<A>,
     footer: impl FnOnce(&mut egui::Ui, &mut S) -> Option<A>,
 ) -> Shown<A> {
+    show_sized(ctx, title, WIDTH, state, body, footer)
+}
+
+/// [`show`] with `Modal`'s `width`.
+pub fn show_sized<S, A>(
+    ctx: &egui::Context,
+    title: &str,
+    width: f32,
+    state: &mut S,
+    body: impl FnOnce(&mut egui::Ui, &mut S) -> Option<A>,
+    footer: impl FnOnce(&mut egui::Ui, &mut S) -> Option<A>,
+) -> Shown<A> {
     let dark = ctx.global_style().visuals.dark_mode;
     let p = super::theme::palette(dark);
     let mut close = false;
@@ -48,7 +60,7 @@ pub fn show<S, A>(
                 .shadow(ctx.global_style().visuals.window_shadow),
         )
         .show(ctx, |ui| {
-            ui.set_width(WIDTH);
+            ui.set_width(width);
             ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
             Frame::new()
                 .inner_margin(Margin {
@@ -197,6 +209,29 @@ pub fn input(
     width: f32,
     name: &str,
 ) -> egui::Response {
+    text_edit(ui, value, hint, width, name, None)
+}
+
+/// The `textarea` of `styles.css`: `input`'s look, `rows` lines high.
+pub fn text_area(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    rows: usize,
+    width: f32,
+    name: &str,
+) -> egui::Response {
+    text_edit(ui, value, "", width, name, Some(rows))
+}
+
+/// An `input` (`rows: None`) or a `textarea` of `rows` lines.
+fn text_edit(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+    name: &str,
+    rows: Option<usize>,
+) -> egui::Response {
     let p = palette_of(ui);
     let id = ui.make_persistent_id(("field", name));
     let focused = ui.memory(|m| m.has_focus(id));
@@ -213,8 +248,11 @@ pub fn input(
                 state.corner_radius = CornerRadius::same(7);
             }
             v.selection.stroke = Stroke::new(1.0, p.accent);
-            TextEdit::singleline(value)
-                .id(id)
+            let edit = match rows {
+                None => TextEdit::singleline(value),
+                Some(rows) => TextEdit::multiline(value).desired_rows(rows),
+            };
+            edit.id(id)
                 .hint_text(hint)
                 .margin(Margin::symmetric(9, 7))
                 .desired_width(width - 18.0)

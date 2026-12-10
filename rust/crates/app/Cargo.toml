@@ -29,8 +29,14 @@ tokio-util = { workspace = true, features = ["rt"] }
 turbodl-core.workspace = true
 url.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
 [dev-dependencies]
 reqwest.workspace = true
 sha2 = "0.10"
 tempfile.workspace = true
 turbodl-testkit.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+uuid = { version = "1", features = ["v4"] }

@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use eframe::egui;
+use turbodl_app::autostart::{Autostart, LaunchAtLogin};
 use turbodl_app::core::{AppCore, AppPaths, StartOptions};
 use turbodl_app::ui;
 
@@ -58,6 +59,7 @@ fn main() {
     };
     let options = StartOptions {
         port: args.port,
+        launch_at_login: system_launch_at_login(),
         ..StartOptions::default()
     };
     let core = match runtime.block_on(AppCore::start(AppPaths::from_env(), options)) {
@@ -87,6 +89,21 @@ fn main() {
 
     if let Err(err) = runtime.block_on(core.shutdown()) {
         eprintln!("State file problem: {err}");
+    }
+}
+
+/// Launch at login under the preview's name; none for test runs (`TURBODL_USER_DATA`), which must
+/// not change the system's login items (as TS `index.ts`).
+fn system_launch_at_login() -> Option<Arc<dyn LaunchAtLogin>> {
+    if std::env::var_os("TURBODL_USER_DATA").is_some_and(|dir| !dir.is_empty()) {
+        return None;
+    }
+    match Autostart::system() {
+        Ok(autostart) => Some(Arc::new(autostart)),
+        Err(err) => {
+            eprintln!("Could not set up launch at login: {err}");
+            None
+        }
     }
 }
 
