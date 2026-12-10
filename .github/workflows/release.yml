@@ -1,6 +1,6 @@
 name: Release
 
-# Pushing a tag like v0.3.0 builds the Windows, macOS and Linux installers and the Firefox add-on
+# Pushing a tag like v0.3.0 builds the Windows, macOS and Linux installers, the Firefox add-on and the Rust preview
 # and publishes them as a GitHub release. Run by hand, it only builds them (a dry run, nothing published).
 on:
   push:
@@ -125,8 +125,74 @@ jobs:
           path: firefox-out/*.xpi
           if-no-files-found: error
 
+  # The Rust preview: a separate download next to the installers. Its tests run first (they spawn the built binary).
+  rust-preview:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: windows-x64
+          - os: macos-14 # Apple Silicon
+            label: macos-arm64
+          - os: ubuntu-22.04
+            label: linux-x64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup update stable && rustup default stable
+      # The windowing, GL and Wayland/X11 libraries are loaded at run time, so the build needs only a C compiler,
+      # cmake (both on the runners; aws-lc-sys) and the headers below. The tray is D-Bus (ksni), not GTK.
+      - name: Linux build packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config cmake libxkbcommon-dev libwayland-dev
+      - name: Test
+        run: cargo test --release
+      - name: Build
+        run: cargo build --release -p turbodl-app
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: .
+        run: |
+          $tag = $env:GITHUB_REF_NAME -replace '/', '-'
+          $dir = "rust-preview-out/pkg"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item rust/target/release/turbodl-app.exe $dir
+          Copy-Item .github/rust-preview/README.txt $dir
+          Compress-Archive -Path "$dir/*" -DestinationPath "rust-preview-out/TurboDL-rust-preview-$tag-windows-x64.zip"
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        working-directory: .
+        run: |
+          tag="${GITHUB_REF_NAME//\//-}"
+          mkdir -p rust-preview-out/pkg
+          cp rust/target/release/turbodl-app .github/rust-preview/README.txt rust-preview-out/pkg/
+          (cd rust-preview-out/pkg && zip -q "../TurboDL-rust-preview-$tag-macos-arm64.zip" turbodl-app README.txt)
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        working-directory: .
+        run: |
+          tag="${GITHUB_REF_NAME//\//-}"
+          mkdir -p rust-preview-out/pkg
+          cp rust/target/release/turbodl-app .github/rust-preview/README.txt rust-preview-out/pkg/
+          tar -C rust-preview-out/pkg -czf "rust-preview-out/TurboDL-rust-preview-$tag-linux-x64.tar.gz" turbodl-app README.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-rust-${{ matrix.label }}
+          path: |
+            rust-preview-out/*.zip
+            rust-preview-out/*.tar.gz
+          if-no-files-found: error
+
   release:
-    needs: [build, firefox]
+    needs: [build, firefox, rust-preview]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:

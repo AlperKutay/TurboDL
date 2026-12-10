@@ -199,6 +199,16 @@ Notes:
 - Without a keyring, the Instagram sign-in lasts until TurboDL quits.
 - TurboDL is not signed and does not update itself; download new versions from Releases.
 
+## Rust preview
+
+Each release also has a preview of TurboDL rewritten in Rust (`rust/` in this repository): `TurboDL-rust-preview-<tag>-windows-x64.zip`, `-macos-arm64.zip` and `-linux-x64.tar.gz`. Unpack it and run `turbodl-app`; there is nothing to install.
+
+- It runs next to the regular app and keeps its own data folder (`TurboDL-rust`) and download folder (`Downloads/TurboDL-rust`).
+- It does downloads from the browser extension and from Add URL (segmented, multi-connection), the queue, the tray, settings, notifications and clipboard links. Video downloads, Instagram, the scheduler, the Telegram bot and the command-line tool are not in it yet.
+- The extension talks to port 47123, which the regular app uses too: close the regular TurboDL for the preview to receive browser downloads.
+- The macOS build is not signed: right-click it and choose Open.
+- On Linux, message boxes need `zenity`, and the tray icon needs an AppIndicator/StatusNotifier host.
+
 ## Build from source
 
 You need Node.js 22 or newer, pnpm 11 and git.
