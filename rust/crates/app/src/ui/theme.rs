@@ -170,7 +170,8 @@ fn text_styles(style: &mut egui::Style) {
     .into();
 }
 
-/// Gives the context both themes and lets the system choose between them.
+/// Gives the context both themes and lets the system choose between them; light when the system
+/// doesn't say, as the CSS (`:root` is light, dark only under the media query).
 pub fn install(ctx: &egui::Context) {
     for (theme, dark) in [(Theme::Light, false), (Theme::Dark, true)] {
         ctx.style_mut_of(theme, |style| {
@@ -178,5 +179,6 @@ pub fn install(ctx: &egui::Context) {
             text_styles(style);
         });
     }
+    ctx.options_mut(|options| options.fallback_theme = Theme::Light);
     ctx.set_theme(ThemePreference::System);
 }

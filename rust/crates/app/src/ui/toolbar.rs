@@ -21,6 +21,67 @@ pub enum ToolbarAction {
     Settings,
 }
 
+/// One `ToolButton` of `Toolbar.tsx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolButton {
+    pub icon: IconName,
+    pub label: &'static str,
+    pub action: ToolbarAction,
+    /// `.primary`: `--accent`.
+    pub primary: bool,
+    /// Disabled without a selection.
+    pub needs_selection: bool,
+}
+
+const fn button(icon: IconName, label: &'static str, action: ToolbarAction) -> ToolButton {
+    ToolButton {
+        icon,
+        label,
+        action,
+        primary: false,
+        needs_selection: false,
+    }
+}
+
+const fn for_selection(button: ToolButton) -> ToolButton {
+    ToolButton {
+        needs_selection: true,
+        ..button
+    }
+}
+
+/// The buttons after the brand, left to right, a `.tool-sep` between groups.
+pub const GROUPS: [&[ToolButton]; 3] = [
+    &[ToolButton {
+        primary: true,
+        ..button(IconName::Plus, "Add URL", ToolbarAction::Add)
+    }],
+    &[
+        for_selection(button(IconName::Play, "Resume", ToolbarAction::Resume)),
+        for_selection(button(IconName::Pause, "Pause", ToolbarAction::Pause)),
+        for_selection(button(IconName::Trash, "Delete", ToolbarAction::Delete)),
+    ],
+    &[
+        button(IconName::PlayAll, "Start all", ToolbarAction::StartAll),
+        button(IconName::Stop, "Stop all", ToolbarAction::StopAll),
+    ],
+];
+
+/// The buttons after `.tool-spacer`, at the right end (no Scheduler this slice).
+pub const RIGHT: [ToolButton; 1] = [button(
+    IconName::Sliders,
+    "Settings",
+    ToolbarAction::Settings,
+)];
+
+/// Every button, left to right.
+pub fn buttons() -> impl Iterator<Item = &'static ToolButton> {
+    GROUPS
+        .iter()
+        .flat_map(|group| group.iter())
+        .chain(RIGHT.iter())
+}
+
 /// `.tool-button`: icon (18) over the label (11.5px), at least 64 wide, padding 6/8, radius 8.
 fn tool_button(
     ui: &mut egui::Ui,
@@ -97,73 +158,23 @@ pub fn frame(p: &Palette) -> Frame {
 pub fn show(ui: &mut egui::Ui, has_selection: bool) -> Option<ToolbarAction> {
     let p = palette_of(ui);
     let mut clicked = None;
+    let mut draw = |ui: &mut egui::Ui, b: &ToolButton| {
+        let enabled = has_selection || !b.needs_selection;
+        if tool_button(ui, p, b.icon, b.label, enabled, b.primary) {
+            clicked = Some(b.action);
+        }
+    };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         brand(ui, p);
-        let mut button = |ui: &mut egui::Ui, icon, label, enabled, primary, action| {
-            if tool_button(ui, p, icon, label, enabled, primary) {
-                clicked = Some(action);
+        for (i, group) in GROUPS.iter().enumerate() {
+            if i > 0 {
+                separator(ui, p);
             }
-        };
-        button(
-            ui,
-            IconName::Plus,
-            "Add URL",
-            true,
-            true,
-            ToolbarAction::Add,
-        );
-        separator(ui, p);
-        button(
-            ui,
-            IconName::Play,
-            "Resume",
-            has_selection,
-            false,
-            ToolbarAction::Resume,
-        );
-        button(
-            ui,
-            IconName::Pause,
-            "Pause",
-            has_selection,
-            false,
-            ToolbarAction::Pause,
-        );
-        button(
-            ui,
-            IconName::Trash,
-            "Delete",
-            has_selection,
-            false,
-            ToolbarAction::Delete,
-        );
-        separator(ui, p);
-        button(
-            ui,
-            IconName::PlayAll,
-            "Start all",
-            true,
-            false,
-            ToolbarAction::StartAll,
-        );
-        button(
-            ui,
-            IconName::Stop,
-            "Stop all",
-            true,
-            false,
-            ToolbarAction::StopAll,
-        );
+            group.iter().for_each(|b| draw(ui, b));
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            button(
-                ui,
-                IconName::Sliders,
-                "Settings",
-                true,
-                false,
-                ToolbarAction::Settings,
-            );
+            RIGHT.iter().rev().for_each(|b| draw(ui, b));
         });
     });
     clicked

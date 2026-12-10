@@ -166,26 +166,6 @@ impl IconName {
     }
 }
 
-/// The toolbar's icons this slice (no Scheduler).
-pub const TOOLBAR: [IconName; 8] = [
-    IconName::Download,
-    IconName::Plus,
-    IconName::Play,
-    IconName::Pause,
-    IconName::Trash,
-    IconName::PlayAll,
-    IconName::Stop,
-    IconName::Sliders,
-];
-
-/// The sidebar's icons besides the categories' (no Instagram block this slice).
-pub const SIDEBAR: [IconName; 4] = [
-    IconName::List,
-    IconName::Download,
-    IconName::Check,
-    IconName::Queue,
-];
-
 /// The brand mark (`.brand-mark`) of each theme.
 pub const BRAND_LIGHT_URI: &str = "bytes://turbodl/brand-light.svg";
 pub const BRAND_DARK_URI: &str = "bytes://turbodl/brand-dark.svg";

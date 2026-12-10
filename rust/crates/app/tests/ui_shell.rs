@@ -11,6 +11,7 @@ use turbodl_app::ui::model::category_icon;
 use turbodl_app::ui::state::UiState;
 use turbodl_app::ui::status_bar;
 use turbodl_app::ui::theme::{self, Palette};
+use turbodl_app::ui::{sidebar, toolbar};
 use turbodl_core::manager::DownloadView;
 use turbodl_core::model::{Category, DownloadKind, DownloadRecord, DownloadStatus};
 use turbodl_core::settings::Settings;
@@ -94,6 +95,26 @@ fn visuals_use_the_palette() {
     }
 }
 
+#[test]
+fn the_theme_follows_the_system_and_is_light_when_it_says_nothing() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    assert_eq!(
+        ctx.options(|o| o.theme_preference),
+        egui::ThemePreference::System
+    );
+    // no system theme reported (as in a test): light, like the CSS outside the media query
+    assert_eq!(ctx.theme(), egui::Theme::Light);
+    assert_eq!(
+        ctx.style_of(egui::Theme::Dark).visuals,
+        theme::visuals(true)
+    );
+    assert_eq!(
+        ctx.style_of(egui::Theme::Light).visuals,
+        theme::visuals(false)
+    );
+}
+
 /// `PATHS` of `Icon.tsx`, read from the renderer's source.
 fn tsx_paths() -> Vec<(String, String)> {
     let file = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -131,18 +152,21 @@ fn every_category_has_an_icon() {
     }
 }
 
+/// The icons the toolbar and the sidebar draw.
+fn shell_icons() -> Vec<IconName> {
+    let mut icons: Vec<IconName> = toolbar::buttons().map(|b| b.icon).collect();
+    icons.extend(sidebar::lines().iter().filter_map(|line| match line {
+        sidebar::Line::Item { icon, .. } => Some(*icon),
+        sidebar::Line::Title(_) => None,
+    }));
+    icons
+}
+
 #[test]
 fn shell_icons_load_as_images() {
     let ctx = egui::Context::default();
     icons::install(&ctx);
-    let mut wanted: Vec<IconName> = icons::TOOLBAR.to_vec();
-    wanted.extend(icons::SIDEBAR);
-    wanted.extend(
-        Category::ALL
-            .iter()
-            .filter_map(|c| IconName::from_name(category_icon(*c))),
-    );
-    for icon in wanted {
+    for icon in shell_icons() {
         let hint = SizeHint::Size {
             width: 36,
             height: 36,
@@ -174,10 +198,63 @@ fn shell_icons_load_as_images() {
 }
 
 #[test]
-fn the_toolbar_has_no_scheduler_and_the_sidebar_no_instagram() {
-    assert!(!icons::TOOLBAR.contains(&IconName::Clock));
-    assert!(!icons::SIDEBAR.contains(&IconName::Bookmark));
-    assert!(!icons::SIDEBAR.contains(&IconName::User));
+fn the_toolbar_is_that_of_toolbar_tsx_without_the_scheduler() {
+    let labels: Vec<&str> = toolbar::buttons().map(|b| b.label).collect();
+    assert_eq!(
+        labels,
+        [
+            "Add URL",
+            "Resume",
+            "Pause",
+            "Delete",
+            "Start all",
+            "Stop all",
+            "Settings"
+        ]
+    );
+    let for_selection: Vec<&str> = toolbar::buttons()
+        .filter(|b| b.needs_selection)
+        .map(|b| b.label)
+        .collect();
+    assert_eq!(for_selection, ["Resume", "Pause", "Delete"]);
+    let primary: Vec<&str> = toolbar::buttons()
+        .filter(|b| b.primary)
+        .map(|b| b.label)
+        .collect();
+    assert_eq!(primary, ["Add URL"]);
+    assert!(!shell_icons().contains(&IconName::Clock));
+}
+
+#[test]
+fn the_sidebar_is_that_of_sidebar_tsx_without_instagram() {
+    let text: Vec<&str> = sidebar::lines()
+        .iter()
+        .map(|line| match line {
+            sidebar::Line::Title(text) => *text,
+            sidebar::Line::Item { label, .. } => *label,
+        })
+        .collect();
+    assert_eq!(
+        text,
+        [
+            "All downloads",
+            "Categories",
+            "Video",
+            "Music",
+            "Programs",
+            "Archives",
+            "Documents",
+            "Images",
+            "Other",
+            "Status",
+            "Active",
+            "Completed",
+            "Queue"
+        ]
+    );
+    let icons = shell_icons();
+    assert!(!icons.contains(&IconName::Bookmark));
+    assert!(!icons.contains(&IconName::User));
 }
 
 fn view(id: &str, status: DownloadStatus) -> DownloadView {

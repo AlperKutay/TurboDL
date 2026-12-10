@@ -1,6 +1,8 @@
 //! The sidebar (`Sidebar.tsx`, `.sidebar` / `.side-item` in `styles.css`): all downloads, the
 //! categories and the status filters with their counts. The Instagram block is not in this slice.
 
+use std::sync::LazyLock;
+
 use eframe::egui::{
     self, Align2, CornerRadius, CursorIcon, FontId, Frame, Margin, RichText, Sense, Vec2, vec2,
 };
@@ -88,37 +90,81 @@ fn item(
     response.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
+/// A line of the sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Line {
+    /// `.side-title` (written as in TS, shown uppercase).
+    Title(&'static str),
+    /// `.side-item`.
+    Item {
+        filter: Filter,
+        label: &'static str,
+        icon: IconName,
+    },
+}
+
+/// The sidebar, top to bottom (`Sidebar.tsx` without the Instagram block).
+pub fn lines() -> &'static [Line] {
+    static LINES: LazyLock<Vec<Line>> = LazyLock::new(|| {
+        let mut lines = vec![
+            Line::Item {
+                filter: Filter::All,
+                label: "All downloads",
+                icon: IconName::List,
+            },
+            Line::Title("Categories"),
+        ];
+        lines.extend(Category::ALL.into_iter().map(|category| Line::Item {
+            filter: Filter::Category(category),
+            label: category.label(),
+            icon: IconName::from_name(category_icon(category)).unwrap_or(IconName::File),
+        }));
+        lines.push(Line::Title("Status"));
+        lines.extend(
+            STATUS_FILTERS
+                .into_iter()
+                .map(|(status, label, icon)| Line::Item {
+                    filter: Filter::Status(status),
+                    label,
+                    icon,
+                }),
+        );
+        lines
+    });
+    &LINES
+}
+
+/// The number beside a filter.
+fn count_of(counts: &Counts, filter: Filter) -> usize {
+    match filter {
+        Filter::All => counts.all,
+        Filter::Category(category) => counts.category(category),
+        Filter::Status(StatusFilter::Active) => counts.active,
+        Filter::Status(StatusFilter::Completed) => counts.completed,
+        Filter::Status(StatusFilter::Queue) => counts.queue,
+    }
+}
+
 /// Draws the sidebar's contents; the filter clicked, if any.
-pub fn show(ui: &mut egui::Ui, counts: &Counts, filter: Filter) -> Option<Filter> {
+pub fn show(ui: &mut egui::Ui, counts: &Counts, current: Filter) -> Option<Filter> {
     let p = palette_of(ui);
     let mut chosen = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        let mut entry = |ui: &mut egui::Ui, f: Filter, label: &str, icon, count| {
-            if item(ui, p, icon, label, count, f == filter) {
-                chosen = Some(f);
+        for line in lines() {
+            match *line {
+                Line::Title(text) => title(ui, p, text),
+                Line::Item {
+                    filter,
+                    label,
+                    icon,
+                } => {
+                    let count = count_of(counts, filter);
+                    if item(ui, p, icon, label, count, filter == current) {
+                        chosen = Some(filter);
+                    }
+                }
             }
-        };
-        entry(ui, Filter::All, "All downloads", IconName::List, counts.all);
-        title(ui, p, "Categories");
-        for category in Category::ALL {
-            let icon = IconName::from_name(category_icon(category)).unwrap_or(IconName::File);
-            entry(
-                ui,
-                Filter::Category(category),
-                category.label(),
-                icon,
-                counts.category(category),
-            );
-        }
-        title(ui, p, "Status");
-        for (status, label, icon) in STATUS_FILTERS {
-            let count = match status {
-                StatusFilter::Active => counts.active,
-                StatusFilter::Completed => counts.completed,
-                StatusFilter::Queue => counts.queue,
-            };
-            entry(ui, Filter::Status(status), label, icon, count);
         }
     });
     chosen
