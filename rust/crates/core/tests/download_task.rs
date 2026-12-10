@@ -279,6 +279,35 @@ async fn falls_back_to_one_connection_when_ranges_only_work_for_the_probe() {
     );
 }
 
+/// Review Focus 5: a 206 whose `Content-Range` starts elsewhere than asked is not trusted.
+#[tokio::test]
+async fn falls_back_to_one_connection_when_a_range_answer_starts_elsewhere() {
+    let env = Env::new().await;
+    let data = random_bytes(3 * MB, 19);
+    env.server.set_file(
+        "/shifted.bin",
+        FileSpec {
+            shift_range_start: Some(1000),
+            ..FileSpec::new(data.clone())
+        },
+    );
+    let rec = run(env.record("/shifted.bin", "shifted.bin"), options(4)).await;
+    assert_eq!(rec.status, DownloadStatus::Completed);
+    assert!(!rec.resumable);
+    assert!(
+        !ranges(&env.server, 0).is_empty(),
+        "segments were asked for"
+    );
+    assert!(
+        env.server.requests().last().unwrap().range.is_none(),
+        "the file came from one request without a range"
+    );
+    assert_eq!(
+        sha(&std::fs::read(env.path("shifted.bin")).unwrap()),
+        sha(&data)
+    );
+}
+
 #[tokio::test]
 async fn splits_a_slow_segment_when_a_connection_becomes_free() {
     let env = Env::new().await;
@@ -560,7 +589,8 @@ async fn says_how_many_connections_the_server_allows_for_a_few_seconds() {
 /// Review Focus 1. 16 MiB rather than 8 MiB: with 4 connections 8 MiB plans 2 MiB segments, and a
 /// segment that has received a byte has less than `MIN_SPLIT_REMAINING` (2 MiB) left, so it could
 /// never be split. With 4 MiB segments the fast first one finishes and the slow ones are split.
-#[tokio::test]
+/// Multi-threaded so the workers really write while the pause lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pause_mid_split_resumes_to_identical_file() {
     let env = Env::new().await;
     let size = 16 * MB;

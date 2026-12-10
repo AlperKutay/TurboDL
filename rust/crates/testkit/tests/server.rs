@@ -116,6 +116,47 @@ async fn ranges_off_and_only_for_probe() {
 }
 
 #[tokio::test]
+async fn shifts_the_start_of_every_range_but_the_probe() {
+    let server = TestServer::start().await;
+    let data: Vec<u8> = (0..100u8).collect();
+    server.set_file(
+        "/shift",
+        FileSpec {
+            shift_range_start: Some(5),
+            ..FileSpec::new(data.clone())
+        },
+    );
+    let c = client();
+    let res = c
+        .get(server.url("/shift"))
+        .header("Range", "bytes=0-0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 206);
+    assert_eq!(res.headers()["content-range"], "bytes 0-0/100");
+    let res = c
+        .get(server.url("/shift"))
+        .header("Range", "bytes=10-19")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 206);
+    assert_eq!(res.headers()["content-range"], "bytes 15-19/100");
+    assert_eq!(res.bytes().await.unwrap().as_ref(), &data[15..20]);
+    let res = c
+        .get(server.url("/shift"))
+        .header("Range", "bytes=98-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.headers()["content-range"], "bytes 99-99/100");
+    let res = c.get(server.url("/shift")).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(res.bytes().await.unwrap().as_ref(), &data[..]);
+}
+
+#[tokio::test]
 async fn throttles_per_response() {
     let server = TestServer::start().await;
     server.set_file(

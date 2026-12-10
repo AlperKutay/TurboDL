@@ -33,6 +33,9 @@ pub struct FileSpec {
     pub ranges: bool,
     /// Honour only the `bytes=0-0` probe range; answer every other range with 200.
     pub ranges_only_for_probe: bool,
+    /// Answer every range but the `bytes=0-0` probe from this many bytes later than asked (at most
+    /// the range's last byte); the `Content-Range` and the body agree.
+    pub shift_range_start: Option<u64>,
     pub content_type: Option<String>,
     pub content_disposition: Option<String>,
     pub etag: Option<String>,
@@ -62,6 +65,7 @@ impl FileSpec {
             data: data.into(),
             ranges: true,
             ranges_only_for_probe: false,
+            shift_range_start: None,
             content_type: None,
             content_disposition: None,
             etag: None,
@@ -446,6 +450,11 @@ async fn handle(
         start = from;
         end = to.map_or(total - 1, |t| t.min(total - 1));
         status = 206;
+        if let Some(shift) = spec.shift_range_start
+            && range.as_deref() != Some("bytes=0-0")
+        {
+            start = (start + shift).min(end);
+        }
     }
 
     let mut res = Response::new(Body::empty());
