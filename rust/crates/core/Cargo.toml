@@ -11,11 +11,14 @@ serde_json.workspace = true
 regex.workspace = true
 url.workspace = true
 percent-encoding.workspace = true
-tokio = { workspace = true, features = ["macros", "sync"] }
+tokio = { workspace = true, features = ["macros", "sync", "net"] }
 tokio-util.workspace = true
 reqwest.workspace = true
 futures-util.workspace = true
 bytes = "1"
+axum = { version = "0.8", default-features = false, features = ["tokio"] }
+async-trait = "0.1"
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 
 [dev-dependencies]
 sha2 = "0.10"

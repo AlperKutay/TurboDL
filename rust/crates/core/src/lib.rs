@@ -1,5 +1,6 @@
 //! TurboDL core: download model, engine and bridge.
 
+pub mod bridge;
 pub mod categories;
 pub mod consts;
 pub mod engine;
