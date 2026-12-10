@@ -772,11 +772,11 @@ impl AppCore {
     /// as queued, to start again with the app), writes state.json and settings.json now, closes
     /// the bridge and frees the data folder. A second call does nothing.
     pub async fn shutdown(&self) -> io::Result<()> {
-        if self.quitting.is_cancelled() {
+        // closing the tracker is atomic: only the first call goes on
+        if !self.commands.close() {
             return Ok(());
         }
         self.quitting.cancel();
-        self.commands.close();
         let _ = tokio::time::timeout(self.quit_wait, self.commands.wait()).await;
         self.closed.store(true, Ordering::SeqCst);
         // a settings change in flight finishes (and saves) before the flush below

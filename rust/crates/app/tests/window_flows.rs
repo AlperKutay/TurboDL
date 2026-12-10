@@ -314,9 +314,7 @@ fn a_pasted_link_is_checked_at_once_and_errors_stay_in_the_dialog() {
 
     let missing = s.url("/files/missing.zip");
     s.frame(vec![Event::Paste(missing)]);
-    // checked at once ("Checking…"), then the answer shows under the address
-    let out = s.frame(vec![]);
-    assert!(has(&out, "Checking…"));
+    // the answer shows under the address
     let out = s.until("the answer", |out, _| has(out, "Add"));
     assert!(has(&out, "Download address"), "the dialog stays");
     assert!(!has(&out, DETAILS));
@@ -324,6 +322,63 @@ fn a_pasted_link_is_checked_at_once_and_errors_stay_in_the_dialog() {
     s.key(Key::Escape);
     let out = s.frame(vec![]);
     assert!(!has(&out, "Download address"));
+}
+
+/// A server that answers its one request only once `release` gets a message.
+fn slow_server() -> (String, std::sync::mpsc::Sender<()>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/slow.zip",
+        listener.local_addr().unwrap().port()
+    );
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+        }
+        if wait.recv().is_err() {
+            return;
+        }
+        let _ = stream.write_all(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/zip\r\n\
+              Content-Range: bytes 0-0/2000\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+        );
+    });
+    (url, release)
+}
+
+/// Review Focus 1: while a link is being checked the window keeps drawing (and answering).
+#[test]
+fn a_slow_link_check_never_holds_the_window() {
+    let mut s = Shell::start();
+    s.frame(vec![]);
+    let (url, release) = slow_server();
+    s.frame(vec![Event::Paste(url)]);
+    let mut slowest = Duration::ZERO;
+    for _ in 0..20 {
+        let started = Instant::now();
+        let out = s.frame(vec![]);
+        slowest = slowest.max(started.elapsed());
+        assert!(has(&out, "Checking…"), "still checking");
+        assert!(!has(&out, DETAILS));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        slowest < Duration::from_millis(500),
+        "a frame took {slowest:?}"
+    );
+    release.send(()).unwrap();
+    let out = s.until("the confirmation window", |out, _| has(out, DETAILS));
+    assert_eq!(field_value(&out, "File name").as_deref(), Some("slow.zip"));
 }
 
 #[test]

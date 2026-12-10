@@ -373,12 +373,18 @@ impl eframe::App for MainWindow {
             self.state.apply(event);
         }
         self.open_confirmations(ctx);
-        if let Some(rx) = &self.prefill
-            && let Ok(url) = rx.try_recv()
-        {
-            self.prefill = None;
-            if self.modal.is_none() {
-                self.show_add_url(url, false);
+        if let Some(rx) = &self.prefill {
+            let url = match rx.try_recv() {
+                Ok(url) => Some(url),
+                Err(mpsc::TryRecvError::Empty) => None,
+                // the reading thread died: open it empty, as TS does when the read fails
+                Err(mpsc::TryRecvError::Disconnected) => Some(String::new()),
+            };
+            if let Some(url) = url {
+                self.prefill = None;
+                if self.modal.is_none() {
+                    self.show_add_url(url, false);
+                }
             }
         }
         self.poll_modal();
