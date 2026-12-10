@@ -3,9 +3,10 @@
 
 use std::collections::HashMap;
 
+use chrono::{DateTime, Local, TimeZone};
 use turbodl_core::format::{format_eta, format_percent, format_size, format_speed, status_label};
 use turbodl_core::manager::DownloadView;
-use turbodl_core::model::{Category, DownloadStatus};
+use turbodl_core::model::{Category, DownloadKind, DownloadStatus, Segment};
 
 use crate::core::BridgeStatus;
 
@@ -56,7 +57,7 @@ pub fn filter_downloads(list: &[DownloadView], filter: Filter) -> Vec<DownloadVi
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Counts {
     pub all: usize,
-    categories: HashMap<Category, usize>,
+    pub categories: HashMap<Category, usize>,
     pub active: usize,
     pub completed: usize,
     pub queue: usize,
@@ -107,6 +108,31 @@ pub struct RowText {
     pub status: String,
     pub speed: String,
     pub eta: String,
+    /// The "Added" cell, local time.
+    pub date: String,
+    /// The progress bar's tooltip: the error, else the label.
+    pub status_tooltip: String,
+    /// The file name's tooltip.
+    pub name_tooltip: String,
+}
+
+/// TS `formatDate` in a given zone: en-GB "dd/mm/yyyy, hh:mm".
+pub fn format_date_in<Tz: TimeZone>(ts_ms: i64, zone: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    match DateTime::from_timestamp_millis(ts_ms) {
+        Some(utc) => utc
+            .with_timezone(zone)
+            .format("%d/%m/%Y, %H:%M")
+            .to_string(),
+        None => "Invalid Date".to_string(),
+    }
+}
+
+/// TS `formatDate`: local time.
+pub fn format_date(ts_ms: i64) -> String {
+    format_date_in(ts_ms, &Local)
 }
 
 /// What `DownloadTable.tsx` renders for a download.
@@ -132,6 +158,11 @@ pub fn row_text(d: &DownloadView) -> RowText {
             (status, _) => status_label(status).to_string(),
         }
     };
+    let status_tooltip = r
+        .error
+        .clone()
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| status.clone());
     let downloading = r.status == DownloadStatus::Downloading;
     RowText {
         name: r.filename.clone(),
@@ -148,6 +179,88 @@ pub fn row_text(d: &DownloadView) -> RowText {
         } else {
             String::new()
         },
+        date: format_date(r.created_at),
+        status_tooltip,
+        name_tooltip: r.filename.clone(),
+    }
+}
+
+/// One filled stretch of the details panel's segment bar, as fractions of its width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SegmentFill {
+    pub left: f32,
+    pub width: f32,
+}
+
+/// The texts of the details panel (`DetailsPanel.tsx`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetailsText {
+    pub filename: String,
+    /// The badge.
+    pub status: &'static str,
+    /// "Downloaded" row: "received / size".
+    pub downloaded: String,
+    pub connection: String,
+    pub error: Option<String>,
+    pub segments: Vec<SegmentFill>,
+}
+
+/// TS `connectionText`.
+fn connection_text(d: &DownloadView) -> String {
+    if d.record.kind == DownloadKind::Ytdlp {
+        "via yt-dlp".to_string()
+    } else if d.record.status == DownloadStatus::Downloading {
+        format!("{} connections", d.connections)
+    } else if d.record.resumable {
+        "Can be resumed".to_string()
+    } else {
+        "Cannot be resumed".to_string()
+    }
+}
+
+/// What `DetailsPanel.tsx` renders for a download.
+pub fn details_text(d: &DownloadView) -> DetailsText {
+    let r = &d.record;
+    let segments = match r.size.filter(|s| *s > 0) {
+        None => vec![SegmentFill {
+            left: 0.0,
+            width: if r.status == DownloadStatus::Completed {
+                1.0
+            } else {
+                0.0
+            },
+        }],
+        Some(size) => {
+            let whole = [Segment {
+                start: 0,
+                end: size - 1,
+                received: r.received,
+            }];
+            let list = if r.segments.is_empty() {
+                &whole[..]
+            } else {
+                &r.segments[..]
+            };
+            list.iter()
+                .map(|s| SegmentFill {
+                    left: (s.start as f64 / size as f64) as f32,
+                    width: (s.received.min(s.end.saturating_sub(s.start) + 1) as f64 / size as f64)
+                        as f32,
+                })
+                .collect()
+        }
+    };
+    DetailsText {
+        filename: r.filename.clone(),
+        status: status_label(r.status),
+        downloaded: format!(
+            "{} / {}",
+            format_size(Some(r.received)),
+            format_size(r.size)
+        ),
+        connection: connection_text(d),
+        error: r.error.clone().filter(|e| !e.is_empty()),
+        segments,
     }
 }
 

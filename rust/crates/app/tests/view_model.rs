@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 
+use chrono::FixedOffset;
 use turbodl_app::core::BridgeStatus;
 use turbodl_app::ui::model::{
-    Filter, StatusFilter, category_icon, filter_downloads, matches_filter, row_text,
-    sidebar_counts, status_bar_text,
+    Filter, SegmentFill, StatusFilter, category_icon, details_text, filter_downloads,
+    format_date_in, matches_filter, row_text, sidebar_counts, status_bar_text,
 };
 use turbodl_core::manager::DownloadView;
-use turbodl_core::model::{Category, DownloadKind, DownloadRecord, DownloadStatus};
+use turbodl_core::model::{Category, DownloadKind, DownloadRecord, DownloadStatus, Segment};
 
 fn view(id: &str, patch: impl FnOnce(&mut DownloadView)) -> DownloadView {
     let mut v = DownloadView {
@@ -227,4 +228,177 @@ fn status_bar_text_counts_downloading_files() {
         view("c", |_| {}),
     ];
     assert_eq!(status_bar_text(&two, &ok).0, "2 downloading · 2.0 KB/s");
+}
+
+#[test]
+fn date_is_en_gb_in_the_given_zone() {
+    // 2026-03-05 14:07:09 UTC
+    let ts = 1_772_719_629_000;
+    assert_eq!(
+        format_date_in(ts, &FixedOffset::east_opt(0).unwrap()),
+        "05/03/2026, 14:07"
+    );
+    assert_eq!(
+        format_date_in(ts, &FixedOffset::east_opt(3 * 3600).unwrap()),
+        "05/03/2026, 17:07"
+    );
+    assert_eq!(
+        format_date_in(ts, &FixedOffset::west_opt(15 * 3600).unwrap()),
+        "04/03/2026, 23:07"
+    );
+}
+
+#[test]
+fn row_has_date_and_tooltips() {
+    let v = view("a", |v| {
+        v.record.status = DownloadStatus::Error;
+        v.record.error = Some("HTTP 500".into());
+    });
+    let row = row_text(&v);
+    assert!(row.date.contains('/') && row.date.contains(", "));
+    assert_eq!(row.status_tooltip, "HTTP 500");
+    assert_eq!(row.name_tooltip, "a.zip");
+    let plain = view("a", |v| v.record.status = DownloadStatus::Paused);
+    assert_eq!(row_text(&plain).status_tooltip, "Paused · 0%");
+    let noted = view("a", |v| v.note = Some("Joining".into()));
+    assert_eq!(row_text(&noted).status_tooltip, "Joining");
+}
+
+#[test]
+fn row_edge_cases() {
+    let empty_note = view("a", |v| {
+        v.record.status = DownloadStatus::Paused;
+        v.note = Some(String::new());
+    });
+    assert_eq!(row_text(&empty_note).status, "Paused · 0%");
+
+    let zero = view("a", |v| {
+        v.record.status = DownloadStatus::Downloading;
+        v.record.size = Some(0);
+        v.record.received = 2048;
+    });
+    let row = row_text(&zero);
+    assert_eq!(row.status, "2.0 KB");
+    assert_eq!(row.progress, 0.0);
+
+    let over = view("a", |v| {
+        v.record.status = DownloadStatus::Downloading;
+        v.record.received = 250;
+    });
+    assert_eq!(row_text(&over).status, "250%");
+}
+
+#[test]
+fn details_header_downloaded_and_error() {
+    let v = view("a", |v| {
+        v.record.status = DownloadStatus::Error;
+        v.record.size = Some(2048);
+        v.record.received = 1024;
+        v.record.error = Some("boom".into());
+    });
+    let t = details_text(&v);
+    assert_eq!(t.filename, "a.zip");
+    assert_eq!(t.status, "Error");
+    assert_eq!(t.downloaded, "1.0 KB / 2.0 KB");
+    assert_eq!(t.error.as_deref(), Some("boom"));
+    let none = details_text(&view("a", |v| v.record.error = Some(String::new())));
+    assert_eq!(none.error, None);
+    assert_eq!(
+        details_text(&view("a", |v| v.record.size = None)).downloaded,
+        "0 B / —"
+    );
+}
+
+#[test]
+fn details_connection_text() {
+    let conn = |f: fn(&mut DownloadView)| details_text(&view("a", f)).connection;
+    assert_eq!(conn(|v| v.record.kind = DownloadKind::Ytdlp), "via yt-dlp");
+    assert_eq!(
+        conn(|v| {
+            v.record.kind = DownloadKind::Ytdlp;
+            v.record.status = DownloadStatus::Downloading;
+        }),
+        "via yt-dlp"
+    );
+    assert_eq!(
+        conn(|v| {
+            v.record.status = DownloadStatus::Downloading;
+            v.connections = 8;
+        }),
+        "8 connections"
+    );
+    assert_eq!(conn(|v| v.record.resumable = true), "Can be resumed");
+    assert_eq!(conn(|v| v.record.resumable = false), "Cannot be resumed");
+}
+
+#[test]
+fn details_segment_bar() {
+    // unknown size
+    let unknown = details_text(&view("a", |v| v.record.size = None));
+    assert_eq!(
+        unknown.segments,
+        [SegmentFill {
+            left: 0.0,
+            width: 0.0
+        }]
+    );
+    let done = details_text(&view("a", |v| {
+        v.record.size = None;
+        v.record.status = DownloadStatus::Completed;
+    }));
+    assert_eq!(
+        done.segments,
+        [SegmentFill {
+            left: 0.0,
+            width: 1.0
+        }]
+    );
+
+    // no segments: one stretch of what was received
+    let single = details_text(&view("a", |v| v.record.received = 40));
+    assert_eq!(
+        single.segments,
+        [SegmentFill {
+            left: 0.0,
+            width: 0.4
+        }]
+    );
+
+    // several segments; received is capped at the segment's length
+    let many = details_text(&view("a", |v| {
+        v.record.segments = vec![
+            Segment {
+                start: 0,
+                end: 49,
+                received: 50,
+            },
+            Segment {
+                start: 50,
+                end: 99,
+                received: 25,
+            },
+            Segment {
+                start: 100,
+                end: 109,
+                received: 99,
+            },
+        ];
+    }));
+    assert_eq!(
+        many.segments,
+        [
+            SegmentFill {
+                left: 0.0,
+                width: 0.5
+            },
+            SegmentFill {
+                left: 0.5,
+                width: 0.25
+            },
+            SegmentFill {
+                left: 1.0,
+                width: 0.1
+            },
+        ]
+    );
 }

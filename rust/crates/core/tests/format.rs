@@ -37,6 +37,7 @@ fn eta_durations() {
     assert_eq!(format_eta(Some(125.0)), "2 min 5 s");
     assert_eq!(format_eta(Some(3700.0)), "1 h 1 min");
     assert_eq!(format_eta(Some(90000.0)), "1 d 1 h");
+    assert_eq!(format_eta(Some(59.5)), "1 min 0 s");
     assert_eq!(format_eta(None), "—");
     assert_eq!(format_eta(Some(f64::INFINITY)), "—");
 }
