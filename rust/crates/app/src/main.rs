@@ -18,6 +18,7 @@ use turbodl_app::autostart::{Autostart, LaunchAtLogin};
 use turbodl_app::core::{AppCore, AppPaths, StartError, StartOptions};
 use turbodl_app::instance::{self, ShowServer};
 use turbodl_app::ui::{self, WindowCommand, WindowRemote, tray::Tray};
+use turbodl_app::{clipboard, notify};
 
 struct Args {
     port: Option<u16>,
@@ -127,7 +128,22 @@ fn main() {
         let server = server
             .inspect_err(|err| eprintln!("A second launch cannot show this window: {err}"))
             .ok();
-        if let Err(err) = run_window(core.clone(), args.hidden, remote) {
+        // headless runs (the integration tests) never read the clipboard or show toasts
+        let background = runtime.enter();
+        let watchers = [
+            clipboard::follow_setting(
+                core.clone(),
+                Arc::new(clipboard::SystemClipboard),
+                clipboard::POLL_INTERVAL,
+            ),
+            notify::follow_completions(core.clone(), Arc::new(notify::SystemNotifier)),
+        ];
+        drop(background);
+        let result = run_window(core.clone(), args.hidden, remote);
+        for watcher in watchers {
+            watcher.abort();
+        }
+        if let Err(err) = result {
             window_error = Some(format!("Cannot open the window: {err}"));
         }
         if let Some(server) = server {

@@ -2,6 +2,7 @@
 
 pub mod bridge;
 pub mod categories;
+pub mod clipboard;
 pub mod consts;
 pub mod engine;
 pub mod filename;

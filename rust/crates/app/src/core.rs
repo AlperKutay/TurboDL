@@ -60,6 +60,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use turbodl_core::bridge::BridgeServer;
 use turbodl_core::categories::categorize;
+use turbodl_core::clipboard::clipboard_link;
 use turbodl_core::engine::http::HttpClient;
 use turbodl_core::engine::probe::probe;
 use turbodl_core::filename::sanitize_filename;
@@ -296,6 +297,8 @@ pub struct AppCore {
     launch_at_login: Option<Arc<dyn LaunchAtLogin>>,
     events: broadcast::Sender<CoreEvent>,
     waker: Mutex<Option<Waker>>,
+    /// The text TurboDL last put on the clipboard itself, until something else is copied.
+    own_clipboard_text: Mutex<Option<String>>,
     forwarder: Mutex<Option<JoinHandle<()>>>,
     /// Held until `shutdown` (or drop): two copies on one data folder would run the same downloads
     /// into the same files and overwrite each other's state.json.
@@ -398,6 +401,7 @@ impl AppCore {
             launch_at_login: options.launch_at_login,
             events,
             waker: Mutex::new(None),
+            own_clipboard_text: Mutex::new(None),
             forwarder: Mutex::new(None),
             instance_lock: Mutex::new(Some(instance_lock)),
             me: me.clone(),
@@ -736,6 +740,47 @@ impl AppCore {
 
     pub fn cancel_pending(&self, pending_id: &str) {
         self.pending.take(pending_id);
+    }
+
+    /// TS `noteOwnClipboardText`: text TurboDL puts on the clipboard itself ("Copy link") must
+    /// not come back as a new download.
+    pub fn note_own_clipboard_text(&self, text: &str) {
+        *lock(&self.own_clipboard_text) = Some(text.trim().to_string());
+    }
+
+    /// TS `handleClipboardText`: newly copied text that is a link to a listed file type, and not
+    /// one already in the list, opens the confirmation window.
+    pub async fn handle_clipboard_text(&self, text: &str) {
+        {
+            let mut own = lock(&self.own_clipboard_text);
+            if own.as_deref() == Some(text.trim()) {
+                return;
+            }
+            *own = None;
+        }
+        let settings = self.settings();
+        if !settings.watch_clipboard {
+            return;
+        }
+        let Some(url) = clipboard_link(text, &settings.capture_extensions) else {
+            return;
+        };
+        if self.is_known_url(&url) {
+            return;
+        }
+        let _ = self
+            .handle_download_request(DownloadRequest {
+                url,
+                referrer: None,
+                cookies: None,
+                user_agent: None,
+                filename: None,
+                file_size: None,
+                mime: None,
+                source: CaptureSource::Clipboard,
+                cookie_jar: None,
+            })
+            .await;
     }
 
     /// TS `isKnownUrl`: waiting for confirmation, or in the list and not completed.

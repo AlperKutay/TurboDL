@@ -21,6 +21,7 @@ dirs = "6"
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "glow", "wayland", "x11"] }
 egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
 getrandom = "0.4"
+notify-rust = "4.19.0"
 opener = { version = "0.9", features = ["reveal"] }
 pollster = "0.4"
 rfd = "0.18"
@@ -43,6 +44,7 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 reqwest.workspace = true
 sha2 = "0.10"
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 turbodl-testkit.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]

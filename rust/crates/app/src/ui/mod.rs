@@ -345,6 +345,8 @@ impl MainWindow {
             MenuAction::Resume => self.core.resume(menu.ids),
             MenuAction::CopyLink => {
                 if let Some(d) = self.state.get(&menu.id) {
+                    // the clipboard watcher must not offer TurboDL's own copy as a new download
+                    self.core.note_own_clipboard_text(&d.record.url);
                     ctx.copy_text(d.record.url.clone());
                 }
             }

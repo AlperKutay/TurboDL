@@ -10,10 +10,11 @@
 //! assertion is not ported: a pending download ends only through `confirm_download` or
 //! `cancel_pending`, which its own window calls, so there is no close event.
 //!
-//! Deferred to Task 8 (clipboard watcher): "offers a copied download link in the confirmation
-//! window, even when confirmation is off" (the watcher part), "ignores copied text that is not a
-//! listed download link, pages and dead links", "ignores a link TurboDL itself copied, such as
-//! 'Copy link' on a finished download", "does not watch the clipboard when switched off".
+//! The clipboard cases ("offers a copied download link in the confirmation window, even when
+//! confirmation is off", "ignores copied text that is not a listed download link, pages and dead
+//! links", "ignores a link TurboDL itself copied, such as 'Copy link' on a finished download",
+//! "does not watch the clipboard when switched off") are translated too, at `handle_clipboard_text`
+//! level; the polling itself is `tests/clipboard_watch.rs`.
 //!
 //! Skipped (not in this slice: media/yt-dlp, Instagram, extension install, Telegram, scheduler,
 //! CLI, jobs API): "opens the media dialog for a manually added web page", "turns a detected media
@@ -1251,4 +1252,91 @@ async fn an_entry_refreshed_at_start_follows_the_saved_setting() {
         assert_eq!(login.calls(), [enabled]);
         f.core.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offers_a_copied_download_link_in_the_confirmation_window_even_when_confirmation_is_off() {
+    let server = server_with_zip().await;
+    let mut f = start(json!({ "confirmBeforeDownload": false })).await;
+    let url = server.url("/files/a.zip");
+    f.core.handle_clipboard_text(&format!("  {url} ")).await;
+    let id = f.pending_opened().await;
+    let pending = f.core.get_pending(&id).unwrap();
+    assert_eq!(pending.source, CaptureSource::Clipboard);
+    assert_eq!(pending.item.filename, "a.zip");
+    // waiting for confirmation: not offered a second time
+    f.core.handle_clipboard_text(&url).await;
+    assert_eq!(f.drain().len(), 0);
+    f.core
+        .confirm_download(
+            &id,
+            decision("a.zip", &f.root.path().join("x"), Mode::Later),
+        )
+        .unwrap();
+    // in the list and not completed: still not offered again
+    f.core.handle_clipboard_text(&url).await;
+    assert!(
+        !f.drain()
+            .iter()
+            .any(|e| matches!(e, CoreEvent::PendingOpened(_)))
+    );
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ignores_copied_text_that_is_not_a_listed_download_link_pages_and_dead_links() {
+    let server = server_with_zip().await;
+    server.set_file(
+        "/fake.zip",
+        FileSpec {
+            content_type: Some("text/html".into()),
+            ..FileSpec::new(b"<html></html>".to_vec())
+        },
+    );
+    let mut f = start(json!({})).await;
+    for text in [
+        "merhaba".to_string(),
+        server.url("/page"),
+        server.url("/fake.zip"),
+        server.url("/nope.zip"),
+    ] {
+        f.core.handle_clipboard_text(&text).await;
+    }
+    assert!(
+        !f.drain()
+            .iter()
+            .any(|e| matches!(e, CoreEvent::PendingOpened(_)))
+    );
+    assert!(f.core.snapshot().pending.is_empty());
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ignores_a_link_turbodl_itself_copied_until_something_else_was_copied() {
+    let server = server_with_zip().await;
+    let mut f = start(json!({})).await;
+    let own = server.url("/files/a.zip");
+    f.core.note_own_clipboard_text(&own);
+    f.core.handle_clipboard_text(&own).await;
+    assert!(f.core.snapshot().pending.is_empty());
+    // once something else was copied, the same link copied from a browser counts again
+    f.core.handle_clipboard_text("merhaba").await;
+    f.core.handle_clipboard_text(&own).await;
+    f.pending_opened().await;
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn does_not_watch_the_clipboard_when_switched_off() {
+    let server = server_with_zip().await;
+    let f = start(json!({ "watchClipboard": false })).await;
+    f.core
+        .handle_clipboard_text(&server.url("/files/a.zip"))
+        .await;
+    assert!(f.core.snapshot().pending.is_empty());
+    f.core.shutdown().await.unwrap();
+    server.close().await;
 }
