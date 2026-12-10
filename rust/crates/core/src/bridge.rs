@@ -385,6 +385,32 @@ async fn handle(State(shared): State<Arc<Shared>>, req: Request) -> Response {
     send(StatusCode::NOT_FOUND, json!({"error": "not found"}))
 }
 
+/// How long to wait after a failed `accept()` before trying again.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Calls `accept` until `shutdown`, handing every connection to `serve`. A failed accept (e.g.
+/// too many open files) waits `ACCEPT_RETRY_DELAY` instead of retrying at full CPU.
+async fn accept_loop<C, F>(
+    mut accept: impl FnMut() -> F,
+    shutdown: &CancellationToken,
+    mut serve: impl FnMut(C),
+) where
+    F: Future<Output = io::Result<C>>,
+{
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            accepted = accept() => match accepted {
+                Ok(conn) => serve(conn),
+                Err(_) => tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(ACCEPT_RETRY_DELAY) => {}
+                },
+            },
+        }
+    }
+}
+
 /// The running bridge. Dropping it stops the server like `close()`.
 pub struct BridgeServer {
     port: u16,
@@ -405,21 +431,20 @@ impl BridgeServer {
             let shutdown = shutdown.clone();
             async move {
                 let mut connections = JoinSet::new();
-                loop {
-                    tokio::select! {
-                        _ = shutdown.cancelled() => break,
-                        accepted = listener.accept() => {
-                            let Ok((stream, _)) = accepted else { continue };
-                            let service = TowerToHyperService::new(app.clone());
-                            while connections.try_join_next().is_some() {}
-                            connections.spawn(async move {
-                                let _ = Builder::new(TokioExecutor::new())
-                                    .serve_connection(TokioIo::new(stream), service)
-                                    .await;
-                            });
-                        }
-                    }
-                }
+                accept_loop(
+                    || listener.accept(),
+                    &shutdown,
+                    |(stream, _)| {
+                        let service = TowerToHyperService::new(app.clone());
+                        while connections.try_join_next().is_some() {}
+                        connections.spawn(async move {
+                            let _ = Builder::new(TokioExecutor::new())
+                                .serve_connection(TokioIo::new(stream), service)
+                                .await;
+                        });
+                    },
+                )
+                .await;
                 // Dropping the set aborts every open connection.
                 drop(connections);
             }
@@ -447,5 +472,35 @@ impl BridgeServer {
 impl Drop for BridgeServer {
     fn drop(&mut self) {
         self.shutdown.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::time::Instant;
+
+    use super::*;
+
+    /// A failing `accept()` (e.g. too many open files) must not be retried at full CPU.
+    #[tokio::test]
+    async fn a_failing_accept_waits_before_retrying() {
+        let shutdown = CancellationToken::new();
+        let calls = Cell::new(0u32);
+        let started = Instant::now();
+        accept_loop(
+            || {
+                calls.set(calls.get() + 1);
+                // stops a spinning loop too, so a regression fails instead of hanging
+                if started.elapsed() >= Duration::from_millis(350) || calls.get() >= 10_000 {
+                    shutdown.cancel();
+                }
+                async { Err::<(), _>(io::Error::other("too many open files")) }
+            },
+            &shutdown,
+            |()| {},
+        )
+        .await;
+        assert!(calls.get() <= 6, "{} accept calls in 350 ms", calls.get());
     }
 }
