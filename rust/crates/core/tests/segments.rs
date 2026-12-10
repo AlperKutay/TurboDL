@@ -87,3 +87,48 @@ fn inserts_by_start_and_validates_coverage() {
     assert!(is_segment_done(&segs[0]));
     assert!(!is_segment_done(&segs[1]));
 }
+
+#[test]
+fn corrupted_segments_do_not_panic() {
+    let bad = seg(10, 5, 3);
+    assert_eq!(segment_len(&bad), 0);
+    assert!(is_segment_done(&bad));
+    assert_eq!(total_received(&[bad]), 0);
+    assert!(!segments_valid(&[bad], 10));
+    assert!(!segments_valid(&[seg(0, u64::MAX, 0)], u64::MAX));
+}
+
+#[test]
+fn split_never_chooses_an_empty_or_one_byte_remainder() {
+    // zero bytes left (position == end + 1) and position beyond the end
+    let mut segs = vec![seg(0, 9, 10)];
+    assert_eq!(split_largest(&mut segs, &[0], |_| 10, 0), None);
+    assert_eq!(split_largest(&mut segs, &[0], |_| 50, 0), None);
+    // one byte left, min_remaining 0 and 1
+    let mut segs = vec![seg(0, 9, 9)];
+    assert_eq!(split_largest(&mut segs, &[0], |_| 9, 0), None);
+    assert_eq!(split_largest(&mut segs, &[0], |_| 9, 1), None);
+    assert_eq!(segs[0].end, 9);
+    // a zero-left segment loses to a segment with bytes left
+    let mut segs = vec![seg(0, 9, 10), seg(10, 19, 0)];
+    let right = split_largest(&mut segs, &[0, 10], |_| 10, 0).unwrap();
+    assert_eq!(right.start, 15);
+    assert_eq!(segs[1].end, 14);
+}
+
+#[test]
+fn split_with_two_bytes_left_and_min_zero_leaves_both_halves_non_empty() {
+    let mut segs = vec![seg(0, 9, 8)];
+    let right = split_largest(&mut segs, &[0], |_| 8, 0).unwrap();
+    assert_eq!(right, seg(9, 9, 0));
+    assert_eq!(segs[0].end, 8);
+    // a size-0-like segment at the start of the file
+    let mut segs = vec![seg(0, 0, 0)];
+    assert_eq!(split_largest(&mut segs, &[0], |_| 0, 0), None);
+}
+
+#[test]
+fn split_does_not_overflow_at_u64_max() {
+    let mut segs = vec![seg(0, u64::MAX, 0)];
+    assert!(split_largest(&mut segs, &[0], |_| u64::MAX, 0).is_none());
+}

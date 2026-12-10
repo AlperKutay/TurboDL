@@ -29,7 +29,7 @@ pub fn plan_segments(size: u64, connections: usize) -> Vec<Segment> {
 }
 
 pub fn segment_len(s: &Segment) -> u64 {
-    s.end - s.start + 1
+    s.end.saturating_add(1).saturating_sub(s.start)
 }
 
 pub fn is_segment_done(s: &Segment) -> bool {
@@ -60,8 +60,9 @@ pub fn split_largest(
             continue;
         };
         let pos = position(start);
-        let left = (segments[index].end + 1).saturating_sub(pos);
-        if left >= min_remaining && best.is_none_or(|(_, _, best_left)| left > best_left) {
+        let left = segments[index].end.saturating_add(1).saturating_sub(pos);
+        // At least 2 bytes must be left so the halves are both non-empty (mid > pos).
+        if left >= min_remaining.max(2) && best.is_none_or(|(_, _, best_left)| left > best_left) {
             best = Some((index, pos, left));
         }
     }
@@ -93,7 +94,10 @@ pub fn segments_valid(segments: &[Segment], size: u64) -> bool {
         if s.start != expected || s.end < s.start || s.received > segment_len(s) {
             return false;
         }
-        expected = s.end + 1;
+        let Some(next) = s.end.checked_add(1) else {
+            return false;
+        };
+        expected = next;
     }
     expected == size
 }
