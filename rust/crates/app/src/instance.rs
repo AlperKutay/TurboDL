@@ -39,7 +39,12 @@ impl ShowServer {
         let token = new_token()?;
         let file = data_dir.join(FILE_NAME);
         let temp = data_dir.join(format!("{FILE_NAME}.tmp"));
-        std::fs::write(&temp, json!({ "port": port, "token": token }).to_string())?;
+        write_private(
+            &temp,
+            json!({ "port": port, "token": token })
+                .to_string()
+                .as_bytes(),
+        )?;
         std::fs::rename(&temp, &file)?;
         std::thread::Builder::new()
             .name("show-server".into())
@@ -66,6 +71,18 @@ impl ShowServer {
     pub fn remove_file(&self) {
         let _ = std::fs::remove_file(&self.file);
     }
+}
+
+/// Writes a file only its owner can read on Unix (on Windows the data folder's ACL, the user's
+/// profile, already does that).
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // the mode only applies to a new file
+    let _ = std::fs::remove_file(path);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(bytes)
 }
 
 /// 32 random bytes as hex.

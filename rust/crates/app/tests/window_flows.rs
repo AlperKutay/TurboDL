@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use eframe::App;
 use eframe::egui::{
     self, Event, FullOutput, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2,
-    RawInput, Rect, TouchPhase, Vec2, ViewportCommand, ViewportEvent, ViewportId, pos2,
+    RawInput, Rect, TouchPhase, Vec2, ViewportCommand, ViewportEvent, ViewportId, ViewportInfo,
+    pos2,
 };
 use serde_json::json;
 use turbodl_app::core::{AppCore, AppPaths, StartOptions};
@@ -138,6 +139,24 @@ impl Shell {
         });
         output.textures_delta.clear();
         output
+    }
+
+    /// A pass that runs only the app's logic, as eframe runs a hidden, minimized or occluded
+    /// window (`update_logic_only`), with the OS window in this state.
+    fn logic_only(&mut self, root: ViewportInfo) -> Vec<ViewportCommand> {
+        self.time += 0.05;
+        let mut input = RawInput {
+            time: Some(self.time),
+            ..Default::default()
+        };
+        input.viewports.insert(ViewportId::ROOT, root);
+        let (window, frame) = (&mut self.window, &mut self.frame);
+        let output = self.ctx.run_logic(&input, |ctx| window.logic(ctx, frame));
+        output
+            .viewport_commands
+            .get(&ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Frames until `done` accepts one (the core answers on its own threads), within 10 s.
@@ -659,6 +678,55 @@ fn the_trays_pause_all_and_quit() {
     assert!(commands.contains(&ViewportCommand::Close), "{commands:?}");
     // the close that follows is not turned into a hide
     let commands = root_commands(&s.frame_with(vec![], true));
+    assert!(
+        !commands.contains(&ViewportCommand::CancelClose),
+        "{commands:?}"
+    );
+}
+
+/// A minimized window (or any window on macOS once hidden) only runs its logic: closing it still
+/// goes to the tray, Show restores it from the taskbar, and Quit still closes it.
+#[test]
+fn a_window_that_only_runs_its_logic_still_hides_shows_and_quits() {
+    let mut s = Shell::start_with(false, true);
+    s.frame(vec![]);
+    let minimized = || ViewportInfo {
+        minimized: Some(true),
+        ..Default::default()
+    };
+    let commands = s.logic_only(ViewportInfo {
+        events: vec![ViewportEvent::Close],
+        ..minimized()
+    });
+    assert!(HIDE.iter().all(|c| commands.contains(c)), "{commands:?}");
+
+    s.window.remote().send(WindowCommand::Show);
+    let commands = s.logic_only(minimized());
+    for wanted in [
+        ViewportCommand::Minimized(false),
+        ViewportCommand::Visible(true),
+        ViewportCommand::Focus,
+    ] {
+        assert!(commands.contains(&wanted), "{commands:?}");
+    }
+    // a window that isn't minimized (e.g. maximized) is left as it is
+    s.window.remote().send(WindowCommand::Show);
+    let commands = s.logic_only(ViewportInfo {
+        minimized: Some(false),
+        ..Default::default()
+    });
+    assert!(
+        !commands.contains(&ViewportCommand::Minimized(false)),
+        "{commands:?}"
+    );
+
+    s.window.remote().send(WindowCommand::Quit);
+    let commands = s.logic_only(minimized());
+    assert!(commands.contains(&ViewportCommand::Close), "{commands:?}");
+    let commands = s.logic_only(ViewportInfo {
+        events: vec![ViewportEvent::Close],
+        ..minimized()
+    });
     assert!(
         !commands.contains(&ViewportCommand::CancelClose),
         "{commands:?}"
