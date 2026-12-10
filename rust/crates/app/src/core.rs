@@ -1,0 +1,1086 @@
+//! `AppCore`: the controller behind the window (port of the download half of
+//! `apps/desktop/src/main/controller.ts` and the `ipc.ts` handlers the main window uses). It owns
+//! the data-folder lock, the settings, the download manager, the extension bridge and the
+//! downloads waiting for confirmation. The UI talks to nothing else.
+//!
+//! # Threads
+//!
+//! `AppCore` lives on a tokio runtime (it keeps a `Handle` to the one `start` ran on) and is
+//! called from the UI thread, which has no runtime:
+//!
+//! - Quick commands (`snapshot`, `pause`, `resume`, `start_all`, `stop_all`, `refresh_url`,
+//!   `get_pending`, `confirm_download`, `cancel_pending`, `is_known_url`) are plain methods: they
+//!   take a lock, change memory and schedule their saves on the runtime. Callable from any thread.
+//! - Commands that wait on the network, the disk or the bridge (`add_url`, `remove`,
+//!   `update_settings`, `open_file`, `show_in_folder`, `shutdown`) are `async fn`s. The UI runs
+//!   them with [`AppCore::spawn`], which returns at once with a [`Reply`] it can poll each frame
+//!   (`try_take`) or drop (fire and forget).
+//! - What changes on its own (download progress, completions, the bridge, settings, a new
+//!   confirmation) arrives as [`CoreEvent`]s from [`AppCore::subscribe`]. The waker set with
+//!   [`AppCore::set_waker`] runs after every event and every finished spawned command, so the UI
+//!   can request a repaint.
+//!
+//! # The UI's contract
+//!
+//! 1. Subscribe, then take the snapshot: an event sent between the two arrives as an event, so
+//!    nothing falls through. (The bridge listens before `start` returns: an extension download
+//!    can come in before anyone subscribed.)
+//! 2. Open a confirmation window for every id in `Snapshot::pending`, then one per
+//!    `PendingOpened`.
+//! 3. A [`CoreEvent::Resync`] replaces everything the UI holds (downloads, settings, bridge,
+//!    pending windows to open): it comes instead of events that were missed, because a receiver
+//!    fell behind or the core itself missed manager events.
+//!
+//! # Quitting
+//!
+//! [`AppCore::shutdown`] first lets the commands the UI started with [`AppCore::spawn`] finish
+//! (for at most [`StartOptions::quit_wait`]), so a delete clicked just before the window closed
+//! still drops the download and its files before state.json is written: abandoned half-way, the
+//! download would come back at the next start or its file would stay behind. Link checks are
+//! called off at once instead (they answer `TurboDL is quitting.`): nothing of theirs is saved.
+//! New `spawn`s from then on never run. A settings change still running then (e.g. stuck in a
+//! bridge rebind) holds the quit no longer than `quit_wait` either. After that, commands do
+//! nothing: `add_url` and extension requests answer `TurboDL is quitting.`, settings are neither
+//! changed nor saved, the bridge never binds again.
+
+use std::fmt;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::runtime::Handle;
+use tokio::sync::{broadcast, oneshot};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use turbodl_core::bridge::BridgeServer;
+use turbodl_core::categories::categorize;
+use turbodl_core::clipboard::clipboard_link;
+use turbodl_core::engine::http::HttpClient;
+use turbodl_core::engine::probe::probe;
+use turbodl_core::filename::sanitize_filename;
+use turbodl_core::manager::{DownloadManager, DownloadView, ManagerEvent, ManagerOptions, Mode};
+use turbodl_core::model::{
+    BridgeConfig, CaptureSource, Category, DownloadKind, DownloadRecord, DownloadRequest,
+    DownloadResponse, DownloadStatus, NewDownload, StateFile,
+};
+use turbodl_core::settings::{Settings, merge_settings};
+use turbodl_core::store::JsonStore;
+
+use crate::autostart::LaunchAtLogin;
+use crate::controller::{BridgeAdapter, build_headers, category_dir, is_instagram_page};
+use crate::paths;
+use crate::pending::{DownloadDecision, PendingDownload, PendingList};
+use crate::settings_io::{SettingsFile, SharedSettings};
+use crate::tasks;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const EVENT_CAPACITY: usize = 1024;
+const INVALID_URL: &str = "Enter a valid http(s) address.";
+/// TS `telegram/service.ts`: what a closed service answers.
+pub(crate) const QUITTING: &str = "TurboDL is quitting.";
+const NO_LONGER_EXISTS: &str = "This download no longer exists.";
+const CANNOT_REFRESH: &str = "This download's link cannot be changed right now.";
+
+/// Where the app keeps its files and where downloads go by default.
+#[derive(Debug, Clone)]
+pub struct AppPaths {
+    pub data_dir: PathBuf,
+    pub downloads_dir: PathBuf,
+}
+
+impl AppPaths {
+    /// `$TURBODL_USER_DATA` or `<data dir>/TurboDL-rust`, and the user's Downloads folder.
+    pub fn from_env() -> Self {
+        Self {
+            data_dir: paths::user_data_dir(),
+            downloads_dir: paths::downloads_dir(),
+        }
+    }
+}
+
+/// Opens files and folders in the system's apps (injectable so tests open nothing).
+pub trait Opener: Send + Sync {
+    /// Opens a file or folder with its default app.
+    fn open(&self, path: &Path) -> Result<(), String>;
+    /// Shows a file selected in its folder.
+    fn reveal(&self, path: &Path) -> Result<(), String>;
+}
+
+/// Explorer, Finder or the desktop's file manager, through the `opener` crate.
+pub struct SystemOpener;
+
+impl Opener for SystemOpener {
+    fn open(&self, path: &Path) -> Result<(), String> {
+        opener::open(path).map_err(|err| err.to_string())
+    }
+
+    fn reveal(&self, path: &Path) -> Result<(), String> {
+        opener::reveal(path).map_err(|err| err.to_string())
+    }
+}
+
+/// Opens nothing: for tests that must never start Explorer, Finder or a file manager.
+pub struct NoOpener;
+
+impl Opener for NoOpener {
+    fn open(&self, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn reveal(&self, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+pub struct StartOptions {
+    /// `--port`: the bridge port for this run instead of the settings' one (0 = any free port).
+    pub port: Option<u16>,
+    pub version: String,
+    pub opener: Arc<dyn Opener>,
+    /// How long `settings.json` and `state.json` saves wait before writing.
+    pub save_debounce: Duration,
+    /// How long `shutdown` waits for commands started with [`AppCore::spawn`] to finish, and
+    /// then for a settings change still running (e.g. a bridge rebind).
+    pub quit_wait: Duration,
+    /// Turns launch at login on and off when the setting changes; `None` touches nothing (the
+    /// default, so tests and `TURBODL_USER_DATA` runs never change the system's login items).
+    pub launch_at_login: Option<Arc<dyn LaunchAtLogin>>,
+}
+
+impl Default for StartOptions {
+    fn default() -> Self {
+        Self {
+            port: None,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            opener: Arc::new(SystemOpener),
+            save_debounce: Duration::from_millis(250),
+            quit_wait: Duration::from_secs(5),
+            launch_at_login: None,
+        }
+    }
+}
+
+/// Why the app can't start.
+#[derive(Debug)]
+pub enum StartError {
+    /// The data folder can't be created or locked.
+    DataDir(String),
+    /// Another copy holds the data folder.
+    AlreadyRunning,
+    /// `state.json` could be neither read nor copied aside: a save would replace it.
+    State(io::Error),
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StartError::DataDir(message) => f.write_str(message),
+            StartError::AlreadyRunning => {
+                f.write_str("TurboDL is already running with this data folder.")
+            }
+            StartError::State(err) => write!(f, "State file problem: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+/// Whether the extension can reach the app (TS `BridgeStatus`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeStatus {
+    pub ok: bool,
+    pub port: u16,
+    pub error: Option<String>,
+}
+
+/// Everything the window shows when it opens (TS `AppSnapshot`, this slice's part).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub downloads: Vec<DownloadView>,
+    pub settings: Settings,
+    pub bridge: BridgeStatus,
+    pub version: String,
+    /// Downloads waiting for confirmation, oldest first: each needs its window.
+    pub pending: Vec<String>,
+}
+
+/// What changed (TS `AppEvent`, this slice's part, plus `openPending`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CoreEvent {
+    /// Views of running and changed downloads.
+    Downloads(Vec<DownloadView>),
+    Removed(Vec<String>),
+    Settings(Settings),
+    Bridge(BridgeStatus),
+    /// A download waits for confirmation: open its window (`get_pending` has it).
+    PendingOpened(String),
+    Completed(Box<DownloadView>),
+    /// Events were missed: this state replaces what the UI holds.
+    Resync(Box<Snapshot>),
+}
+
+/// The UI's events (see the module's contract). Events a receiver fell behind on are dropped
+/// and replaced by one [`CoreEvent::Resync`].
+pub struct Events {
+    rx: broadcast::Receiver<CoreEvent>,
+    core: Weak<AppCore>,
+}
+
+impl Events {
+    /// The next event if one is there (for the UI's frame).
+    pub fn try_recv(&mut self) -> Option<CoreEvent> {
+        match self.rx.try_recv() {
+            Ok(event) => Some(event),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => self.resync(),
+            Err(_) => None,
+        }
+    }
+
+    /// The next event; `None` once the core is gone.
+    pub async fn recv(&mut self) -> Option<CoreEvent> {
+        match self.rx.recv().await {
+            Ok(event) => Some(event),
+            Err(broadcast::error::RecvError::Lagged(_)) => self.resync(),
+            Err(broadcast::error::RecvError::Closed) => None,
+        }
+    }
+
+    fn resync(&mut self) -> Option<CoreEvent> {
+        // the backlog is older than the snapshot below: listen from now on, then take it
+        self.rx = self.rx.resubscribe();
+        self.core.upgrade().map(|core| core.resync_event())
+    }
+}
+
+/// What `open_file` / `show_in_folder` did. Like the Electron app they say nothing when there is
+/// nothing to show: `ipc.ts` has no message for a missing file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opened {
+    File,
+    Folder,
+    Nothing,
+}
+
+/// The answer of a command run with [`AppCore::spawn`].
+pub struct Reply<T> {
+    rx: oneshot::Receiver<T>,
+}
+
+impl<T> Reply<T> {
+    /// The answer once it is there; `None` before (and after it was taken).
+    pub fn try_take(&mut self) -> Option<T> {
+        self.rx.try_recv().ok()
+    }
+
+    /// Blocks until the answer comes. Not for the UI thread, nor inside the runtime.
+    pub fn wait(self) -> Option<T> {
+        self.rx.blocking_recv().ok()
+    }
+}
+
+type Waker = Arc<dyn Fn() + Send + Sync>;
+
+pub struct AppCore {
+    handle: Handle,
+    version: String,
+    settings: SharedSettings,
+    settings_file: SettingsFile,
+    manager: Arc<DownloadManager>,
+    client: HttpClient,
+    pending: PendingList,
+    opener: Arc<dyn Opener>,
+    /// The running bridge; its lock also orders rebinds.
+    bridge: tokio::sync::Mutex<Option<BridgeServer>>,
+    bridge_status: Mutex<BridgeStatus>,
+    /// One settings change at a time, bridge rebind included.
+    updating: tokio::sync::Mutex<()>,
+    /// Set by `shutdown` once the spawned commands are done: commands do nothing from then on.
+    closed: AtomicBool,
+    /// Cancelled when `shutdown` begins: link checks stop, new requests are refused.
+    quitting: CancellationToken,
+    /// The commands started with `spawn`; closed when `shutdown` begins.
+    commands: TaskTracker,
+    quit_wait: Duration,
+    launch_at_login: Option<Arc<dyn LaunchAtLogin>>,
+    events: broadcast::Sender<CoreEvent>,
+    waker: Mutex<Option<Waker>>,
+    /// The text TurboDL last put on the clipboard itself, until something else is copied.
+    own_clipboard_text: Mutex<Option<String>>,
+    forwarder: Mutex<Option<JoinHandle<()>>>,
+    /// Held until `shutdown` (or drop): two copies on one data folder would run the same downloads
+    /// into the same files and overwrite each other's state.json.
+    instance_lock: Mutex<Option<File>>,
+    me: Weak<AppCore>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Locks `<data dir>/turbodl.lock` for as long as the returned file lives.
+fn lock_data_dir(dir: &Path) -> Result<File, StartError> {
+    let file = std::fs::create_dir_all(dir)
+        .and_then(|()| {
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.join("turbodl.lock"))
+        })
+        .map_err(|err| StartError::DataDir(format!("Cannot open the data folder: {err}")))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(StartError::AlreadyRunning),
+        Err(TryLockError::Error(err)) => Err(StartError::DataDir(format!(
+            "Cannot lock the data folder: {err}"
+        ))),
+    }
+}
+
+/// TS `HTTP_URL`: `/^https?:\/\//i`.
+fn is_http_address(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// The banner text for a bridge that couldn't bind (TS `startBridge`).
+fn bridge_error(port: u16, err: &io::Error) -> String {
+    if err.kind() == io::ErrorKind::AddrInUse {
+        format!("Port {port} is used by another program. Choose another port in Settings.")
+    } else {
+        format!("Could not start the browser bridge: {err}")
+    }
+}
+
+impl AppCore {
+    /// Locks the data folder, loads settings and state, starts the manager and the bridge. Runs
+    /// on the tokio runtime the core will use. A bridge that can't bind is not an error: the
+    /// snapshot's `bridge` says why, as the banner does.
+    pub async fn start(paths: AppPaths, options: StartOptions) -> Result<Arc<AppCore>, StartError> {
+        let instance_lock = lock_data_dir(&paths.data_dir)?;
+        let settings_file = SettingsFile::new(
+            &paths.data_dir,
+            paths::default_settings(&paths.downloads_dir),
+            options.save_debounce,
+        );
+        let settings: SharedSettings = Arc::new(Mutex::new(settings_file.load()));
+        let client = HttpClient::new();
+        let store = Arc::new(JsonStore::<StateFile>::new(
+            paths.data_dir.join("state.json"),
+            options.save_debounce,
+        ));
+        let manager = Arc::new(DownloadManager::new(ManagerOptions::new(
+            store,
+            {
+                let settings = settings.clone();
+                Arc::new(move || lock(&settings).clone())
+            },
+            {
+                let settings = settings.clone();
+                let client = client.clone();
+                Arc::new(move |record| tasks::create_task(record, &settings, &client))
+            },
+        )));
+        let manager_events = manager.subscribe();
+        manager.init().map_err(StartError::State)?;
+        let port = options.port.unwrap_or(lock(&settings).bridge_port);
+        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let core = Arc::new_cyclic(|me| AppCore {
+            handle: Handle::current(),
+            version: options.version,
+            settings,
+            settings_file,
+            manager,
+            client,
+            pending: PendingList::default(),
+            opener: options.opener,
+            bridge: tokio::sync::Mutex::new(None),
+            bridge_status: Mutex::new(BridgeStatus {
+                ok: false,
+                port,
+                error: None,
+            }),
+            updating: tokio::sync::Mutex::new(()),
+            closed: AtomicBool::new(false),
+            quitting: CancellationToken::new(),
+            commands: TaskTracker::new(),
+            quit_wait: options.quit_wait,
+            launch_at_login: options.launch_at_login,
+            events,
+            waker: Mutex::new(None),
+            own_clipboard_text: Mutex::new(None),
+            forwarder: Mutex::new(None),
+            instance_lock: Mutex::new(Some(instance_lock)),
+            me: me.clone(),
+        });
+        *lock(&core.forwarder) = Some(tokio::spawn(forward_events(
+            Arc::downgrade(&core),
+            manager_events,
+        )));
+        {
+            let mut slot = core.bridge.lock().await;
+            core.bind_bridge(&mut slot, port).await;
+        }
+        // TS `index.ts` on Linux: a moved or newer AppImage rewrites the entry
+        if core
+            .launch_at_login
+            .as_ref()
+            .is_some_and(|login| login.refresh_at_start())
+        {
+            let enabled = lock(&core.settings).launch_at_login;
+            core.apply_launch_at_login(enabled).await;
+        }
+        Ok(core)
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            downloads: self.manager.list(),
+            settings: self.settings(),
+            bridge: lock(&self.bridge_status).clone(),
+            version: self.version.clone(),
+            pending: self.pending.ids(),
+        }
+    }
+
+    /// Subscribe before taking the snapshot (see the module's contract).
+    pub fn subscribe(&self) -> Events {
+        Events {
+            rx: self.events.subscribe(),
+            core: self.me.clone(),
+        }
+    }
+
+    fn resync_event(&self) -> CoreEvent {
+        CoreEvent::Resync(Box::new(self.snapshot()))
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Runs after every event and every finished spawned command (e.g. the UI's repaint).
+    pub fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+        *lock(&self.waker) = Some(Arc::new(waker));
+    }
+
+    /// Runs `command` on the core's runtime and returns at once; the answer comes through the
+    /// [`Reply`]. E.g. `core.spawn(move |c| async move { c.add_url(url).await })`. `shutdown`
+    /// waits for it (see the module's "Quitting"); once the quit began, `command` never runs and
+    /// the reply never comes.
+    pub fn spawn<T, F, Fut>(self: &Arc<Self>, command: F) -> Reply<T>
+    where
+        F: FnOnce(Arc<AppCore>) -> Fut,
+        Fut: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let (tx, rx) = oneshot::channel();
+        if self.commands.is_closed() {
+            return Reply { rx };
+        }
+        let work = command(self.clone());
+        let core = Arc::downgrade(self);
+        self.commands.spawn_on(
+            async move {
+                let answer = work.await;
+                let _ = tx.send(answer);
+                if let Some(core) = core.upgrade() {
+                    core.wake();
+                }
+            },
+            &self.handle,
+        );
+        Reply { rx }
+    }
+
+    fn settings(&self) -> Settings {
+        lock(&self.settings).clone()
+    }
+
+    fn emit(&self, event: CoreEvent) {
+        // no receiver is fine: the window may not be open yet
+        let _ = self.events.send(event);
+        self.wake();
+    }
+
+    fn wake(&self) {
+        let waker = lock(&self.waker).clone();
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    /// What the extension asks for (TS `bridgeConfig`).
+    pub fn bridge_config(&self) -> BridgeConfig {
+        let s = self.settings();
+        BridgeConfig {
+            capture_enabled: s.capture_enabled,
+            capture_extensions: s.capture_extensions,
+            min_capture_size: s.min_capture_size,
+        }
+    }
+
+    /// TS `handleDownloadRequest`, without Instagram and video pages: probes the link, then asks
+    /// for confirmation (always for manual and clipboard links, else when
+    /// `confirmBeforeDownload`) or starts the download.
+    pub async fn handle_download_request(&self, req: DownloadRequest) -> DownloadResponse {
+        if self.quitting.is_cancelled() {
+            return DownloadResponse::rejected(QUITTING);
+        }
+        if is_instagram_page(&req.url) {
+            return DownloadResponse::rejected("Instagram is not supported in this build yet.");
+        }
+        let headers = build_headers(
+            req.cookies.as_deref(),
+            req.referrer.as_deref(),
+            req.user_agent.as_deref(),
+        );
+        let probe_headers = headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let checked = tokio::select! {
+            checked = probe(&self.client, &req.url, &probe_headers, PROBE_TIMEOUT) => checked,
+            () = self.quitting.cancelled() => return DownloadResponse::rejected(QUITTING),
+        };
+        let info = match checked {
+            Ok(info) => info,
+            Err(err) => return DownloadResponse::rejected(err.describe()),
+        };
+        if info.mime.as_deref() == Some("text/html") {
+            // TS opens the video window for a page that didn't come from a download or the
+            // clipboard; this build has no video downloads, so every source gets the refusal
+            return DownloadResponse::rejected(
+                "This address returns a web page instead of a file.",
+            );
+        }
+        let name = req
+            .filename
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .or(info.filename.as_deref().filter(|n| !n.is_empty()))
+            .unwrap_or("download");
+        let filename = sanitize_filename(name);
+        let category = categorize(&filename, info.mime.as_deref().or(req.mime.as_deref()));
+        let settings = self.settings();
+        let item = NewDownload {
+            kind: DownloadKind::Http,
+            url: req.url,
+            page_url: None,
+            filename,
+            dir: category_dir(&settings.base_dir, category),
+            category,
+            size: info.size,
+            resumable: info.resumable,
+            headers,
+            ytdlp: None,
+            stream: None,
+        };
+        if self.quitting.is_cancelled() {
+            // quit while the link was probed
+            return DownloadResponse::rejected(QUITTING);
+        }
+        if matches!(req.source, CaptureSource::Manual | CaptureSource::Clipboard)
+            || settings.confirm_before_download
+        {
+            let pending_id = self.pending.open(req.source, item);
+            self.emit(CoreEvent::PendingOpened(pending_id));
+        } else {
+            let _rt = self.handle.enter();
+            self.manager.add(item, Mode::Now);
+        }
+        DownloadResponse::accepted()
+    }
+
+    /// TS `addUrl`: the Add URL dialog. Always opens the confirmation window.
+    pub async fn add_url(&self, url: String) -> Result<(), String> {
+        let trimmed = url.trim();
+        if !is_http_address(trimmed) {
+            return Err(INVALID_URL.to_string());
+        }
+        let res = self
+            .handle_download_request(DownloadRequest {
+                url: trimmed.to_string(),
+                referrer: None,
+                cookies: None,
+                user_agent: None,
+                filename: None,
+                file_size: None,
+                mime: None,
+                source: CaptureSource::Manual,
+                cookie_jar: None,
+            })
+            .await;
+        match res {
+            DownloadResponse::Accepted => Ok(()),
+            DownloadResponse::Rejected { reason } => Err(reason),
+        }
+    }
+
+    pub fn pause(&self, ids: Vec<String>) {
+        if self.is_closed() {
+            return;
+        }
+        let _rt = self.handle.enter();
+        self.manager.pause(&ids);
+    }
+
+    pub fn resume(&self, ids: Vec<String>) {
+        if self.is_closed() {
+            return;
+        }
+        let _rt = self.handle.enter();
+        self.manager.resume(&ids);
+    }
+
+    /// Stops and drops the downloads and, with `delete_files`, their files.
+    pub async fn remove(&self, ids: Vec<String>, delete_files: bool) {
+        if self.is_closed() {
+            return;
+        }
+        self.manager.remove(&ids, delete_files).await;
+    }
+
+    /// TS `refreshUrl`: points a stopped download at a new link and queues it again.
+    pub fn refresh_url(&self, id: &str, url: &str) -> Result<(), String> {
+        let trimmed = url.trim();
+        if !is_http_address(trimmed) {
+            return Err(INVALID_URL.to_string());
+        }
+        if self.is_closed() {
+            return Err(CANNOT_REFRESH.to_string());
+        }
+        let _rt = self.handle.enter();
+        if self.manager.refresh_url(id, trimmed) {
+            Ok(())
+        } else {
+            Err(CANNOT_REFRESH.to_string())
+        }
+    }
+
+    pub fn start_all(&self) {
+        if self.is_closed() {
+            return;
+        }
+        let _rt = self.handle.enter();
+        self.manager.start_all();
+    }
+
+    pub fn stop_all(&self) {
+        if self.is_closed() {
+            return;
+        }
+        let _rt = self.handle.enter();
+        self.manager.stop_all();
+    }
+
+    /// TS `updateSettings`: merges `patch` (camelCase keys, as in settings.json), saves the
+    /// normalized result, rebinds the bridge when the port changed, turns launch at login on or
+    /// off when that changed and lets the queue start what a higher `maxConcurrent` allows. A new
+    /// `baseDir` applies to downloads proposed from now on.
+    pub async fn update_settings(&self, patch: Value) -> Settings {
+        let _one_at_a_time = self.updating.lock().await;
+        if self.is_closed() {
+            return self.settings();
+        }
+        let (previous, next) = {
+            let mut current = lock(&self.settings);
+            let previous = current.clone();
+            let next = merge_settings(&previous, &patch, self.settings_file.defaults());
+            *current = next.clone();
+            (previous, next)
+        };
+        self.settings_file.save(&next);
+        if previous.bridge_port != next.bridge_port {
+            let mut slot = self.bridge.lock().await;
+            self.bind_bridge(&mut slot, next.bridge_port).await;
+        }
+        if previous.launch_at_login != next.launch_at_login {
+            self.apply_launch_at_login(next.launch_at_login).await;
+        }
+        self.manager.poke();
+        self.emit(CoreEvent::Settings(next.clone()));
+        next
+    }
+
+    pub fn get_pending(&self, pending_id: &str) -> Option<PendingDownload> {
+        self.pending.get(pending_id)
+    }
+
+    /// TS `confirmDownload`: adds the download with the chosen name, folder (blank keeps the
+    /// proposed one) and mode; a name whose extension names a category takes that category.
+    pub fn confirm_download(
+        &self,
+        pending_id: &str,
+        decision: DownloadDecision,
+    ) -> Result<(), String> {
+        if self.is_closed() {
+            return Err(NO_LONGER_EXISTS.to_string());
+        }
+        // the list holds downloads only (no media or Instagram confirmations in this build), so
+        // taking the entry can't drop a confirmation of another kind (TS checks `p.type` first)
+        let pending = self
+            .pending
+            .take(pending_id)
+            .ok_or_else(|| NO_LONGER_EXISTS.to_string())?;
+        let filename = sanitize_filename(&decision.filename);
+        let guessed = categorize(&filename, None);
+        let dir = decision.dir.trim();
+        let item = NewDownload {
+            category: if guessed == Category::Other {
+                pending.item.category
+            } else {
+                guessed
+            },
+            dir: if dir.is_empty() {
+                pending.item.dir.clone()
+            } else {
+                dir.to_string()
+            },
+            filename,
+            ..pending.item
+        };
+        let _rt = self.handle.enter();
+        self.manager.add(item, decision.mode);
+        Ok(())
+    }
+
+    pub fn cancel_pending(&self, pending_id: &str) {
+        self.pending.take(pending_id);
+    }
+
+    /// TS `noteOwnClipboardText`: text TurboDL puts on the clipboard itself ("Copy link") must
+    /// not come back as a new download.
+    pub fn note_own_clipboard_text(&self, text: &str) {
+        *lock(&self.own_clipboard_text) = Some(text.trim().to_string());
+    }
+
+    /// TS `handleClipboardText`: newly copied text that is a link to a listed file type, and not
+    /// one already in the list, opens the confirmation window.
+    pub async fn handle_clipboard_text(&self, text: &str) {
+        {
+            let mut own = lock(&self.own_clipboard_text);
+            if own.as_deref() == Some(text.trim()) {
+                return;
+            }
+            *own = None;
+        }
+        let settings = self.settings();
+        if !settings.watch_clipboard {
+            return;
+        }
+        let Some(url) = clipboard_link(text, &settings.capture_extensions) else {
+            return;
+        };
+        if self.is_known_url(&url) {
+            return;
+        }
+        let _ = self
+            .handle_download_request(DownloadRequest {
+                url,
+                referrer: None,
+                cookies: None,
+                user_agent: None,
+                filename: None,
+                file_size: None,
+                mime: None,
+                source: CaptureSource::Clipboard,
+                cookie_jar: None,
+            })
+            .await;
+    }
+
+    /// TS `isKnownUrl`: waiting for confirmation, or in the list and not completed.
+    pub fn is_known_url(&self, url: &str) -> bool {
+        self.pending.has_url(url)
+            || self
+                .manager
+                .list()
+                .iter()
+                .any(|d| d.record.url == url && d.record.status != DownloadStatus::Completed)
+    }
+
+    /// `ipc.ts` `openFile`: opens a completed download's file if it still exists.
+    pub async fn open_file(&self, id: &str) -> Result<Opened, String> {
+        if self.is_closed() {
+            return Ok(Opened::Nothing);
+        }
+        let Some(record) = self.manager.get(id) else {
+            return Ok(Opened::Nothing);
+        };
+        let opener = self.opener.clone();
+        self.blocking(move || match completed_file(&record) {
+            Some(file) => opener.open(&file).map(|()| Opened::File),
+            None => Ok(Opened::Nothing),
+        })
+        .await
+        .and_then(|opened| opened)
+    }
+
+    /// `ipc.ts` `showInFolder`: selects the completed file in its folder; if it was moved or
+    /// deleted (or isn't finished), opens its folder when that exists.
+    pub async fn show_in_folder(&self, id: &str) -> Result<Opened, String> {
+        if self.is_closed() {
+            return Ok(Opened::Nothing);
+        }
+        let Some(record) = self.manager.get(id) else {
+            return Ok(Opened::Nothing);
+        };
+        let opener = self.opener.clone();
+        self.blocking(move || {
+            if let Some(file) = completed_file(&record) {
+                return opener.reveal(&file).map(|()| Opened::File);
+            }
+            let dir = Path::new(&record.dir);
+            if dir.is_dir() {
+                return opener.open(dir).map(|()| Opened::Folder);
+            }
+            Ok(Opened::Nothing)
+        })
+        .await
+        .and_then(|opened| opened)
+    }
+
+    /// Lets the spawned commands finish (see the module's "Quitting"), stops the downloads (saved
+    /// as queued, to start again with the app), writes state.json and settings.json now, closes
+    /// the bridge and frees the data folder. A second call does nothing.
+    pub async fn shutdown(&self) -> io::Result<()> {
+        // closing the tracker is atomic: only the first call goes on
+        if !self.commands.close() {
+            return Ok(());
+        }
+        self.quitting.cancel();
+        let _ = tokio::time::timeout(self.quit_wait, self.commands.wait()).await;
+        self.closed.store(true, Ordering::SeqCst);
+        // a settings change in flight finishes (and saves) before the flush below, unless it is
+        // stuck (e.g. in a bridge rebind): the quit goes on without it after `quit_wait`. (A
+        // change saves before it rebinds; after that its bridge closes at once, the stopped
+        // manager ignores its poke and launch at login follows the setting it saved.)
+        let deadline = tokio::time::Instant::now() + self.quit_wait;
+        let _no_more_changes = tokio::time::timeout_at(deadline, self.updating.lock())
+            .await
+            .ok();
+        let state = self.manager.shutdown().await;
+        let settings = self.settings_file.flush();
+        // a free lock is taken even past the deadline (the lock is polled first); a rebind
+        // stuck with it keeps the old bridge, which closes when the core is dropped
+        if let Ok(mut slot) = tokio::time::timeout_at(deadline, self.bridge.lock()).await
+            && let Some(mut bridge) = slot.take()
+        {
+            bridge.close().await;
+        }
+        if let Some(forwarder) = lock(&self.forwarder).take() {
+            forwarder.abort();
+        }
+        lock(&self.instance_lock).take();
+        state.and(settings)
+    }
+
+    /// TS `startBridge` / `restartBridge`: closes the running bridge, binds `port` and tells the
+    /// UI how it went.
+    async fn bind_bridge(&self, slot: &mut Option<BridgeServer>, port: u16) {
+        if let Some(mut old) = slot.take() {
+            old.close().await;
+        }
+        if self.is_closed() {
+            // the data folder may already be another copy's: never listen again
+            return;
+        }
+        let handlers = Arc::new(BridgeAdapter::new(self.me.clone(), &self.version));
+        let status = match BridgeServer::listen(handlers, port).await {
+            Ok(mut server) if self.is_closed() => {
+                // the quit began while it bound
+                server.close().await;
+                return;
+            }
+            Ok(server) => {
+                let status = BridgeStatus {
+                    ok: true,
+                    port: server.port(),
+                    error: None,
+                };
+                *slot = Some(server);
+                status
+            }
+            Err(err) => BridgeStatus {
+                ok: false,
+                port,
+                error: Some(bridge_error(port, &err)),
+            },
+        };
+        *lock(&self.bridge_status) = status.clone();
+        self.emit(CoreEvent::Bridge(status));
+    }
+
+    /// Turns launch at login on or off, off the runtime's threads. A failure is only logged, as
+    /// TS does: the setting stays changed.
+    async fn apply_launch_at_login(&self, enabled: bool) {
+        let Some(login) = self.launch_at_login.clone() else {
+            return;
+        };
+        let applied = self
+            .blocking(move || login.apply(enabled).map_err(|err| err.to_string()))
+            .await
+            .and_then(|applied| applied);
+        if let Err(err) = applied {
+            eprintln!("Could not update the autostart entry: {err}");
+        }
+    }
+
+    /// Runs file-system and shell work off the runtime's worker threads. `Err` when the runtime
+    /// shut down before it ran; a panic in `work` goes on in the caller.
+    async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        match self.handle.spawn_blocking(work).await {
+            Ok(value) => Ok(value),
+            Err(err) => match err.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(err) => Err(err.to_string()),
+            },
+        }
+    }
+
+    /// The view the manager would show for a record that just completed.
+    fn completed_view(&self, record: DownloadRecord) -> DownloadView {
+        if let Some(view) = self
+            .manager
+            .list()
+            .into_iter()
+            .find(|d| d.record.id == record.id)
+        {
+            return view;
+        }
+        // removed meanwhile: a view still carries no request headers or stream details
+        DownloadView {
+            record: DownloadRecord {
+                headers: Default::default(),
+                ytdlp: None,
+                stream: None,
+                ..record
+            },
+            speed: 0.0,
+            eta: None,
+            connections: 0,
+            note: None,
+        }
+    }
+}
+
+impl Drop for AppCore {
+    fn drop(&mut self) {
+        if let Some(forwarder) = lock(&self.forwarder).take() {
+            forwarder.abort();
+        }
+    }
+}
+
+/// The completed download's file, if it still exists (TS `filePath`).
+fn completed_file(record: &DownloadRecord) -> Option<PathBuf> {
+    if record.status != DownloadStatus::Completed {
+        return None;
+    }
+    let file = Path::new(&record.dir).join(&record.filename);
+    file.exists().then_some(file)
+}
+
+/// Turns the manager's events into the UI's. Holds the core weakly so it never keeps it alive.
+async fn forward_events(core: Weak<AppCore>, mut events: broadcast::Receiver<ManagerEvent>) {
+    loop {
+        let event = events.recv().await;
+        let Some(core) = core.upgrade() else {
+            break;
+        };
+        let event = match event {
+            Ok(ManagerEvent::Update(views)) => CoreEvent::Downloads(views),
+            Ok(ManagerEvent::Removed(ids)) => CoreEvent::Removed(ids),
+            Ok(ManagerEvent::Completed(record)) => {
+                CoreEvent::Completed(Box::new(core.completed_view(*record)))
+            }
+            Ok(ManagerEvent::Idle) => continue,
+            // manager events were missed: listen from now on, then send the whole state
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                events = events.resubscribe();
+                core.resync_event()
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        };
+        core.emit(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_addresses() {
+        assert!(is_http_address("http://a"));
+        assert!(is_http_address("HTTPS://a/b.zip"));
+        assert!(!is_http_address("ftp://a"));
+        assert!(!is_http_address("httpx://a"));
+        assert!(!is_http_address("example.com"));
+        assert!(!is_http_address(""));
+    }
+
+    /// A settings change stuck in a bridge rebind holds both the settings lock and the bridge's:
+    /// the quit waits for them no longer than `quit_wait`, and still writes state and settings.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stuck_settings_change_holds_the_quit_no_longer_than_quit_wait() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("user");
+        let core = AppCore::start(
+            AppPaths {
+                data_dir: data_dir.clone(),
+                downloads_dir: root.path().join("Downloads"),
+            },
+            StartOptions {
+                port: Some(0),
+                // only the quit's flush writes
+                save_debounce: Duration::from_secs(60),
+                quit_wait: Duration::from_millis(300),
+                opener: Arc::new(NoOpener),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        core.update_settings(serde_json::json!({ "maxConcurrent": 7 }))
+            .await;
+        let updating = core.updating.lock().await;
+        let bridge = core.bridge.lock().await;
+        let started = std::time::Instant::now();
+        let quit = tokio::time::timeout(Duration::from_secs(5), core.shutdown()).await;
+        let took = started.elapsed();
+        assert!(quit.expect("the quit hung").is_ok());
+        assert!(
+            took >= Duration::from_millis(250) && took < Duration::from_secs(2),
+            "quit took {took:?}"
+        );
+        let saved = std::fs::read_to_string(data_dir.join("settings.json")).unwrap();
+        let saved: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved["maxConcurrent"], 7);
+        drop((updating, bridge));
+    }
+
+    #[test]
+    fn bridge_errors_say_what_to_do() {
+        let busy = io::Error::from(io::ErrorKind::AddrInUse);
+        assert_eq!(
+            bridge_error(47123, &busy),
+            "Port 47123 is used by another program. Choose another port in Settings."
+        );
+        let other = io::Error::other("boom");
+        assert_eq!(
+            bridge_error(1, &other),
+            "Could not start the browser bridge: boom"
+        );
+    }
+}

@@ -2,9 +2,11 @@
 
 pub mod bridge;
 pub mod categories;
+pub mod clipboard;
 pub mod consts;
 pub mod engine;
 pub mod filename;
+pub mod format;
 pub mod manager;
 pub mod model;
 pub mod settings;

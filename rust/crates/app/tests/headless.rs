@@ -1,4 +1,5 @@
-//! Runs the built `turbodl-app` binary against a temp data dir and the test HTTP server.
+//! Runs the built `turbodl-app` binary (`--headless`: no window) against a temp data dir and the
+//! test HTTP server.
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -21,7 +22,7 @@ struct App {
 impl App {
     fn start(data: &Path, port: u16) -> App {
         let mut child = Command::new(env!("CARGO_BIN_EXE_turbodl-app"))
-            .args(["--port", &port.to_string()])
+            .args(["--headless", "--port", &port.to_string()])
             .env("TURBODL_USER_DATA", data)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -95,7 +96,7 @@ struct Exited {
 
 fn run_to_exit(data: &Path, port: u16) -> Exited {
     let mut child = Command::new(env!("CARGO_BIN_EXE_turbodl-app"))
-        .args(["--port", &port.to_string()])
+        .args(["--headless", "--port", &port.to_string()])
         .env("TURBODL_USER_DATA", data)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -175,7 +176,8 @@ async fn headless_download_via_bridge() {
     let payload: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
     server.set_file("/blob.bin", FileSpec::new(payload.clone()));
     let base = tempfile::tempdir().unwrap();
-    let data = data_dir_with_settings(base.path(), "");
+    // the headless app has no confirmation window to answer
+    let data = data_dir_with_settings(base.path(), r#", "confirmBeforeDownload": false"#);
     let app = App::start(data.path(), 0);
     let port = app.port.expect("the app prints its port");
 

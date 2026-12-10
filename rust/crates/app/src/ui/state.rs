@@ -1,0 +1,110 @@
+//! What the window holds of `AppCore`'s state, kept current by its events (TS `useAppState`).
+
+use std::collections::{HashMap, HashSet};
+
+use turbodl_core::manager::DownloadView;
+use turbodl_core::settings::Settings;
+
+use crate::core::{BridgeStatus, CoreEvent, Snapshot};
+
+pub struct UiState {
+    /// In the order the core reported them; [`Self::get`] finds one by id through `index`.
+    downloads: Vec<DownloadView>,
+    /// id → position in `downloads`.
+    index: HashMap<String, usize>,
+    /// Goes up whenever `downloads` changes, so the window knows when to rebuild its rows.
+    revision: u64,
+    pub settings: Settings,
+    pub bridge: BridgeStatus,
+    pub version: String,
+    /// Confirmations whose window is still to be opened, oldest first.
+    pending: Vec<String>,
+}
+
+impl UiState {
+    pub fn new(snapshot: Snapshot) -> Self {
+        let mut state = Self {
+            downloads: snapshot.downloads,
+            index: HashMap::new(),
+            revision: 0,
+            settings: snapshot.settings,
+            bridge: snapshot.bridge,
+            version: snapshot.version,
+            pending: snapshot.pending,
+        };
+        state.reindex();
+        state
+    }
+
+    pub fn downloads(&self) -> &[DownloadView] {
+        &self.downloads
+    }
+
+    /// The download with this id.
+    pub fn get(&self, id: &str) -> Option<&DownloadView> {
+        self.index.get(id).map(|&i| &self.downloads[i])
+    }
+
+    /// Changes with every change of [`Self::downloads`].
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn apply(&mut self, event: CoreEvent) {
+        match event {
+            CoreEvent::Downloads(views) => {
+                views.into_iter().for_each(|v| self.upsert(v));
+                self.revision += 1;
+            }
+            CoreEvent::Completed(view) => {
+                self.upsert(*view);
+                self.revision += 1;
+            }
+            CoreEvent::Removed(ids) => {
+                let gone: HashSet<&str> = ids.iter().map(String::as_str).collect();
+                self.downloads
+                    .retain(|d| !gone.contains(d.record.id.as_str()));
+                self.reindex();
+                self.revision += 1;
+            }
+            CoreEvent::Settings(settings) => self.settings = settings,
+            CoreEvent::Bridge(bridge) => self.bridge = bridge,
+            CoreEvent::PendingOpened(id) => {
+                if !self.pending.contains(&id) {
+                    self.pending.push(id);
+                }
+            }
+            CoreEvent::Resync(snapshot) => {
+                let revision = self.revision;
+                *self = UiState::new(*snapshot);
+                self.revision = revision + 1;
+            }
+        }
+    }
+
+    /// The confirmations to open a window for, once each. After a `Resync` the list holds every
+    /// pending id again: the window code skips ids whose window is already open.
+    pub fn take_pending(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending)
+    }
+
+    fn upsert(&mut self, view: DownloadView) {
+        match self.index.get(&view.record.id) {
+            Some(&i) => self.downloads[i] = view,
+            None => {
+                self.index
+                    .insert(view.record.id.clone(), self.downloads.len());
+                self.downloads.push(view);
+            }
+        }
+    }
+
+    fn reindex(&mut self) {
+        self.index = self
+            .downloads
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.record.id.clone(), i))
+            .collect();
+    }
+}

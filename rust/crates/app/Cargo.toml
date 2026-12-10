@@ -5,20 +5,47 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+name = "turbodl_app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "turbodl-app"
 path = "src/main.rs"
 
 [dependencies]
+arboard = { version = "3", default-features = false }
 async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "6"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "glow", "wayland", "x11"] }
+egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
+getrandom = "0.4"
+notify-rust = "4.19.0"
+opener = { version = "0.9", features = ["reveal"] }
+pollster = "0.4"
+rfd = "0.18"
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "net"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "net", "sync"] }
+tokio-util = { workspace = true, features = ["rt"] }
+# the StatusNotifierItem backend on Linux: its own D-Bus thread, no GTK main loop to run
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 turbodl-core.workspace = true
 url.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# asks the session bus whether a tray host is there (ksni can't tell)
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [dev-dependencies]
 reqwest.workspace = true
 sha2 = "0.10"
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 turbodl-testkit.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+uuid = { version = "1", features = ["v4"] }

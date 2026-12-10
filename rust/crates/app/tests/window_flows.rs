@@ -1,0 +1,755 @@
+//! The whole main window run headless against a real `AppCore`: egui frames with injected input,
+//! widgets found through their accessibility nodes, the core on its own runtime as in the app
+//! (the test thread has none, like the UI thread). Covers Add URL (clipboard pre-fill and paste),
+//! the confirmation window opening once per pending download, the Delete dialog closing and
+//! clearing the selection, a selection that a filter hides but keeps (`MainWindow.tsx`), and
+//! Settings saving its draft (`SettingsModal.tsx`), and closing to the tray, the tray's commands
+//! and a hidden start (`windows.ts`, `tray.ts`).
+//!
+//! A plain `egui::Context` embeds deferred viewports, so the confirmation window shows inside the
+//! main one here, titled as its OS window would be.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::App;
+use eframe::egui::{
+    self, Event, FullOutput, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2,
+    RawInput, Rect, TouchPhase, Vec2, ViewportCommand, ViewportEvent, ViewportId, ViewportInfo,
+    pos2,
+};
+use serde_json::json;
+use turbodl_app::core::{AppCore, AppPaths, NoOpener, StartOptions};
+use turbodl_app::ui::{ClipboardReader, MainWindow, WindowCommand};
+use turbodl_core::model::DownloadStatus;
+use turbodl_testkit::{FileSpec, TestServer};
+
+struct Shell {
+    rt: tokio::runtime::Runtime,
+    root: tempfile::TempDir,
+    server: Option<TestServer>,
+    core: Arc<AppCore>,
+    window: MainWindow,
+    frame: eframe::Frame,
+    ctx: egui::Context,
+    time: f64,
+    clipboard: Arc<Mutex<Option<String>>>,
+}
+
+impl Shell {
+    fn start() -> Shell {
+        Shell::start_with(false, false)
+    }
+
+    /// `hidden`: started with `--hidden`; `tray`: a tray icon came up (a stand-in for it).
+    fn start_with(hidden: bool, tray: bool) -> Shell {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("user");
+        std::fs::create_dir_all(&data).unwrap();
+        let settings = json!({ "baseDir": root.path().join("dl").to_string_lossy() });
+        std::fs::write(data.join("settings.json"), settings.to_string()).unwrap();
+        let server = rt.block_on(async {
+            let server = TestServer::start().await;
+            for (path, mime) in [
+                ("/files/a.zip", "application/zip"),
+                ("/files/b.mp3", "audio/mpeg"),
+            ] {
+                server.set_file(
+                    path,
+                    FileSpec {
+                        content_type: Some(mime.into()),
+                        ..FileSpec::new(vec![7u8; 2000])
+                    },
+                );
+            }
+            server
+        });
+        let core = rt
+            .block_on(AppCore::start(
+                AppPaths {
+                    data_dir: data,
+                    downloads_dir: root.path().join("Downloads"),
+                },
+                StartOptions {
+                    port: Some(0),
+                    save_debounce: Duration::from_millis(50),
+                    opener: Arc::new(NoOpener),
+                    ..StartOptions::default()
+                },
+            ))
+            .unwrap();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let clipboard = Arc::new(Mutex::new(None::<String>));
+        let reader: ClipboardReader = {
+            let clipboard = clipboard.clone();
+            Arc::new(move || clipboard.lock().unwrap().clone())
+        };
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut window = MainWindow::new(&cc, core.clone(), hidden, reader);
+        if tray {
+            window.set_tray(Box::new(()));
+        }
+        Shell {
+            rt,
+            root,
+            server: Some(server),
+            core,
+            window,
+            frame: eframe::Frame::_new_kittest(),
+            ctx,
+            time: 0.0,
+            clipboard,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        self.server.as_ref().unwrap().url(path)
+    }
+
+    /// One frame of a 1120×700 window with these events: the app's logic, then its ui.
+    fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        self.frame_with(events, false)
+    }
+
+    /// A frame where the OS asks the window to close (its close button, Alt+F4) when `close`.
+    fn frame_with(&mut self, events: Vec<Event>, close: bool) -> FullOutput {
+        self.time += 0.05;
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 700.0))),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        if close {
+            input
+                .viewports
+                .entry(ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(ViewportEvent::Close);
+        }
+        let (window, frame) = (&mut self.window, &mut self.frame);
+        let mut output = self.ctx.run_ui(input, |ui| {
+            window.logic(&ui.ctx().clone(), frame);
+            window.ui(ui, frame);
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    /// A pass that runs only the app's logic, as eframe runs a hidden, minimized or occluded
+    /// window (`update_logic_only`), with the OS window in this state.
+    fn logic_only(&mut self, root: ViewportInfo) -> Vec<ViewportCommand> {
+        self.time += 0.05;
+        let mut input = RawInput {
+            time: Some(self.time),
+            ..Default::default()
+        };
+        input.viewports.insert(ViewportId::ROOT, root);
+        let (window, frame) = (&mut self.window, &mut self.frame);
+        let output = self.ctx.run_logic(&input, |ctx| window.logic(ctx, frame));
+        output
+            .viewport_commands
+            .get(&ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Frames until `done` accepts one (the core answers on its own threads), within 10 s.
+    fn until(
+        &mut self,
+        what: &str,
+        mut done: impl FnMut(&FullOutput, &AppCore) -> bool,
+    ) -> FullOutput {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let out = self.frame(vec![]);
+            if done(&out, &self.core) {
+                return out;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no frame with {what} within 10 s"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn click(&mut self, pos: Pos2) -> FullOutput {
+        self.frame(vec![Event::PointerMoved(pos)]);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(vec![button(true)]);
+        self.frame(vec![button(false)])
+    }
+
+    fn key(&mut self, key: Key) -> FullOutput {
+        let event = |pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(vec![event(true), event(false)])
+    }
+
+    /// Adds a download the way the window does, without its windows: a scheduled one.
+    fn add_later(&mut self, path: &str) {
+        let url = self.url(path);
+        let core = self.core.clone();
+        self.rt.block_on(async move {
+            let mut events = core.subscribe();
+            core.add_url(url).await.unwrap();
+            let pending = loop {
+                if let Some(turbodl_app::core::CoreEvent::PendingOpened(id)) = events.recv().await {
+                    break id;
+                }
+            };
+            let item = core.get_pending(&pending).unwrap().item;
+            core.confirm_download(
+                &pending,
+                turbodl_app::pending::DownloadDecision {
+                    filename: item.filename,
+                    dir: item.dir,
+                    mode: turbodl_core::manager::Mode::Later,
+                },
+            )
+            .unwrap();
+        });
+        // its confirmation window opened and closed in no frame: nothing left to show
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        let core = self.core.clone();
+        let server = self.server.take();
+        self.rt.block_on(async move {
+            core.shutdown().await.unwrap();
+            if let Some(server) = server {
+                server.close().await;
+            }
+        });
+        let _ = &self.root;
+    }
+}
+
+struct Node {
+    rect: Rect,
+    disabled: bool,
+    value: Option<String>,
+}
+
+/// The accessibility nodes labelled (or with the value) `text`, top to bottom.
+fn nodes(output: &FullOutput, text: &str) -> Vec<Node> {
+    let Some(update) = output.platform_output.accesskit_update.as_ref() else {
+        return Vec::new();
+    };
+    let mut found: Vec<Node> = update
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some(text) || node.value() == Some(text))
+        .filter_map(|(_, node)| {
+            let b = node.bounds()?;
+            Some(Node {
+                rect: Rect::from_min_max(
+                    pos2(b.x0 as f32, b.y0 as f32),
+                    pos2(b.x1 as f32, b.y1 as f32),
+                ),
+                disabled: node.is_disabled(),
+                value: node.value().map(str::to_string),
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y));
+    // a wrapping label also reports its text as a child node with the same bounds
+    found.dedup_by(|a, b| a.rect == b.rect && a.value == b.value);
+    found
+}
+
+fn has(output: &FullOutput, text: &str) -> bool {
+    !nodes(output, text).is_empty()
+}
+
+/// The topmost node named `text`.
+fn top(output: &FullOutput, text: &str) -> Node {
+    nodes(output, text)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("no widget {text:?}"))
+}
+
+/// The lowest node named `text` (a dialog's button below the toolbar's of the same name).
+fn bottom(output: &FullOutput, text: &str) -> Node {
+    nodes(output, text)
+        .into_iter()
+        .last()
+        .unwrap_or_else(|| panic!("no widget {text:?}"))
+}
+
+/// The text in the input named `name` (its label is a node of the same name, with that value).
+fn field_value(output: &FullOutput, name: &str) -> Option<String> {
+    nodes(output, name)
+        .into_iter()
+        .filter_map(|n| n.value)
+        .find(|v| v != name)
+}
+
+const DETAILS: &str = "File download details";
+
+/// The commands the window sent to its own OS window in this frame.
+fn root_commands(output: &FullOutput) -> Vec<ViewportCommand> {
+    output
+        .viewport_output
+        .get(&ViewportId::ROOT)
+        .map(|o| o.commands.clone())
+        .unwrap_or_default()
+}
+
+const HIDE: [ViewportCommand; 2] = [
+    ViewportCommand::CancelClose,
+    ViewportCommand::Visible(false),
+];
+
+#[test]
+fn add_url_takes_a_copied_link_and_its_confirmation_window_opens_once() {
+    let mut s = Shell::start();
+    let url = s.url("/files/a.zip");
+    *s.clipboard.lock().unwrap() = Some(format!("  {url}\n"));
+    let out = s.frame(vec![]);
+    s.click(top(&out, "Add URL").rect.center());
+    let out = s.until("the dialog filled in", |out, _| {
+        field_value(out, "Download address").as_deref() == Some(url.as_str())
+    });
+    assert!(has(&out, "Add URL"));
+    s.click(bottom(&out, "Add").rect.center());
+
+    let out = s.until("the confirmation window", |out, _| has(out, DETAILS));
+    assert!(!has(&out, "Download address"), "Add URL closed");
+    assert_eq!(nodes(&out, DETAILS).len(), 1);
+    for _ in 0..5 {
+        assert_eq!(nodes(&s.frame(vec![]), DETAILS).len(), 1, "one window");
+    }
+    let out = s.frame(vec![]);
+    assert_eq!(field_value(&out, "File name").as_deref(), Some("a.zip"));
+    // the folder row (input + Browse…) ends where the full-width name input does
+    let name = nodes(&out, "File name")
+        .into_iter()
+        .find(|n| n.value.as_deref() == Some("a.zip"))
+        .unwrap();
+    let browse = top(&out, "Browse…").rect;
+    assert!(
+        browse.max.x <= name.rect.max.x + 0.01,
+        "Browse… ends at {}, the name input at {}",
+        browse.max.x,
+        name.rect.max.x
+    );
+    let folder = nodes(&out, "Save to folder")
+        .into_iter()
+        .find(|n| n.value.as_deref().is_some_and(|v| v != "Save to folder"))
+        .unwrap();
+    assert!((folder.rect.min.x - name.rect.min.x).abs() < 0.01);
+    assert!((browse.min.x - folder.rect.max.x - 8.0).abs() < 1.0);
+    assert!(has(&out, "Archives"), "the category");
+    s.click(top(&out, "Download later").rect.center());
+    s.until("the window closed", |out, _| !has(out, DETAILS));
+    assert!(s.core.snapshot().pending.is_empty());
+    let downloads = s.core.snapshot().downloads;
+    assert_eq!(downloads.len(), 1);
+    assert_eq!(downloads[0].record.status, DownloadStatus::Scheduled);
+    s.until("the row", |out, _| has(out, "a.zip"));
+}
+
+#[test]
+fn a_pasted_link_is_checked_at_once_and_errors_stay_in_the_dialog() {
+    let mut s = Shell::start();
+    s.frame(vec![]);
+    // not a link: nothing opens
+    let out = s.frame(vec![Event::Paste("hello there".into())]);
+    s.frame(vec![]);
+    assert!(!has(&out, "Download address"));
+
+    let url = s.url("/files/b.mp3");
+    s.frame(vec![Event::Paste(url)]);
+    s.until("the confirmation window", |out, _| has(out, DETAILS));
+    let out = s.frame(vec![]);
+    assert!(!has(&out, "Download address"), "Add URL closed by itself");
+    s.click(top(&out, "Cancel").rect.center());
+    s.until("the window closed", |out, _| !has(out, DETAILS));
+    assert!(s.core.snapshot().pending.is_empty(), "cancel drops it");
+
+    let missing = s.url("/files/missing.zip");
+    s.frame(vec![Event::Paste(missing)]);
+    // the answer shows under the address
+    let out = s.until("the answer", |out, _| has(out, "Add"));
+    assert!(has(&out, "Download address"), "the dialog stays");
+    assert!(!has(&out, DETAILS));
+    // Escape closes the dialog
+    s.key(Key::Escape);
+    let out = s.frame(vec![]);
+    assert!(!has(&out, "Download address"));
+}
+
+/// A server that answers its one request only once `release` gets a message.
+fn slow_server() -> (String, std::sync::mpsc::Sender<()>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/slow.zip",
+        listener.local_addr().unwrap().port()
+    );
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+        }
+        if wait.recv().is_err() {
+            return;
+        }
+        let _ = stream.write_all(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/zip\r\n\
+              Content-Range: bytes 0-0/2000\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+        );
+    });
+    (url, release)
+}
+
+/// Review Focus 1: while a link is being checked the window keeps drawing (and answering).
+#[test]
+fn a_slow_link_check_never_holds_the_window() {
+    let mut s = Shell::start();
+    s.frame(vec![]);
+    let (url, release) = slow_server();
+    s.frame(vec![Event::Paste(url)]);
+    let mut slowest = Duration::ZERO;
+    for _ in 0..20 {
+        let started = Instant::now();
+        let out = s.frame(vec![]);
+        slowest = slowest.max(started.elapsed());
+        assert!(has(&out, "Checking…"), "still checking");
+        assert!(!has(&out, DETAILS));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        slowest < Duration::from_millis(500),
+        "a frame took {slowest:?}"
+    );
+    release.send(()).unwrap();
+    let out = s.until("the confirmation window", |out, _| has(out, DETAILS));
+    assert_eq!(field_value(&out, "File name").as_deref(), Some("slow.zip"));
+}
+
+#[test]
+fn deleting_closes_the_dialog_and_clears_the_selection() {
+    let mut s = Shell::start();
+    s.add_later("/files/a.zip");
+    s.add_later("/files/b.mp3");
+    let out = s.until("two rows", |out, _| has(out, "a.zip") && has(out, "b.mp3"));
+    assert!(top(&out, "Delete").disabled, "nothing selected");
+
+    s.click(top(&out, "a.zip").rect.center());
+    s.key(Key::Delete);
+    let out = s.frame(vec![]);
+    assert!(has(&out, "Delete downloads"));
+    assert!(has(&out, "1 download(s) will be removed from the list."));
+    s.click(bottom(&out, "Cancel").rect.center());
+    let out = s.frame(vec![]);
+    assert!(!has(&out, "Delete downloads"), "cancel closes it");
+    assert!(top(&out, "Delete").disabled, "and clears the selection");
+
+    // the keys work again
+    s.click(top(&out, "a.zip").rect.center());
+    s.key(Key::Delete);
+    let out = s.frame(vec![]);
+    assert!(has(&out, "Delete downloads"));
+    s.click(bottom(&out, "Delete").rect.center());
+    let out = s.until("the row removed", |out, core| {
+        core.snapshot().downloads.len() == 1 && !has(out, "Delete downloads")
+    });
+    assert!(!has(&out, "a.zip"));
+    assert!(top(&out, "Delete").disabled);
+}
+
+#[test]
+fn a_selection_hidden_by_a_filter_comes_back_with_it() {
+    let mut s = Shell::start();
+    s.add_later("/files/a.zip");
+    s.add_later("/files/b.mp3");
+    let out = s.until("two rows", |out, _| has(out, "a.zip") && has(out, "b.mp3"));
+    s.click(top(&out, "a.zip").rect.center());
+    let out = s.frame(vec![]);
+    assert!(!top(&out, "Delete").disabled);
+
+    s.click(top(&out, "Music").rect.center());
+    let out = s.frame(vec![]);
+    assert!(!has(&out, "a.zip"), "filtered out");
+    assert!(top(&out, "Delete").disabled, "nothing listed is selected");
+
+    s.click(top(&out, "All downloads").rect.center());
+    let out = s.frame(vec![]);
+    assert!(!top(&out, "Delete").disabled, "selected again");
+    // the details panel shows it too
+    assert_eq!(nodes(&out, "a.zip").len(), 2);
+}
+
+const FOLDER: &str = "Download folder (files are sorted into subfolders by type)";
+const TRAY: &str = "Keep running in the system tray when the window is closed";
+
+/// `SettingsModal.tsx`: Save sends the draft and closes once it is applied; Cancel drops it. The
+/// sections of features this build lacks are not there.
+#[test]
+fn settings_save_the_draft_and_cancel_drops_it() {
+    let mut s = Shell::start();
+    let before = s.core.snapshot().settings;
+    let out = s.frame(vec![]);
+    s.click(top(&out, "Settings").rect.center());
+    s.frame(vec![]);
+    let out = s.frame(vec![]);
+    assert!(has(&out, FOLDER));
+    assert_eq!(
+        field_value(&out, FOLDER).as_deref(),
+        Some(before.base_dir.as_str())
+    );
+    assert!(has(&out, &format!("TurboDL {}", s.core.snapshot().version)));
+    // `.field-row`: the input fills what Browse… leaves, from under its label
+    let [label, field] = <[Node; 2]>::try_from(nodes(&out, FOLDER))
+        .unwrap_or_else(|_| panic!("the label and the input"));
+    assert!(
+        (field.rect.min.x - label.rect.min.x).abs() < 1.0,
+        "input at {} under a label at {}",
+        field.rect.min.x,
+        label.rect.min.x
+    );
+    let browse = top(&out, "Browse…").rect;
+    assert!((browse.min.x - field.rect.max.x - 8.0).abs() < 1.0);
+    for hidden in [
+        "Instagram",
+        "Telegram",
+        "Command line",
+        "Install the browser extension…",
+    ] {
+        assert!(!has(&out, hidden), "{hidden}");
+    }
+
+    // Cancel: nothing changes
+    s.click(top(&out, "Notify when a download finishes").rect.center());
+    let out = s.frame(vec![]);
+    s.click(bottom(&out, "Cancel").rect.center());
+    let out = s.frame(vec![]);
+    assert!(!has(&out, FOLDER), "closed");
+    assert_eq!(s.core.snapshot().settings, before);
+
+    // Save: applied, then closed
+    s.click(top(&out, "Settings").rect.center());
+    let out = s.frame(vec![]);
+    s.click(top(&out, "Notify when a download finishes").rect.center());
+    let out = s.frame(vec![]);
+    s.click(bottom(&out, "Save").rect.center());
+    s.until("saved and closed", |out, core| {
+        core.snapshot().settings.notify_on_complete != before.notify_on_complete
+            && !has(out, FOLDER)
+    });
+    let after = s.core.snapshot().settings;
+    assert_eq!(
+        turbodl_core::settings::Settings {
+            notify_on_complete: before.notify_on_complete,
+            ..after
+        },
+        before,
+        "only that field changed"
+    );
+
+    // nothing changed: Save just closes
+    let out = s.frame(vec![]);
+    s.click(top(&out, "Settings").rect.center());
+    let out = s.frame(vec![]);
+    s.click(bottom(&out, "Save").rect.center());
+    let out = s.frame(vec![]);
+    assert!(!has(&out, FOLDER));
+
+    // the body scrolls to the System section, below the fold in a 700-high window
+    s.click(top(&out, "Settings").rect.center());
+    s.frame(vec![]);
+    let out = s.frame(vec![]);
+    assert!(top(&out, TRAY).rect.max.y > bottom(&out, "Save").rect.min.y);
+    let over = top(&out, "Notify when a download finishes").rect.center();
+    s.frame(vec![
+        Event::PointerMoved(over),
+        Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -1000.0),
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    let out = s.until("the System section in view", |out, _| {
+        top(out, TRAY).rect.max.y < bottom(out, "Save").rect.min.y
+    });
+    s.click(top(&out, TRAY).rect.center());
+    let out = s.frame(vec![]);
+    s.click(bottom(&out, "Save").rect.center());
+    s.until("saved and closed", |out, core| {
+        core.snapshot().settings.close_to_tray != before.close_to_tray && !has(out, FOLDER)
+    });
+}
+
+/// Review Focus 2 (`windows.ts`): with `closeToTray` and a tray, closing hides the window and the
+/// app goes on; without either, the close goes through and the app quits.
+#[test]
+fn closing_hides_to_the_tray_or_quits() {
+    let mut s = Shell::start_with(false, true);
+    assert!(s.core.snapshot().settings.close_to_tray, "on by default");
+    s.frame(vec![]);
+    let commands = root_commands(&s.frame_with(vec![], true));
+    assert!(HIDE.iter().all(|c| commands.contains(c)), "{commands:?}");
+    // it keeps running: Show brings it back
+    s.window.remote().send(WindowCommand::Show);
+    let commands = root_commands(&s.frame(vec![]));
+    assert!(
+        commands.contains(&ViewportCommand::Visible(true)),
+        "{commands:?}"
+    );
+    assert!(commands.contains(&ViewportCommand::Focus), "{commands:?}");
+
+    // closeToTray off: the close is not called off
+    s.rt.block_on(s.core.update_settings(json!({ "closeToTray": false })));
+    s.until("the setting", |_, core| {
+        !core.snapshot().settings.close_to_tray
+    });
+    let commands = root_commands(&s.frame_with(vec![], true));
+    assert!(
+        !commands.contains(&ViewportCommand::CancelClose),
+        "{commands:?}"
+    );
+
+    // no tray (Linux without a tray host): the same, whatever the setting
+    let mut s = Shell::start_with(false, false);
+    s.frame(vec![]);
+    let commands = root_commands(&s.frame_with(vec![], true));
+    assert!(
+        !commands.contains(&ViewportCommand::CancelClose),
+        "{commands:?}"
+    );
+}
+
+/// The tray's Pause all pauses what runs and waits (`manager.stopAll`); its Quit closes the window
+/// for good (`main` then shuts the core down).
+#[test]
+fn the_trays_pause_all_and_quit() {
+    let mut s = Shell::start_with(false, true);
+    s.server.as_ref().unwrap().set_file(
+        "/files/slow.bin",
+        FileSpec {
+            throttle_bytes_per_sec: Some(1000),
+            ..FileSpec::new(vec![1u8; 200_000])
+        },
+    );
+    s.add_later("/files/slow.bin");
+    let id = s.core.snapshot().downloads[0].record.id.clone();
+    s.core.resume(vec![id]);
+    s.until("downloading", |_, core| {
+        core.snapshot().downloads[0].record.status == DownloadStatus::Downloading
+    });
+    s.window.remote().send(WindowCommand::PauseAll);
+    s.until("paused", |_, core| {
+        core.snapshot().downloads[0].record.status == DownloadStatus::Paused
+    });
+
+    s.window.remote().send(WindowCommand::Quit);
+    let commands = root_commands(&s.frame(vec![]));
+    assert!(commands.contains(&ViewportCommand::Close), "{commands:?}");
+    // the close that follows is not turned into a hide
+    let commands = root_commands(&s.frame_with(vec![], true));
+    assert!(
+        !commands.contains(&ViewportCommand::CancelClose),
+        "{commands:?}"
+    );
+}
+
+/// A minimized window (or any window on macOS once hidden) only runs its logic: closing it still
+/// goes to the tray, Show restores it from the taskbar, and Quit still closes it.
+#[test]
+fn a_window_that_only_runs_its_logic_still_hides_shows_and_quits() {
+    let mut s = Shell::start_with(false, true);
+    s.frame(vec![]);
+    let minimized = || ViewportInfo {
+        minimized: Some(true),
+        ..Default::default()
+    };
+    let commands = s.logic_only(ViewportInfo {
+        events: vec![ViewportEvent::Close],
+        ..minimized()
+    });
+    assert!(HIDE.iter().all(|c| commands.contains(c)), "{commands:?}");
+
+    s.window.remote().send(WindowCommand::Show);
+    let commands = s.logic_only(minimized());
+    for wanted in [
+        ViewportCommand::Minimized(false),
+        ViewportCommand::Visible(true),
+        ViewportCommand::Focus,
+    ] {
+        assert!(commands.contains(&wanted), "{commands:?}");
+    }
+    // a window that isn't minimized (e.g. maximized) is left as it is
+    s.window.remote().send(WindowCommand::Show);
+    let commands = s.logic_only(ViewportInfo {
+        minimized: Some(false),
+        ..Default::default()
+    });
+    assert!(
+        !commands.contains(&ViewportCommand::Minimized(false)),
+        "{commands:?}"
+    );
+
+    s.window.remote().send(WindowCommand::Quit);
+    let commands = s.logic_only(minimized());
+    assert!(commands.contains(&ViewportCommand::Close), "{commands:?}");
+    let commands = s.logic_only(ViewportInfo {
+        events: vec![ViewportEvent::Close],
+        ..minimized()
+    });
+    assert!(
+        !commands.contains(&ViewportCommand::CancelClose),
+        "{commands:?}"
+    );
+}
+
+/// `--hidden` keeps the window in the tray; with no tray to come back from it shows anyway.
+#[test]
+fn a_hidden_start_needs_a_tray() {
+    let mut s = Shell::start_with(true, true);
+    let commands = root_commands(&s.frame(vec![]));
+    assert!(
+        commands.contains(&ViewportCommand::Visible(false)),
+        "{commands:?}"
+    );
+    let commands = root_commands(&s.frame(vec![]));
+    assert!(!commands.contains(&ViewportCommand::Visible(false)), "once");
+
+    let mut s = Shell::start_with(true, false);
+    let commands = root_commands(&s.frame(vec![]));
+    assert!(
+        !commands.contains(&ViewportCommand::Visible(false)),
+        "{commands:?}"
+    );
+}

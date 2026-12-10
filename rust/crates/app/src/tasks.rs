@@ -8,7 +8,7 @@ use turbodl_core::engine::http::HttpClient;
 use turbodl_core::engine::task::{HttpDownloadTask, HttpTaskOptions, TaskHandle};
 use turbodl_core::model::{DownloadKind, DownloadRecord, DownloadStatus};
 
-use crate::controller::SharedSettings;
+use crate::settings_io::SharedSettings;
 
 pub const VIDEO_NOT_SUPPORTED: &str = "Video downloads are not supported in this build yet.";
 

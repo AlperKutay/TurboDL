@@ -1,0 +1,27 @@
+TurboDL Rust preview
+====================
+
+This is a preview of the next TurboDL, rewritten in Rust. It is meant to run next to the regular TurboDL (the Electron app), not to replace it yet.
+
+What works: downloads from the browser extension and from Add URL, the segmented multi-connection engine, the queue, the tray icon, settings, notifications and clipboard links.
+What is not in the preview yet: video downloads, Instagram, the scheduler, the Telegram bot and the command-line tool.
+
+It keeps its own data, so it does not touch your regular TurboDL:
+- Data folder: "TurboDL-rust", in the same place as the regular TurboDL's data folder:
+  Windows %APPDATA%\TurboDL-rust, macOS ~/Library/Application Support/TurboDL-rust, Linux ~/.local/share/TurboDL-rust
+- Download folder: Downloads/TurboDL-rust
+
+Browser extension: the extension talks to port 47123, which the regular TurboDL uses too. Close the regular TurboDL first, or the preview will not receive browser downloads. The other way round, if the preview starts first (or its "Start TurboDL when the computer starts" setting is on), it takes port 47123 and the regular TurboDL then shows its port banner.
+
+Run it:
+- Windows: double-click turbodl-app.exe. The preview is not signed, so Windows may say "Windows protected your PC": choose More info, then Run anyway.
+- macOS: the app is not signed. Right-click turbodl-app, choose Open, then Open again.
+- Linux: chmod +x turbodl-app, then run it. Message boxes need zenity (sudo apt install zenity). The tray icon needs an AppIndicator/StatusNotifier host (on GNOME, the AppIndicator extension).
+
+Remove it completely:
+1. Turn off "Start TurboDL when the computer starts" in its settings (or, on Windows, delete the Run value "TurboDL (Rust preview)" under HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run). On macOS that setting is the LaunchAgent ~/Library/LaunchAgents/app.turbodl.rustpreview.plist, on Linux ~/.config/autostart/turbodl-rust-preview.desktop.
+2. Quit it and delete the folder you unpacked it into.
+3. Delete its data folder (see above).
+4. Windows only: delete the key HKEY_CURRENT_USER\Software\Classes\AppUserModelId\TurboDL.RustPreview (notifications).
+
+Report problems: https://github.com/AlperKutay/TurboDL/issues

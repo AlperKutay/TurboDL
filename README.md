@@ -199,6 +199,18 @@ Notes:
 - Without a keyring, the Instagram sign-in lasts until TurboDL quits.
 - TurboDL is not signed and does not update itself; download new versions from Releases.
 
+## Rust preview
+
+Each release also has a preview of TurboDL rewritten in Rust (`rust/` in this repository): `TurboDL-rust-preview-<tag>-windows-x64.zip`, `-macos-arm64.zip` and `-linux-x64.tar.gz`. Unpack it and run `turbodl-app`; there is nothing to install.
+
+- It runs next to the regular app and keeps its own data folder (`TurboDL-rust`) and download folder (`Downloads/TurboDL-rust`).
+- It does downloads from the browser extension and from Add URL (segmented, multi-connection), the queue, the tray, settings, notifications and clipboard links. Video downloads, Instagram, the scheduler, the Telegram bot and the command-line tool are not in it yet.
+- The extension talks to port 47123, which the regular app uses too: close the regular TurboDL for the preview to receive browser downloads.
+- Windows may say "Windows protected your PC" for the unsigned preview: choose **More info**, then **Run anyway**. The macOS build is not signed either: right-click it and choose Open.
+- If the preview starts first (or its "Start TurboDL when the computer starts" setting is on), it takes port 47123 and the regular app then shows its port banner.
+- To remove it: turn off its start at login (or delete the Run value `TurboDL (Rust preview)`), quit it and delete its folder, then delete its data folder (`%APPDATA%\TurboDL-rust` on Windows, `~/Library/Application Support/TurboDL-rust` on macOS, `~/.local/share/TurboDL-rust` on Linux) and, on Windows, the key `HKCU\Software\Classes\AppUserModelId\TurboDL.RustPreview`. The `README.txt` inside the download lists every step.
+- On Linux, message boxes need `zenity`, and the tray icon needs an AppIndicator/StatusNotifier host.
+
 ## Build from source
 
 You need Node.js 22 or newer, pnpm 11 and git.

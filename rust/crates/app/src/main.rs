@@ -1,144 +1,261 @@
-//! `turbodl-app`: the headless app. Wires settings, state, the download manager and the
-//! extension bridge together.
+//! `turbodl-app`: starts `AppCore` on a tokio runtime (worker threads), then runs the window and
+//! the tray on the main thread. `--hidden` starts in the tray; `--headless` runs without a window
+//! until Ctrl-C (the integration tests use it). Quitting (the tray's Quit, or closing the window
+//! when it doesn't go to the tray) shuts the core down, which writes state.json, then exits 0.
+//!
+//! Release builds have no console, so what stops the app is also said in a message box, except
+//! in `--headless` runs. A bridge that can't bind doesn't stop the app: the window's banner says
+//! why.
 
-mod controller;
-mod paths;
-mod tasks;
+// a window app: no console window next to it on Windows (debug builds keep theirs for the logs)
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use std::fs::{File, OpenOptions, TryLockError};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use serde_json::Value;
-use turbodl_core::bridge::BridgeServer;
-use turbodl_core::engine::http::HttpClient;
-use turbodl_core::manager::{DownloadManager, ManagerOptions};
-use turbodl_core::model::StateFile;
-use turbodl_core::settings::normalize_settings;
-use turbodl_core::store::JsonStore;
-
-use controller::Controller;
-
-const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+use eframe::egui;
+use turbodl_app::autostart::{Autostart, LaunchAtLogin};
+use turbodl_app::core::{AppCore, AppPaths, StartError, StartOptions};
+use turbodl_app::instance::{self, ShowServer};
+use turbodl_app::ui::{self, WindowCommand, WindowRemote, tray::Tray};
+use turbodl_app::{clipboard, notify};
 
 struct Args {
     port: Option<u16>,
+    hidden: bool,
+    headless: bool,
 }
 
-fn parse_args() -> Result<Args, String> {
-    let mut args = Args { port: None };
-    let mut it = std::env::args().skip(1);
+fn parse_args(args: &[String]) -> Result<Args, String> {
+    let mut parsed = Args {
+        port: None,
+        hidden: false,
+        headless: false,
+    };
+    let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--port" => {
                 let value = it.next().ok_or("--port needs a number")?;
-                args.port = Some(value.parse().map_err(|_| format!("bad port: {value}"))?);
+                parsed.port = Some(value.parse().map_err(|_| format!("bad port: {value}"))?);
             }
-            // accepted for the future tray build; the headless app has no window to hide
-            "--hidden" => {}
+            "--hidden" => parsed.hidden = true,
+            "--headless" => parsed.headless = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    Ok(args)
+    Ok(parsed)
 }
 
-/// Locks `<data dir>/turbodl.lock` for as long as the returned file lives: two copies on one data
-/// folder would run the same downloads into the same files and overwrite each other's state.json.
-fn lock_data_dir(dir: &Path) -> Result<File, String> {
-    let file = std::fs::create_dir_all(dir)
-        .and_then(|()| {
-            OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(dir.join("turbodl.lock"))
-        })
-        .map_err(|err| format!("Cannot open the data folder: {err}"))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => {
-            Err("TurboDL is already running with this data folder.".to_string())
-        }
-        Err(TryLockError::Error(err)) => Err(format!("Cannot lock the data folder: {err}")),
+/// Says why the app stops: on stderr, and in a message box when `alert` (not `--headless`).
+fn report(alert: bool, message: &str) {
+    eprintln!("{message}");
+    if alert {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title(ui::TITLE)
+            .set_description(message)
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
     }
 }
 
-#[tokio::main]
-async fn main() {
-    let args = match parse_args() {
+fn fail(alert: bool, message: &str, code: i32) -> ! {
+    report(alert, message);
+    std::process::exit(code);
+}
+
+fn main() {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let args = match parse_args(&raw) {
         Ok(args) => args,
-        Err(err) => {
-            eprintln!("{err}");
-            std::process::exit(2);
-        }
+        Err(err) => fail(!raw.iter().any(|a| a == "--headless"), &err, 2),
     };
-    let data_dir = paths::user_data_dir();
-    // held until the process ends
-    let _instance_lock = match lock_data_dir(&data_dir) {
-        Ok(file) => file,
-        Err(err) => {
-            eprintln!("{err}");
-            std::process::exit(1);
-        }
+    let alert = !args.headless;
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => fail(alert, &format!("Cannot start the runtime: {err}"), 1),
     };
-
-    // settings.json is read as plain JSON and normalized, so an older or newer file is never thrown away
-    let defaults = paths::default_settings(&paths::downloads_dir());
-    let settings_store: JsonStore<Value> =
-        JsonStore::new(data_dir.join("settings.json"), SAVE_DEBOUNCE);
-    let settings = normalize_settings(&settings_store.load(|| Value::Null), &defaults);
-    let port = args.port.unwrap_or(settings.bridge_port);
-    let settings = Arc::new(Mutex::new(settings));
-
-    let client = HttpClient::new();
-    let store = Arc::new(JsonStore::<StateFile>::new(
-        data_dir.join("state.json"),
-        SAVE_DEBOUNCE,
-    ));
-    let manager = Arc::new(DownloadManager::new(ManagerOptions::new(
-        store,
-        {
-            let settings = settings.clone();
-            Arc::new(move || settings.lock().unwrap_or_else(|e| e.into_inner()).clone())
-        },
-        {
-            let settings = settings.clone();
-            let client = client.clone();
-            Arc::new(move |record| tasks::create_task(record, &settings, &client))
-        },
-    )));
-    if let Err(err) = manager.init() {
-        // state.json could be neither read nor copied aside: stop before a save replaces it
-        eprintln!("State file problem: {err}");
-        std::process::exit(1);
+    let options = StartOptions {
+        port: args.port,
+        launch_at_login: system_launch_at_login(),
+        ..StartOptions::default()
+    };
+    let paths = AppPaths::from_env();
+    let data_dir = paths.data_dir.clone();
+    install_panic_hook(data_dir.clone(), alert);
+    let core = match runtime.block_on(AppCore::start(paths, options)) {
+        Ok(core) => core,
+        Err(StartError::AlreadyRunning) if alert => {
+            // TS `second-instance`: a background launch (at login) leaves the running copy as it
+            // is; any other brings its window forward
+            if args.hidden || instance::ask_to_show(&data_dir) {
+                std::process::exit(0);
+            }
+            fail(true, &StartError::AlreadyRunning.to_string(), 1)
+        }
+        Err(err) => fail(alert, &err.to_string(), 1),
+    };
+    let bridge = core.snapshot().bridge;
+    if bridge.ok {
+        println!("listening on 127.0.0.1:{}", bridge.port);
+    } else {
+        eprintln!("Bridge failed: {}", bridge.error.unwrap_or_default());
     }
 
-    let controller = Arc::new(Controller::new(
-        manager.clone(),
-        settings,
-        client,
-        env!("CARGO_PKG_VERSION"),
-    ));
-    let mut bridge = match BridgeServer::listen(controller, port).await {
-        Ok(bridge) => {
-            println!("listening on 127.0.0.1:{}", bridge.port());
-            Some(bridge)
+    let mut window_error = None;
+    if args.headless {
+        runtime.block_on(async {
+            if let Err(err) = tokio::signal::ctrl_c().await {
+                eprintln!("Cannot listen for Ctrl-C: {err}");
+                std::future::pending::<()>().await;
+            }
+        });
+    } else {
+        let remote: Arc<OnceLock<WindowRemote>> = Arc::default();
+        let server = ShowServer::start(&data_dir, {
+            let remote = remote.clone();
+            // not "shown" before the window exists or once it is gone: the second launch then
+            // says TurboDL is already running
+            move || {
+                remote
+                    .get()
+                    .is_some_and(|remote| remote.send(WindowCommand::Show))
+            }
+        });
+        let server = server
+            .inspect_err(|err| eprintln!("A second launch cannot show this window: {err}"))
+            .ok();
+        // headless runs (the integration tests) never read the clipboard or show toasts
+        let background = runtime.enter();
+        let watchers = [
+            clipboard::follow_setting(
+                core.clone(),
+                Arc::new(clipboard::SystemClipboard),
+                clipboard::POLL_INTERVAL,
+            ),
+            notify::follow_completions(core.clone(), Arc::new(notify::SystemNotifier)),
+        ];
+        drop(background);
+        let result = run_window(core.clone(), args.hidden, remote);
+        for watcher in watchers {
+            watcher.abort();
         }
+        if let Err(err) = result {
+            window_error = Some(format!("Cannot open the window: {err}"));
+        }
+        if let Some(server) = server {
+            server.remove_file();
+        }
+    }
+
+    let flushed = runtime.block_on(core.shutdown());
+    drop(core);
+    // a blocking task stuck on the disk must not keep the process
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    let mut code = 0;
+    if let Some(message) = window_error {
+        report(alert, &message);
+        code = 1;
+    }
+    if let Err(err) = flushed {
+        report(alert, &format!("State file problem: {err}"));
+        code = 1;
+    }
+    std::process::exit(code);
+}
+
+/// A panic (a UI bug, say) must not end a console-less release build silently: log it to
+/// `<data dir>/crash.log`, say so in the error message box (not in `--headless`), and let the
+/// process exit non-zero. `main` installs it only once the data folder is known.
+fn install_panic_hook(data_dir: std::path::PathBuf, alert: bool) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        let location = info
+            .location()
+            .map_or_else(|| "unknown location".to_string(), |l| l.to_string());
+        let message = turbodl_app::crash::message_of(info);
+        let logged = turbodl_app::crash::append(&data_dir, &location, &message).is_ok();
+        // a worker thread's panic is the runtime's to handle; the main thread (the UI) is not
+        let on_main = std::thread::current().name() == Some("main");
+        if alert && on_main {
+            let note = if logged {
+                format!(
+                    "Details are in {}.",
+                    data_dir.join(turbodl_app::crash::FILE_NAME).display()
+                )
+            } else {
+                String::new()
+            };
+            report(
+                true,
+                &format!(
+                    "TurboDL hit an unexpected error and must close.
+
+{message}
+{note}"
+                ),
+            );
+        }
+        if on_main {
+            std::process::exit(101);
+        }
+    }));
+}
+
+/// Launch at login under the preview's name; none for test runs (`TURBODL_USER_DATA`), which must
+/// not change the system's login items (as TS `index.ts`).
+fn system_launch_at_login() -> Option<Arc<dyn LaunchAtLogin>> {
+    if std::env::var_os("TURBODL_USER_DATA").is_some_and(|dir| !dir.is_empty()) {
+        return None;
+    }
+    match Autostart::system() {
+        Ok(autostart) => Some(Arc::new(autostart)),
         Err(err) => {
-            eprintln!("Bridge failed: {err}");
+            eprintln!("Could not set up launch at login: {err}");
             None
         }
-    };
+    }
+}
 
-    if let Err(err) = tokio::signal::ctrl_c().await {
-        eprintln!("Cannot listen for Ctrl-C: {err}");
-        std::future::pending::<()>().await;
+/// Runs the main window and the tray on this thread until the window closes for good. `remote`
+/// gets the window's command sender once it exists.
+fn run_window(
+    core: Arc<AppCore>,
+    hidden: bool,
+    remote: Arc<OnceLock<WindowRemote>>,
+) -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(ui::TITLE)
+        .with_inner_size(ui::SIZE)
+        .with_min_inner_size(ui::MIN_SIZE)
+        .with_visible(!hidden);
+    match eframe::icon_data::from_png_bytes(ui::ICON_PNG) {
+        Ok(icon) => viewport = viewport.with_icon(Arc::new(icon)),
+        Err(err) => eprintln!("Cannot read the window icon: {err}"),
     }
-    if let Some(bridge) = bridge.as_mut() {
-        bridge.close().await;
-    }
-    if let Err(err) = manager.shutdown().await {
-        eprintln!("State file problem: {err}");
-    }
+    let options = eframe::NativeOptions {
+        viewport,
+        // `main` shuts the core down after the window: never `exit` inside eframe
+        run_and_return: true,
+        ..Default::default()
+    };
+    eframe::run_native(
+        ui::TITLE,
+        options,
+        Box::new(move |cc| {
+            let mut window = ui::MainWindow::new(cc, core, hidden, ui::system_clipboard());
+            // the event loop runs by now, as the tray needs on Windows and macOS
+            match Tray::create(window.remote()) {
+                Ok(tray) => window.set_tray(Box::new(tray)),
+                Err(err) => eprintln!("No tray icon: {err}"),
+            }
+            let _ = remote.set(window.remote());
+            Ok(Box::new(window))
+        }),
+    )
 }

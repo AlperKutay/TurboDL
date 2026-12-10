@@ -31,6 +31,9 @@ pub fn default_settings(downloads_dir: &Path) -> Settings {
             .join("TurboDL-rust")
             .to_string_lossy()
             .into_owned(),
+        // until cutover: the installed Electron app watches the clipboard by default too, and
+        // two apps would each open a confirmation window for every copied link
+        watch_clipboard: false,
         ..Settings::defaults(downloads_dir)
     }
 }
@@ -54,6 +57,7 @@ mod tests {
         assert_eq!(
             Settings {
                 base_dir: Settings::defaults(downloads).base_dir,
+                watch_clipboard: Settings::defaults(downloads).watch_clipboard,
                 ..defaults.clone()
             },
             Settings::defaults(downloads)
@@ -61,5 +65,9 @@ mod tests {
         // a settings.json without `baseDir` gets it too
         let normalized = normalize_settings(&serde_json::json!({}), &defaults);
         assert_eq!(normalized.base_dir, expected);
+        assert!(!normalized.watch_clipboard);
+        // but the user can still turn it on
+        let on = normalize_settings(&serde_json::json!({ "watchClipboard": true }), &defaults);
+        assert!(on.watch_clipboard);
     }
 }

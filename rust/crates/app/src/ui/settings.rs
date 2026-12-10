@@ -1,0 +1,399 @@
+//! Settings (`SettingsModal.tsx`): the Downloads, Browser and System sections. The Instagram,
+//! Telegram and command line sections and the extension install helpers are not in this build.
+//!
+//! As in the TSX the dialog edits a draft of the settings it opened with, and Save sends it to
+//! `AppCore::update_settings` and closes once that answered; Cancel, Escape or the backdrop drop
+//! it. The TSX has no messages of its own for bad values: the number fields go through
+//! `Number(...)` and core's `normalize_settings` clamps them (connections 1–16, downloads 1–10,
+//! port 1024–65535) and drops extensions it can't take. The patch holds only the fields whose
+//! value changed, so a field the dialog doesn't show never goes back stale.
+
+use std::path::PathBuf;
+
+use eframe::egui::{self, Align, Layout, RichText, ScrollArea, vec2};
+use serde_json::{Map, Value};
+use turbodl_core::settings::Settings;
+
+use super::modals::{self, ButtonKind, Shown, button, input, text_area};
+use super::theme::palette_of;
+
+pub const TITLE: &str = "Settings";
+/// `<Modal width={620}>`.
+pub const WIDTH: f32 = 620.0;
+/// The dialog's header, footer and body padding: the body scrolls within the rest of the window
+/// (`.modal`'s `max-height: calc(100vh - 40px)`, `.modal-body`'s `overflow-y: auto`).
+const CHROME: f32 = 40.0 + 130.0;
+
+/// The footer's note.
+pub fn version_note(version: &str) -> String {
+    format!("TurboDL {version}")
+}
+
+/// What Save asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SaveRequest {
+    /// A save is running.
+    Busy,
+    /// Nothing changed: the dialog just closes.
+    Unchanged,
+    /// The changed fields, camelCase as in settings.json; the dialog waits for
+    /// [`SettingsForm::finish`].
+    Patch(Value),
+}
+
+/// The dialog's draft: the settings it shows, as their fields hold them.
+#[derive(Debug, Clone)]
+pub struct SettingsForm {
+    /// The settings the dialog opened with (TS `useState(settings)`).
+    initial: Settings,
+    pub base_dir: String,
+    pub max_connections: String,
+    pub max_concurrent: String,
+    pub confirm_before_download: bool,
+    pub notify_on_complete: bool,
+    pub capture_enabled: bool,
+    pub watch_clipboard: bool,
+    /// `captureExtensions.join(" ")`.
+    pub extensions: String,
+    /// `Math.round(minCaptureSize / 1024)`.
+    pub min_kb: String,
+    pub bridge_port: String,
+    pub launch_at_login: bool,
+    pub close_to_tray: bool,
+    saving: bool,
+    picking: bool,
+}
+
+/// `Math.round(bytes / 1024)`.
+fn kb_text(bytes: u64) -> String {
+    ((bytes as f64 / 1024.0) + 0.5).floor().to_string()
+}
+
+/// `Number(text)` of a number input: a browser reads "" for text it can't parse, and
+/// `Number("")` is 0.
+fn js_number(text: &str) -> f64 {
+    let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    text.parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0)
+}
+
+fn number(n: f64) -> Value {
+    serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number)
+}
+
+/// `extensions.split(/[\s,;]+/).filter(Boolean)`.
+fn split_extensions(text: &str) -> Vec<Value> {
+    text.split(|c: char| c.is_whitespace() || c == '\u{feff}' || c == ',' || c == ';')
+        .filter(|part| !part.is_empty())
+        .map(|part| Value::String(part.to_string()))
+        .collect()
+}
+
+impl SettingsForm {
+    pub fn new(settings: &Settings) -> Self {
+        Self {
+            initial: settings.clone(),
+            base_dir: settings.base_dir.clone(),
+            max_connections: settings.max_connections.to_string(),
+            max_concurrent: settings.max_concurrent.to_string(),
+            confirm_before_download: settings.confirm_before_download,
+            notify_on_complete: settings.notify_on_complete,
+            capture_enabled: settings.capture_enabled,
+            watch_clipboard: settings.watch_clipboard,
+            extensions: settings.capture_extensions.join(" "),
+            min_kb: kb_text(settings.min_capture_size),
+            bridge_port: settings.bridge_port.to_string(),
+            launch_at_login: settings.launch_at_login,
+            close_to_tray: settings.close_to_tray,
+            saving: false,
+            picking: false,
+        }
+    }
+
+    pub fn is_saving(&self) -> bool {
+        self.saving
+    }
+
+    /// The fields that differ from what the dialog opened with (a text field compares its text,
+    /// so an untouched rounded KB value changes nothing).
+    fn patch(&self) -> Map<String, Value> {
+        let i = &self.initial;
+        let mut patch = Map::new();
+        let mut text = |key: &str, now: &str, then: String, value: &dyn Fn(&str) -> Value| {
+            if now != then {
+                patch.insert(key.to_string(), value(now));
+            }
+        };
+        text("baseDir", &self.base_dir, i.base_dir.clone(), &|t| {
+            Value::String(t.to_string())
+        });
+        text(
+            "maxConnections",
+            &self.max_connections,
+            i.max_connections.to_string(),
+            &|t| number(js_number(t)),
+        );
+        text(
+            "maxConcurrent",
+            &self.max_concurrent,
+            i.max_concurrent.to_string(),
+            &|t| number(js_number(t)),
+        );
+        text(
+            "captureExtensions",
+            &self.extensions,
+            i.capture_extensions.join(" "),
+            &|t| Value::Array(split_extensions(t)),
+        );
+        text(
+            "minCaptureSize",
+            &self.min_kb,
+            kb_text(i.min_capture_size),
+            &|t| number(js_number(t).max(0.0) * 1024.0),
+        );
+        text(
+            "bridgePort",
+            &self.bridge_port,
+            i.bridge_port.to_string(),
+            &|t| number(js_number(t)),
+        );
+        for (key, now, then) in [
+            (
+                "confirmBeforeDownload",
+                self.confirm_before_download,
+                i.confirm_before_download,
+            ),
+            (
+                "notifyOnComplete",
+                self.notify_on_complete,
+                i.notify_on_complete,
+            ),
+            ("captureEnabled", self.capture_enabled, i.capture_enabled),
+            ("watchClipboard", self.watch_clipboard, i.watch_clipboard),
+            ("launchAtLogin", self.launch_at_login, i.launch_at_login),
+            ("closeToTray", self.close_to_tray, i.close_to_tray),
+        ] {
+            if now != then {
+                patch.insert(key.to_string(), Value::Bool(now));
+            }
+        }
+        patch
+    }
+
+    /// Save: the changed fields, once.
+    pub fn save(&mut self) -> SaveRequest {
+        if self.saving {
+            return SaveRequest::Busy;
+        }
+        let patch = self.patch();
+        if patch.is_empty() {
+            return SaveRequest::Unchanged;
+        }
+        self.saving = true;
+        SaveRequest::Patch(Value::Object(patch))
+    }
+
+    /// The core answered.
+    pub fn finish(&mut self) {
+        self.saving = false;
+    }
+
+    /// Browse…: the folder to start the picker in, unless one is open already.
+    pub fn start_pick(&mut self) -> Option<String> {
+        if std::mem::replace(&mut self.picking, true) {
+            return None;
+        }
+        Some(self.base_dir.clone())
+    }
+
+    pub fn is_picking(&self) -> bool {
+        self.picking
+    }
+
+    /// The picker's answer (`None`: cancelled).
+    pub fn picked(&mut self, folder: Option<PathBuf>) {
+        self.picking = false;
+        if let Some(folder) = folder {
+            self.base_dir = folder.to_string_lossy().into_owned();
+        }
+    }
+}
+
+/// What a click asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsAction {
+    Save,
+    Browse,
+}
+
+pub fn show(ctx: &egui::Context, form: &mut SettingsForm, version: &str) -> Shown<SettingsAction> {
+    modals::show_sized(
+        ctx,
+        TITLE,
+        WIDTH,
+        form,
+        |ui, form| {
+            let height = (ui.ctx().content_rect().height() - CHROME).max(120.0);
+            // a bar that shows there is more below, as `overflow-y: auto` does (egui's floating
+            // bars hide until hovered)
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            ScrollArea::vertical()
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| body(ui, form))
+                .inner
+        },
+        |ui, form| {
+            let save = button(ui, "Save", ButtonKind::Primary, !form.is_saving());
+            if button(ui, "Cancel", ButtonKind::Plain, true) {
+                ui.close();
+            }
+            // `.footer-note`: pushed to the left
+            let p = palette_of(ui);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(version_note(version))
+                        .size(11.5)
+                        .color(p.muted),
+                );
+            });
+            save.then_some(SettingsAction::Save)
+        },
+    )
+}
+
+/// `.modal-body h3`: 13px, `--accent`, 14 above and 10 below.
+fn heading(ui: &mut egui::Ui, text: &str) {
+    let p = palette_of(ui);
+    ui.add_space(14.0);
+    ui.label(RichText::new(text).size(13.0).strong().color(p.accent));
+    ui.add_space(10.0);
+}
+
+/// `.field > span`: 12px, `--muted`, 5 above the input.
+fn field_label(ui: &mut egui::Ui, text: &str) {
+    let p = palette_of(ui);
+    ui.label(RichText::new(text).size(12.0).color(p.muted));
+    ui.add_space(5.0);
+}
+
+/// A `.field` with an input `width` wide, 12 below.
+fn text_field(ui: &mut egui::Ui, label: &str, value: &mut String, width: f32) {
+    field_label(ui, label);
+    input(ui, value, "", width, label);
+    ui.add_space(12.0);
+}
+
+/// `.field-grid`: two equal columns 14 apart.
+fn two_columns(
+    ui: &mut egui::Ui,
+    left: impl FnOnce(&mut egui::Ui, f32),
+    right: impl FnOnce(&mut egui::Ui, f32),
+) {
+    let gap = 14.0;
+    let width = (ui.available_width() - gap) / 2.0;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+            left(ui, width)
+        });
+        ui.add_space(gap);
+        ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+            right(ui, width)
+        });
+    });
+}
+
+/// `.check`: a checkbox with its label, 10 below.
+fn check(ui: &mut egui::Ui, value: &mut bool, label: &str) {
+    let p = palette_of(ui);
+    ui.checkbox(value, RichText::new(label).color(p.text));
+    ui.add_space(10.0);
+}
+
+fn body(ui: &mut egui::Ui, form: &mut SettingsForm) -> Option<SettingsAction> {
+    let mut action = None;
+    ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+
+    heading(ui, "Downloads");
+    let folder = "Download folder (files are sorted into subfolders by type)";
+    field_label(ui, folder);
+    // `.field-row`: the input takes what the button leaves (one row high: a right-to-left
+    // layout straight in the body would take all of its height)
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if button(ui, "Browse…", ButtonKind::Plain, !form.is_picking()) {
+                action = Some(SettingsAction::Browse);
+            }
+            input(ui, &mut form.base_dir, "", ui.available_width(), folder);
+        });
+    });
+    ui.add_space(12.0);
+    two_columns(
+        ui,
+        |ui, w| {
+            text_field(
+                ui,
+                "Connections per file (1–16)",
+                &mut form.max_connections,
+                w,
+            )
+        },
+        |ui, w| {
+            text_field(
+                ui,
+                "Simultaneous downloads (1–10)",
+                &mut form.max_concurrent,
+                w,
+            )
+        },
+    );
+    check(
+        ui,
+        &mut form.confirm_before_download,
+        "Show a confirmation window before downloading",
+    );
+    check(
+        ui,
+        &mut form.notify_on_complete,
+        "Notify when a download finishes",
+    );
+
+    heading(ui, "Browser");
+    check(ui, &mut form.capture_enabled, "Capture browser downloads");
+    check(
+        ui,
+        &mut form.watch_clipboard,
+        "Capture copied download links (extensions above)",
+    );
+    let extensions = "File extensions to capture";
+    field_label(ui, extensions);
+    text_area(
+        ui,
+        &mut form.extensions,
+        3,
+        ui.available_width(),
+        extensions,
+    );
+    ui.add_space(12.0);
+    two_columns(
+        ui,
+        |ui, w| text_field(ui, "Minimum file size (KB)", &mut form.min_kb, w),
+        |ui, w| text_field(ui, "Extension connection port", &mut form.bridge_port, w),
+    );
+
+    heading(ui, "System");
+    check(
+        ui,
+        &mut form.launch_at_login,
+        "Start TurboDL when the computer starts",
+    );
+    check(
+        ui,
+        &mut form.close_to_tray,
+        "Keep running in the system tray when the window is closed",
+    );
+    action
+}
