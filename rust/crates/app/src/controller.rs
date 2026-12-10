@@ -12,7 +12,7 @@ use turbodl_core::model::{
     BridgeConfig, Category, DownloadRequest, DownloadResponse, MediaRequest,
 };
 
-use crate::core::AppCore;
+use crate::core::{AppCore, QUITTING};
 use crate::tasks::VIDEO_NOT_SUPPORTED;
 
 /// What the bridge calls. Holds the core weakly: the core owns the bridge.
@@ -95,7 +95,7 @@ impl BridgeHandlers for BridgeAdapter {
     async fn on_download(&self, req: DownloadRequest) -> DownloadResponse {
         match self.core.upgrade() {
             Some(core) => core.handle_download_request(req).await,
-            None => DownloadResponse::rejected("TurboDL is closing."),
+            None => DownloadResponse::rejected(QUITTING),
         }
     }
 

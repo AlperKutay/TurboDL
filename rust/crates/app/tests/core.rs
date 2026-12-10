@@ -36,9 +36,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
 use turbodl_app::core::{
-    AppCore, AppPaths, BridgeStatus, CoreEvent, Opened, Opener, StartError, StartOptions,
+    AppCore, AppPaths, BridgeStatus, CoreEvent, Events, Opened, Opener, StartError, StartOptions,
 };
 use turbodl_app::pending::DownloadDecision;
 use turbodl_core::consts::EXTENSION_ORIGIN;
@@ -81,7 +80,7 @@ impl Opener for FakeOpener {
 struct Fixture {
     root: tempfile::TempDir,
     core: Arc<AppCore>,
-    events: broadcast::Receiver<CoreEvent>,
+    events: Events,
     opener: Arc<FakeOpener>,
 }
 
@@ -99,13 +98,12 @@ impl Fixture {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             match tokio::time::timeout_at(deadline, self.events.recv()).await {
-                Ok(Ok(event)) => {
+                Ok(Some(event)) => {
                     if let Some(found) = pick(event) {
                         return found;
                     }
                 }
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
-                Ok(Err(err)) => panic!("events ended: {err}"),
+                Ok(None) => panic!("events ended"),
                 Err(_) => panic!("no matching event within 10 s"),
             }
         }
@@ -122,13 +120,10 @@ impl Fixture {
     /// Events received so far, without waiting.
     fn drain(&mut self) -> Vec<CoreEvent> {
         let mut out = Vec::new();
-        loop {
-            match self.events.try_recv() {
-                Ok(event) => out.push(event),
-                Err(broadcast::error::TryRecvError::Lagged(_)) => {}
-                Err(_) => return out,
-            }
+        while let Some(event) = self.events.try_recv() {
+            out.push(event);
         }
+        out
     }
 
     async fn wait_status(&self, id: &str, status: DownloadStatus) {
@@ -962,4 +957,110 @@ async fn the_snapshot_carries_the_version_and_the_bound_port() {
     assert_ne!(snapshot.bridge.port, 0);
     assert_eq!(ping(snapshot.bridge.port).await, Some(200));
     f.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_before_anyone_listens_waits_in_the_snapshot() {
+    let server = server_with_zip().await;
+    let f = start(json!({})).await;
+    let first = f
+        .core
+        .handle_download_request(request(
+            server.url("/files/a.zip"),
+            CaptureSource::Intercept,
+        ))
+        .await;
+    assert_eq!(first, DownloadResponse::accepted());
+    f.core
+        .handle_download_request(request(server.url("/files/a.zip"), CaptureSource::Manual))
+        .await;
+    // a window that opens now missed both PendingOpened events: the snapshot lists them
+    let mut late = f.core.subscribe();
+    let pending = f.core.snapshot().pending;
+    assert_eq!(pending.len(), 2);
+    assert_eq!(
+        f.core.get_pending(&pending[0]).unwrap().source,
+        CaptureSource::Intercept,
+        "oldest first"
+    );
+    assert_eq!(late.try_recv(), None);
+    f.core.cancel_pending(&pending[0]);
+    assert_eq!(f.core.snapshot().pending, vec![pending[1].clone()]);
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_receiver_that_fell_behind_gets_one_resync() {
+    let f = start(json!({})).await;
+    let mut behind = f.core.subscribe();
+    // more events than the channel keeps, none of them received
+    for i in 0..1500u32 {
+        f.core
+            .update_settings(json!({ "maxConnections": 1 + i % 16 }))
+            .await;
+    }
+    let Some(CoreEvent::Resync(snapshot)) = behind.try_recv() else {
+        panic!("no resync");
+    };
+    assert_eq!(snapshot.settings, f.core.snapshot().settings);
+    assert_eq!(behind.try_recv(), None, "the stale backlog is dropped");
+    // and it goes on as usual
+    f.core.update_settings(json!({ "maxConcurrent": 5 })).await;
+    assert!(matches!(
+        behind.try_recv(),
+        Some(CoreEvent::Settings(s)) if s.max_concurrent == 5
+    ));
+    f.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_happens_after_shutdown() {
+    let server = server_with_zip().await;
+    let mut f = start(json!({})).await;
+    f.core.add_url(server.url("/files/a.zip")).await.unwrap();
+    let pending = f.pending_opened().await;
+    let before = f.core.snapshot().settings;
+    f.core.shutdown().await.unwrap();
+    let saved = std::fs::read(f.data_dir().join("settings.json")).unwrap();
+
+    // no rebind once the data folder is let go, no save
+    let port = free_port();
+    let after = f.core.update_settings(json!({ "bridgePort": port })).await;
+    assert_eq!(after, before);
+    assert_eq!(ping(port).await, None);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        std::fs::read(f.data_dir().join("settings.json")).unwrap(),
+        saved
+    );
+
+    let quitting = "TurboDL is quitting.".to_string();
+    assert_eq!(
+        f.core.add_url(server.url("/files/a.zip")).await,
+        Err(quitting.clone())
+    );
+    assert_eq!(
+        f.core
+            .handle_download_request(request(
+                server.url("/files/a.zip"),
+                CaptureSource::Intercept
+            ))
+            .await,
+        DownloadResponse::rejected(quitting)
+    );
+    assert_eq!(
+        f.core
+            .confirm_download(&pending, decision("a.zip", &f.dl(), Mode::Now)),
+        Err("This download no longer exists.".to_string())
+    );
+    f.core.start_all();
+    f.core.stop_all();
+    assert!(f.core.snapshot().downloads.is_empty());
+    assert_eq!(
+        f.core.shutdown().await.ok(),
+        Some(()),
+        "a second quit is harmless"
+    );
+    server.close().await;
 }

@@ -53,6 +53,11 @@ impl PendingList {
             .cloned()
     }
 
+    /// The ids, oldest first.
+    pub fn ids(&self) -> Vec<String> {
+        self.lock().iter().map(|p| p.pending_id.clone()).collect()
+    }
+
     /// Removes and returns it.
     pub fn take(&self, pending_id: &str) -> Option<PendingDownload> {
         let mut items = self.lock();
@@ -128,6 +133,7 @@ mod tests {
         assert!(list.take(&b).is_none());
         assert!(!list.has_url("https://b/"));
         assert!(list.get(&a).is_some());
+        assert_eq!(list.ids(), vec![a]);
     }
 
     #[test]

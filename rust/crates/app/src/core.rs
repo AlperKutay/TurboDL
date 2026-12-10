@@ -19,12 +19,27 @@
 //!   confirmation) arrives as [`CoreEvent`]s from [`AppCore::subscribe`]. The waker set with
 //!   [`AppCore::set_waker`] runs after every event and every finished spawned command, so the UI
 //!   can request a repaint.
+//!
+//! # The UI's contract
+//!
+//! 1. Subscribe, then take the snapshot: an event sent between the two arrives as an event, so
+//!    nothing falls through. (The bridge listens before `start` returns: an extension download
+//!    can come in before anyone subscribed.)
+//! 2. Open a confirmation window for every id in `Snapshot::pending`, then one per
+//!    `PendingOpened`.
+//! 3. A [`CoreEvent::Resync`] replaces everything the UI holds (downloads, settings, bridge,
+//!    pending windows to open): it comes instead of events that were missed, because a receiver
+//!    fell behind or the core itself missed manager events.
+//!
+//! After [`AppCore::shutdown`] commands do nothing: `add_url` and extension requests answer
+//! `TurboDL is quitting.`, settings are neither changed nor saved, the bridge never binds again.
 
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -54,6 +69,10 @@ use crate::tasks;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const EVENT_CAPACITY: usize = 1024;
 const INVALID_URL: &str = "Enter a valid http(s) address.";
+/// TS `telegram/service.ts`: what a closed service answers.
+pub(crate) const QUITTING: &str = "TurboDL is quitting.";
+const NO_LONGER_EXISTS: &str = "This download no longer exists.";
+const CANNOT_REFRESH: &str = "This download's link cannot be changed right now.";
 
 /// Where the app keeps its files and where downloads go by default.
 #[derive(Debug, Clone)]
@@ -147,12 +166,14 @@ pub struct BridgeStatus {
 }
 
 /// Everything the window shows when it opens (TS `AppSnapshot`, this slice's part).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub downloads: Vec<DownloadView>,
     pub settings: Settings,
     pub bridge: BridgeStatus,
     pub version: String,
+    /// Downloads waiting for confirmation, oldest first: each needs its window.
+    pub pending: Vec<String>,
 }
 
 /// What changed (TS `AppEvent`, this slice's part, plus `openPending`).
@@ -166,6 +187,41 @@ pub enum CoreEvent {
     /// A download waits for confirmation: open its window (`get_pending` has it).
     PendingOpened(String),
     Completed(Box<DownloadView>),
+    /// Events were missed: this state replaces what the UI holds.
+    Resync(Box<Snapshot>),
+}
+
+/// The UI's events (see the module's contract). Events a receiver fell behind on are dropped
+/// and replaced by one [`CoreEvent::Resync`].
+pub struct Events {
+    rx: broadcast::Receiver<CoreEvent>,
+    core: Weak<AppCore>,
+}
+
+impl Events {
+    /// The next event if one is there (for the UI's frame).
+    pub fn try_recv(&mut self) -> Option<CoreEvent> {
+        match self.rx.try_recv() {
+            Ok(event) => Some(event),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => self.resync(),
+            Err(_) => None,
+        }
+    }
+
+    /// The next event; `None` once the core is gone.
+    pub async fn recv(&mut self) -> Option<CoreEvent> {
+        match self.rx.recv().await {
+            Ok(event) => Some(event),
+            Err(broadcast::error::RecvError::Lagged(_)) => self.resync(),
+            Err(broadcast::error::RecvError::Closed) => None,
+        }
+    }
+
+    fn resync(&mut self) -> Option<CoreEvent> {
+        // the backlog is older than the snapshot below: listen from now on, then take it
+        self.rx = self.rx.resubscribe();
+        self.core.upgrade().map(|core| core.resync_event())
+    }
 }
 
 /// What `open_file` / `show_in_folder` did. Like the Electron app they say nothing when there is
@@ -210,6 +266,8 @@ pub struct AppCore {
     bridge_status: Mutex<BridgeStatus>,
     /// One settings change at a time, bridge rebind included.
     updating: tokio::sync::Mutex<()>,
+    /// Set by `shutdown`: commands do nothing from then on.
+    closed: AtomicBool,
     events: broadcast::Sender<CoreEvent>,
     waker: Mutex<Option<Waker>>,
     forwarder: Mutex<Option<JoinHandle<()>>>,
@@ -307,6 +365,7 @@ impl AppCore {
                 error: None,
             }),
             updating: tokio::sync::Mutex::new(()),
+            closed: AtomicBool::new(false),
             events,
             waker: Mutex::new(None),
             forwarder: Mutex::new(None),
@@ -330,11 +389,24 @@ impl AppCore {
             settings: self.settings(),
             bridge: lock(&self.bridge_status).clone(),
             version: self.version.clone(),
+            pending: self.pending.ids(),
         }
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
-        self.events.subscribe()
+    /// Subscribe before taking the snapshot (see the module's contract).
+    pub fn subscribe(&self) -> Events {
+        Events {
+            rx: self.events.subscribe(),
+            core: self.me.clone(),
+        }
+    }
+
+    fn resync_event(&self) -> CoreEvent {
+        CoreEvent::Resync(Box::new(self.snapshot()))
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     /// Runs after every event and every finished spawned command (e.g. the UI's repaint).
@@ -394,6 +466,9 @@ impl AppCore {
     /// for confirmation (always for manual and clipboard links, else when
     /// `confirmBeforeDownload`) or starts the download.
     pub async fn handle_download_request(&self, req: DownloadRequest) -> DownloadResponse {
+        if self.is_closed() {
+            return DownloadResponse::rejected(QUITTING);
+        }
         if is_instagram_page(&req.url) {
             return DownloadResponse::rejected("Instagram is not supported in this build yet.");
         }
@@ -439,6 +514,10 @@ impl AppCore {
             ytdlp: None,
             stream: None,
         };
+        if self.is_closed() {
+            // quit while the link was probed
+            return DownloadResponse::rejected(QUITTING);
+        }
         if matches!(req.source, CaptureSource::Manual | CaptureSource::Clipboard)
             || settings.confirm_before_download
         {
@@ -477,17 +556,26 @@ impl AppCore {
     }
 
     pub fn pause(&self, ids: Vec<String>) {
+        if self.is_closed() {
+            return;
+        }
         let _rt = self.handle.enter();
         self.manager.pause(&ids);
     }
 
     pub fn resume(&self, ids: Vec<String>) {
+        if self.is_closed() {
+            return;
+        }
         let _rt = self.handle.enter();
         self.manager.resume(&ids);
     }
 
     /// Stops and drops the downloads and, with `delete_files`, their files.
     pub async fn remove(&self, ids: Vec<String>, delete_files: bool) {
+        if self.is_closed() {
+            return;
+        }
         self.manager.remove(&ids, delete_files).await;
     }
 
@@ -497,20 +585,29 @@ impl AppCore {
         if !is_http_address(trimmed) {
             return Err(INVALID_URL.to_string());
         }
+        if self.is_closed() {
+            return Err(CANNOT_REFRESH.to_string());
+        }
         let _rt = self.handle.enter();
         if self.manager.refresh_url(id, trimmed) {
             Ok(())
         } else {
-            Err("This download's link cannot be changed right now.".to_string())
+            Err(CANNOT_REFRESH.to_string())
         }
     }
 
     pub fn start_all(&self) {
+        if self.is_closed() {
+            return;
+        }
         let _rt = self.handle.enter();
         self.manager.start_all();
     }
 
     pub fn stop_all(&self) {
+        if self.is_closed() {
+            return;
+        }
         let _rt = self.handle.enter();
         self.manager.stop_all();
     }
@@ -520,6 +617,9 @@ impl AppCore {
     /// a higher `maxConcurrent` allows. A new `baseDir` applies to downloads proposed from now on.
     pub async fn update_settings(&self, patch: Value) -> Settings {
         let _one_at_a_time = self.updating.lock().await;
+        if self.is_closed() {
+            return self.settings();
+        }
         let (previous, next) = {
             let mut current = lock(&self.settings);
             let previous = current.clone();
@@ -549,10 +649,15 @@ impl AppCore {
         pending_id: &str,
         decision: DownloadDecision,
     ) -> Result<(), String> {
+        if self.is_closed() {
+            return Err(NO_LONGER_EXISTS.to_string());
+        }
+        // the list holds downloads only (no media or Instagram confirmations in this build), so
+        // taking the entry can't drop a confirmation of another kind (TS checks `p.type` first)
         let pending = self
             .pending
             .take(pending_id)
-            .ok_or_else(|| "This download no longer exists.".to_string())?;
+            .ok_or_else(|| NO_LONGER_EXISTS.to_string())?;
         let filename = sanitize_filename(&decision.filename);
         let guessed = categorize(&filename, None);
         let dir = decision.dir.trim();
@@ -591,6 +696,9 @@ impl AppCore {
 
     /// `ipc.ts` `openFile`: opens a completed download's file if it still exists.
     pub async fn open_file(&self, id: &str) -> Result<Opened, String> {
+        if self.is_closed() {
+            return Ok(Opened::Nothing);
+        }
         let Some(record) = self.manager.get(id) else {
             return Ok(Opened::Nothing);
         };
@@ -600,11 +708,15 @@ impl AppCore {
             None => Ok(Opened::Nothing),
         })
         .await
+        .and_then(|opened| opened)
     }
 
     /// `ipc.ts` `showInFolder`: selects the completed file in its folder; if it was moved or
     /// deleted (or isn't finished), opens its folder when that exists.
     pub async fn show_in_folder(&self, id: &str) -> Result<Opened, String> {
+        if self.is_closed() {
+            return Ok(Opened::Nothing);
+        }
         let Some(record) = self.manager.get(id) else {
             return Ok(Opened::Nothing);
         };
@@ -620,11 +732,18 @@ impl AppCore {
             Ok(Opened::Nothing)
         })
         .await
+        .and_then(|opened| opened)
     }
 
     /// Stops the downloads (saved as queued, to start again with the app), writes state.json
-    /// and settings.json now, closes the bridge and frees the data folder.
+    /// and settings.json now, closes the bridge and frees the data folder. A second call does
+    /// nothing.
     pub async fn shutdown(&self) -> io::Result<()> {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        // a settings change in flight finishes (and saves) before the flush below
+        let _no_more_changes = self.updating.lock().await;
         let state = self.manager.shutdown().await;
         let settings = self.settings_file.flush();
         if let Some(mut bridge) = self.bridge.lock().await.take() {
@@ -642,6 +761,10 @@ impl AppCore {
     async fn bind_bridge(&self, slot: &mut Option<BridgeServer>, port: u16) {
         if let Some(mut old) = slot.take() {
             old.close().await;
+        }
+        if self.is_closed() {
+            // the data folder may already be another copy's: never listen again
+            return;
         }
         let handlers = Arc::new(BridgeAdapter::new(self.me.clone(), &self.version));
         let status = match BridgeServer::listen(handlers, port).await {
@@ -664,11 +787,18 @@ impl AppCore {
         self.emit(CoreEvent::Bridge(status));
     }
 
-    /// Runs file-system and shell work off the runtime's worker threads.
-    async fn blocking<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> T {
+    /// Runs file-system and shell work off the runtime's worker threads. `Err` when the runtime
+    /// shut down before it ran; a panic in `work` goes on in the caller.
+    async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
         match self.handle.spawn_blocking(work).await {
-            Ok(value) => value,
-            Err(err) => std::panic::resume_unwind(err.into_panic()),
+            Ok(value) => Ok(value),
+            Err(err) => match err.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(err) => Err(err.to_string()),
+            },
         }
     }
 
@@ -729,9 +859,10 @@ async fn forward_events(core: Weak<AppCore>, mut events: broadcast::Receiver<Man
                 CoreEvent::Completed(Box::new(core.completed_view(*record)))
             }
             Ok(ManagerEvent::Idle) => continue,
-            // some updates were missed: the whole list replaces them
+            // manager events were missed: listen from now on, then send the whole state
             Err(broadcast::error::RecvError::Lagged(_)) => {
-                CoreEvent::Downloads(core.manager.list())
+                events = events.resubscribe();
+                core.resync_event()
             }
             Err(broadcast::error::RecvError::Closed) => break,
         };
