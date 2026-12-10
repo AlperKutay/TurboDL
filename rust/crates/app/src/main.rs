@@ -3,6 +3,7 @@
 
 mod controller;
 mod paths;
+mod tasks;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,7 +11,6 @@ use std::time::Duration;
 use serde_json::Value;
 use turbodl_core::bridge::BridgeServer;
 use turbodl_core::engine::http::HttpClient;
-use turbodl_core::engine::task::{HttpDownloadTask, HttpTaskOptions, TaskHandle};
 use turbodl_core::manager::{DownloadManager, ManagerOptions};
 use turbodl_core::model::StateFile;
 use turbodl_core::settings::normalize_settings;
@@ -74,20 +74,7 @@ async fn main() {
         {
             let settings = settings.clone();
             let client = client.clone();
-            Arc::new(move |record| {
-                let settings = settings.clone();
-                let max = Arc::new(move || {
-                    settings
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .max_connections as usize
-                });
-                Arc::new(HttpDownloadTask::new(
-                    record,
-                    HttpTaskOptions::new(max),
-                    client.clone(),
-                )) as Arc<dyn TaskHandle>
-            })
+            Arc::new(move |record| tasks::create_task(record, &settings, &client))
         },
     )));
     if let Err(err) = manager.init() {

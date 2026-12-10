@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use turbodl_core::consts::EXTENSION_ORIGIN;
+use turbodl_core::model::{Category, DownloadKind, DownloadRecord, DownloadStatus, StateFile};
 use turbodl_testkit::{FileSpec, TestServer};
 
 struct App {
@@ -182,6 +183,88 @@ async fn busy_port_reports_bridge_error() {
     assert!(app.child.try_wait().unwrap().is_none(), "still running");
     let err = app.stderr_text();
     assert!(err.contains("Bridge failed"), "stderr: {err}");
+}
+
+/// A video record (from a state.json the Electron app wrote) must not be fetched as a plain file.
+#[tokio::test(flavor = "multi_thread")]
+async fn video_records_end_with_an_error_without_downloading() {
+    let server = TestServer::start().await;
+    server.set_file(
+        "/watch",
+        FileSpec {
+            content_type: Some("text/html".into()),
+            ..FileSpec::new(b"<html>a video page</html>".to_vec())
+        },
+    );
+    let base = tempfile::tempdir().unwrap();
+    let data = data_dir_with_settings(base.path(), "");
+    let downloads: Vec<DownloadRecord> =
+        [(DownloadKind::Ytdlp, "v1"), (DownloadKind::Stream, "v2")]
+            .into_iter()
+            .map(|(kind, id)| DownloadRecord {
+                id: id.into(),
+                kind,
+                url: server.url("/watch"),
+                page_url: Some(server.url("/watch")),
+                filename: format!("{id}.mp4"),
+                dir: base.path().to_string_lossy().into_owned(),
+                category: Category::Video,
+                size: None,
+                received: 0,
+                status: DownloadStatus::Queued,
+                error: None,
+                headers: Default::default(),
+                resumable: false,
+                etag: None,
+                last_modified: None,
+                segments: Vec::new(),
+                ytdlp: Some(serde_json::json!({"formatSelector": "best"})),
+                stream: None,
+                via_scheduler: false,
+                created_at: 1,
+                completed_at: None,
+            })
+            .collect();
+    let state = data.path().join("state.json");
+    std::fs::write(
+        &state,
+        serde_json::to_string(&StateFile {
+            downloads,
+            ..StateFile::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let app = App::start(data.path(), 0);
+    assert!(app.port.is_some(), "the app starts");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut records = Vec::new();
+    while Instant::now() < deadline {
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap_or_default();
+        records = json["downloads"].as_array().cloned().unwrap_or_default();
+        if records.len() == 2 && records.iter().all(|r| r["status"] != "queued") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(app);
+    for record in &records {
+        assert_eq!(record["status"], "error", "{record}");
+        assert_eq!(
+            record["error"],
+            "Video downloads are not supported in this build yet."
+        );
+    }
+    assert_eq!(records.len(), 2);
+    assert!(server.requests().is_empty(), "nothing was fetched");
+    assert_eq!(
+        std::fs::read_dir(base.path()).unwrap().count(),
+        0,
+        "no file"
+    );
+    server.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

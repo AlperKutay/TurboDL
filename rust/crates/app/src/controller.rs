@@ -20,6 +20,8 @@ use turbodl_core::model::{
 };
 use turbodl_core::settings::Settings;
 
+use crate::tasks::VIDEO_NOT_SUPPORTED;
+
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub type SharedSettings = Arc<Mutex<Settings>>;
@@ -162,7 +164,7 @@ impl BridgeHandlers for Controller {
     }
 
     async fn on_media(&self, _req: MediaRequest) -> Result<(), String> {
-        Err("Video downloads are not supported in this build yet.".to_string())
+        Err(VIDEO_NOT_SUPPORTED.to_string())
     }
 }
 
