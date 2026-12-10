@@ -19,7 +19,7 @@ use eframe::egui::{
     pos2,
 };
 use serde_json::json;
-use turbodl_app::core::{AppCore, AppPaths, StartOptions};
+use turbodl_app::core::{AppCore, AppPaths, NoOpener, StartOptions};
 use turbodl_app::ui::{ClipboardReader, MainWindow, WindowCommand};
 use turbodl_core::model::DownloadStatus;
 use turbodl_testkit::{FileSpec, TestServer};
@@ -77,6 +77,7 @@ impl Shell {
                 StartOptions {
                     port: Some(0),
                     save_debounce: Duration::from_millis(50),
+                    opener: Arc::new(NoOpener),
                     ..StartOptions::default()
                 },
             ))

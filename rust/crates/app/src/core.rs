@@ -125,6 +125,19 @@ impl Opener for SystemOpener {
     }
 }
 
+/// Opens nothing: for tests that must never start Explorer, Finder or a file manager.
+pub struct NoOpener;
+
+impl Opener for NoOpener {
+    fn open(&self, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn reveal(&self, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 pub struct StartOptions {
     /// `--port`: the bridge port for this run instead of the settings' one (0 = any free port).
     pub port: Option<u16>,
@@ -1033,6 +1046,7 @@ mod tests {
                 // only the quit's flush writes
                 save_debounce: Duration::from_secs(60),
                 quit_wait: Duration::from_millis(300),
+                opener: Arc::new(NoOpener),
                 ..StartOptions::default()
             },
         )

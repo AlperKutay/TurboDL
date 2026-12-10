@@ -9,7 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::json;
 use turbodl_app::clipboard::{ClipboardReader, ClipboardWatcher, follow_setting};
-use turbodl_app::core::{AppCore, AppPaths, CoreEvent, StartOptions};
+use turbodl_app::core::{AppCore, AppPaths, CoreEvent, NoOpener, StartOptions};
 use turbodl_app::notify::{Notifier, TITLE, follow_completions};
 use turbodl_core::manager::Mode;
 use turbodl_testkit::{FileSpec, TestServer};
@@ -160,6 +160,7 @@ async fn start(settings: serde_json::Value) -> Fixture {
         StartOptions {
             port: Some(0),
             save_debounce: Duration::from_millis(50),
+            opener: Arc::new(NoOpener),
             ..StartOptions::default()
         },
     )
@@ -193,7 +194,7 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copied_link_opens_the_confirmation_window_while_the_setting_is_on() {
     let server = server_with_zips().await;
-    let f = start(json!({ "confirmBeforeDownload": false })).await;
+    let f = start(json!({ "confirmBeforeDownload": false, "watchClipboard": true })).await;
     let clip = Arc::new(FakeClipboard::default());
     // the link was already there when watching began: not offered
     clip.set(&server.url("/files/a.zip"));

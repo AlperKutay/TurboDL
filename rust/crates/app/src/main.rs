@@ -86,6 +86,7 @@ fn main() {
     };
     let paths = AppPaths::from_env();
     let data_dir = paths.data_dir.clone();
+    install_panic_hook(data_dir.clone(), alert);
     let core = match runtime.block_on(AppCore::start(paths, options)) {
         Ok(core) => core,
         Err(StartError::AlreadyRunning) if alert => {
@@ -165,6 +166,45 @@ fn main() {
         code = 1;
     }
     std::process::exit(code);
+}
+
+/// A panic (a UI bug, say) must not end a console-less release build silently: log it to
+/// `<data dir>/crash.log`, say so in the error message box (not in `--headless`), and let the
+/// process exit non-zero. `main` installs it only once the data folder is known.
+fn install_panic_hook(data_dir: std::path::PathBuf, alert: bool) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        let location = info
+            .location()
+            .map_or_else(|| "unknown location".to_string(), |l| l.to_string());
+        let message = turbodl_app::crash::message_of(info);
+        let logged = turbodl_app::crash::append(&data_dir, &location, &message).is_ok();
+        // a worker thread's panic is the runtime's to handle; the main thread (the UI) is not
+        let on_main = std::thread::current().name() == Some("main");
+        if alert && on_main {
+            let note = if logged {
+                format!(
+                    "Details are in {}.",
+                    data_dir.join(turbodl_app::crash::FILE_NAME).display()
+                )
+            } else {
+                String::new()
+            };
+            report(
+                true,
+                &format!(
+                    "TurboDL hit an unexpected error and must close.
+
+{message}
+{note}"
+                ),
+            );
+        }
+        if on_main {
+            std::process::exit(101);
+        }
+    }));
 }
 
 /// Launch at login under the preview's name; none for test runs (`TURBODL_USER_DATA`), which must

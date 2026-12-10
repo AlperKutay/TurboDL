@@ -39,7 +39,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use turbodl_app::autostart::LaunchAtLogin;
 use turbodl_app::core::{
-    AppCore, AppPaths, BridgeStatus, CoreEvent, Events, Opened, Opener, StartError, StartOptions,
+    AppCore, AppPaths, BridgeStatus, CoreEvent, Events, NoOpener, Opened, Opener, StartError,
+    StartOptions,
 };
 use turbodl_app::pending::DownloadDecision;
 use turbodl_core::consts::EXTENSION_ORIGIN;
@@ -941,6 +942,7 @@ async fn one_core_per_data_folder() {
         },
         StartOptions {
             port: Some(0),
+            opener: Arc::new(NoOpener),
             ..StartOptions::default()
         },
     )
@@ -1257,7 +1259,7 @@ async fn an_entry_refreshed_at_start_follows_the_saved_setting() {
 #[tokio::test(flavor = "multi_thread")]
 async fn offers_a_copied_download_link_in_the_confirmation_window_even_when_confirmation_is_off() {
     let server = server_with_zip().await;
-    let mut f = start(json!({ "confirmBeforeDownload": false })).await;
+    let mut f = start(json!({ "confirmBeforeDownload": false, "watchClipboard": true })).await;
     let url = server.url("/files/a.zip");
     f.core.handle_clipboard_text(&format!("  {url} ")).await;
     let id = f.pending_opened().await;
@@ -1316,7 +1318,7 @@ async fn ignores_copied_text_that_is_not_a_listed_download_link_pages_and_dead_l
 #[tokio::test(flavor = "multi_thread")]
 async fn ignores_a_link_turbodl_itself_copied_until_something_else_was_copied() {
     let server = server_with_zip().await;
-    let mut f = start(json!({})).await;
+    let mut f = start(json!({ "watchClipboard": true })).await;
     let own = server.url("/files/a.zip");
     f.core.note_own_clipboard_text(&own);
     f.core.handle_clipboard_text(&own).await;

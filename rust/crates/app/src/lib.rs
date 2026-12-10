@@ -4,6 +4,7 @@ pub mod autostart;
 pub mod clipboard;
 mod controller;
 pub mod core;
+pub mod crash;
 pub mod instance;
 pub mod notify;
 mod paths;
