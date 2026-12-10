@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -72,6 +72,11 @@ impl<T: Serialize + DeserializeOwned + Send + 'static> JsonStore<T> {
                 }),
             }),
         }
+    }
+
+    /// The file this store writes.
+    pub fn path(&self) -> &Path {
+        &self.inner.file
     }
 
     /// The stored value; the fallback when the file is missing. A corrupt file is copied to `<file>.bak` first.

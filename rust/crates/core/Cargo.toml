@@ -11,7 +11,7 @@ serde_json.workspace = true
 regex.workspace = true
 url.workspace = true
 percent-encoding.workspace = true
-tokio = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "sync"] }
 tokio-util.workspace = true
 reqwest.workspace = true
 futures-util.workspace = true
@@ -20,5 +20,5 @@ bytes = "1"
 [dev-dependencies]
 sha2 = "0.10"
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "test-util"] }
+tokio = { workspace = true, features = ["macros", "test-util", "rt-multi-thread"] }
 turbodl-testkit.workspace = true

@@ -4,6 +4,7 @@ pub mod categories;
 pub mod consts;
 pub mod engine;
 pub mod filename;
+pub mod manager;
 pub mod model;
 pub mod settings;
 pub mod store;
