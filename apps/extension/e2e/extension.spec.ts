@@ -45,6 +45,24 @@ test("detects page media and sends it from the video button", async ({ context, 
   await expect(page.getByRole("button", { name: "✓ Sent" })).toBeVisible();
 });
 
+test("the video button can be closed for the page", async ({ context, site }) => {
+  const page = await context.newPage();
+  await page.goto(site.url("/video.html"));
+  const box = await page.locator("#v").boundingBox();
+  const button = page.getByRole("button", { name: "⬇ TurboDL" });
+  await expect(async () => {
+    await page.mouse.move(box!.x + 100 + Math.random() * 40, box!.y + 120);
+    await expect(button).toBeVisible({ timeout: 500 });
+  }).toPass({ timeout: 10_000 });
+  await page.getByRole("button", { name: "Hide TurboDL button" }).click();
+  await expect(button).toBeHidden();
+  for (let i = 0; i < 5; i++) {
+    await page.mouse.move(box!.x + 60 + i * 20, box!.y + 100);
+    await page.waitForTimeout(120);
+  }
+  await expect(button).toBeHidden();
+});
+
 test("popup offers to start TurboDL when it is closed and explains a failed start", async ({ context, sw }) => {
   await sw.evaluate(() => chrome.storage.local.set({ port: 1 }));
   const popup = await context.newPage();
