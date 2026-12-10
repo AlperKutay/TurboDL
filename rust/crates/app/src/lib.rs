@@ -3,6 +3,7 @@
 pub mod autostart;
 mod controller;
 pub mod core;
+pub mod instance;
 mod paths;
 pub mod pending;
 pub mod settings_io;

@@ -1,6 +1,7 @@
 //! The window (`MainWindow.tsx`): toolbar, bridge banner, sidebar, the downloads table with its
 //! details panel and context menu, the status bar and the dialogs, drawn with egui from what
-//! [`AppCore`] reports, plus a confirmation window per pending download. The UI-free parts are
+//! [`AppCore`] reports, plus a confirmation window per pending download and the tray icon, whose
+//! commands (and a second launch's) come in as [`WindowCommand`]s. The UI-free parts are
 //! `model` (texts, filters), `state` (the core's state as events update it), `selection` (the
 //! table's selection rules) and the dialogs' forms.
 
@@ -18,7 +19,9 @@ pub mod status_bar;
 pub mod table;
 pub mod theme;
 pub mod toolbar;
+pub mod tray;
 
+use std::any::Any;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
@@ -57,6 +60,51 @@ pub type ClipboardReader = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 /// The system clipboard.
 pub fn system_clipboard() -> ClipboardReader {
     Arc::new(|| arboard::Clipboard::new().ok()?.get_text().ok())
+}
+
+/// What closing the main window does (`windows.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    /// Hide it in the tray; downloads go on.
+    Hide,
+    /// Quit the app.
+    Quit,
+}
+
+/// `closeToTray` hides the window, but only when there is a tray to bring it back from.
+pub fn close_action(close_to_tray: bool, tray_available: bool) -> CloseAction {
+    if close_to_tray && tray_available {
+        CloseAction::Hide
+    } else {
+        CloseAction::Quit
+    }
+}
+
+/// What the main window is asked to do from outside: the tray, a second launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCommand {
+    /// Show the window and bring it forward.
+    Show,
+    /// Pause what runs and waits (`manager.stopAll`).
+    PauseAll,
+    /// Close the window for good: `main` then shuts the core down.
+    Quit,
+}
+
+/// Sends [`WindowCommand`]s to the main window from any thread and wakes it, hidden or not.
+#[derive(Clone)]
+pub struct WindowRemote {
+    tx: mpsc::Sender<WindowCommand>,
+    ctx: egui::Context,
+}
+
+impl WindowRemote {
+    /// Does nothing once the window is gone.
+    pub fn send(&self, command: WindowCommand) {
+        if self.tx.send(command).is_ok() {
+            self.ctx.request_repaint_of(ViewportId::ROOT);
+        }
+    }
 }
 
 /// The dialog on top of the window (TS `ModalState`), with the command it waits for.
@@ -98,8 +146,15 @@ pub struct MainWindow {
     clipboard: ClipboardReader,
     /// Add URL's clipboard link, being read.
     prefill: Option<mpsc::Receiver<String>>,
-    /// `--hidden`: hide the window eframe shows after its first frame.
+    /// `--hidden`: hide the window eframe shows after its first frame (if there is a tray).
     hide_on_start: bool,
+    remote: WindowRemote,
+    commands: mpsc::Receiver<WindowCommand>,
+    /// The tray icon, kept alive with the window. Without one, closing quits and `--hidden`
+    /// shows the window anyway: nothing could bring it back.
+    tray: Option<Box<dyn Any>>,
+    /// Quit was chosen: the close that follows is not turned into a hide.
+    quitting: bool,
 }
 
 impl MainWindow {
@@ -117,6 +172,11 @@ impl MainWindow {
         // subscribe, then take the snapshot: nothing in between is lost
         let events = core.subscribe();
         let state = UiState::new(core.snapshot());
+        let (tx, commands) = mpsc::channel();
+        let remote = WindowRemote {
+            tx,
+            ctx: cc.egui_ctx.clone(),
+        };
         let mut window = Self {
             core,
             events,
@@ -133,9 +193,54 @@ impl MainWindow {
             clipboard,
             prefill: None,
             hide_on_start: hidden,
+            remote,
+            commands,
+            tray: None,
+            quitting: false,
         };
         window.sync_rows();
         window
+    }
+
+    /// Sends commands to this window (the tray's handlers, a second launch).
+    pub fn remote(&self) -> WindowRemote {
+        self.remote.clone()
+    }
+
+    /// Keeps the tray icon alive with the window; set before its first pass.
+    pub fn set_tray(&mut self, tray: Box<dyn Any>) {
+        self.tray = Some(tray);
+    }
+
+    fn on_command(&mut self, ctx: &egui::Context, command: WindowCommand) {
+        match command {
+            WindowCommand::Show => {
+                // TS `showMain`: restore only a minimized window (a maximized one stays so)
+                if ctx.input(|i| i.viewport().minimized) == Some(true) {
+                    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(false));
+                }
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+            }
+            WindowCommand::PauseAll => self.core.stop_all(),
+            WindowCommand::Quit => {
+                self.quitting = true;
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// The OS asked to close the window (its close button, Alt+F4): hide it in the tray, or let
+    /// the close go through and quit (`windows.ts`).
+    fn on_close_request(&mut self, ctx: &egui::Context) {
+        let action = close_action(self.state.settings.close_to_tray, self.tray.is_some());
+        match action {
+            CloseAction::Hide => {
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(false));
+            }
+            CloseAction::Quit => self.quitting = true,
+        }
     }
 
     /// Rebuilds the rows (and the sidebar's counts) after a change of the downloads or the
@@ -422,10 +527,18 @@ impl MainWindow {
 
 impl eframe::App for MainWindow {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if std::mem::take(&mut self.hide_on_start) {
-            // eframe makes the window visible once its first frame is painted, whatever the
-            // viewport builder said; this command runs right after that
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        if std::mem::take(&mut self.hide_on_start) && self.tray.is_some() {
+            // eframe 0.38 creates the window hidden and shows it once its first frame is painted
+            // (`epi_integration.rs`, `post_rendering`), whatever the viewport builder said; this
+            // command runs right after that, in the same event. The window may flash for a frame.
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(false));
+        }
+        while let Ok(command) = self.commands.try_recv() {
+            self.on_command(ctx, command);
+        }
+        // read here, in the logic every pass runs: a hidden window may run nothing else
+        if !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            self.on_close_request(ctx);
         }
         while let Some(event) = self.events.try_recv() {
             self.state.apply(event);

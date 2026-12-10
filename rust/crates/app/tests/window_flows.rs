@@ -3,7 +3,8 @@
 //! (the test thread has none, like the UI thread). Covers Add URL (clipboard pre-fill and paste),
 //! the confirmation window opening once per pending download, the Delete dialog closing and
 //! clearing the selection, a selection that a filter hides but keeps (`MainWindow.tsx`), and
-//! Settings saving its draft (`SettingsModal.tsx`).
+//! Settings saving its draft (`SettingsModal.tsx`), and closing to the tray, the tray's commands
+//! and a hidden start (`windows.ts`, `tray.ts`).
 //!
 //! A plain `egui::Context` embeds deferred viewports, so the confirmation window shows inside the
 //! main one here, titled as its OS window would be.
@@ -14,11 +15,11 @@ use std::time::{Duration, Instant};
 use eframe::App;
 use eframe::egui::{
     self, Event, FullOutput, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2,
-    RawInput, Rect, TouchPhase, Vec2, pos2,
+    RawInput, Rect, TouchPhase, Vec2, ViewportCommand, ViewportEvent, ViewportId, pos2,
 };
 use serde_json::json;
 use turbodl_app::core::{AppCore, AppPaths, StartOptions};
-use turbodl_app::ui::{ClipboardReader, MainWindow};
+use turbodl_app::ui::{ClipboardReader, MainWindow, WindowCommand};
 use turbodl_core::model::DownloadStatus;
 use turbodl_testkit::{FileSpec, TestServer};
 
@@ -36,6 +37,11 @@ struct Shell {
 
 impl Shell {
     fn start() -> Shell {
+        Shell::start_with(false, false)
+    }
+
+    /// `hidden`: started with `--hidden`; `tray`: a tray icon came up (a stand-in for it).
+    fn start_with(hidden: bool, tray: bool) -> Shell {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -82,7 +88,10 @@ impl Shell {
             Arc::new(move || clipboard.lock().unwrap().clone())
         };
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let window = MainWindow::new(&cc, core.clone(), false, reader);
+        let mut window = MainWindow::new(&cc, core.clone(), hidden, reader);
+        if tray {
+            window.set_tray(Box::new(()));
+        }
         Shell {
             rt,
             root,
@@ -102,13 +111,26 @@ impl Shell {
 
     /// One frame of a 1120×700 window with these events: the app's logic, then its ui.
     fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        self.frame_with(events, false)
+    }
+
+    /// A frame where the OS asks the window to close (its close button, Alt+F4) when `close`.
+    fn frame_with(&mut self, events: Vec<Event>, close: bool) -> FullOutput {
         self.time += 0.05;
-        let input = RawInput {
+        let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 700.0))),
             time: Some(self.time),
             events,
             ..Default::default()
         };
+        if close {
+            input
+                .viewports
+                .entry(ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(ViewportEvent::Close);
+        }
         let (window, frame) = (&mut self.window, &mut self.frame);
         let mut output = self.ctx.run_ui(input, |ui| {
             window.logic(&ui.ctx().clone(), frame);
@@ -264,6 +286,20 @@ fn field_value(output: &FullOutput, name: &str) -> Option<String> {
 }
 
 const DETAILS: &str = "File download details";
+
+/// The commands the window sent to its own OS window in this frame.
+fn root_commands(output: &FullOutput) -> Vec<ViewportCommand> {
+    output
+        .viewport_output
+        .get(&ViewportId::ROOT)
+        .map(|o| o.commands.clone())
+        .unwrap_or_default()
+}
+
+const HIDE: [ViewportCommand; 2] = [
+    ViewportCommand::CancelClose,
+    ViewportCommand::Visible(false),
+];
 
 #[test]
 fn add_url_takes_a_copied_link_and_its_confirmation_window_opens_once() {
@@ -554,4 +590,97 @@ fn settings_save_the_draft_and_cancel_drops_it() {
     s.until("saved and closed", |out, core| {
         core.snapshot().settings.close_to_tray != before.close_to_tray && !has(out, FOLDER)
     });
+}
+
+/// Review Focus 2 (`windows.ts`): with `closeToTray` and a tray, closing hides the window and the
+/// app goes on; without either, the close goes through and the app quits.
+#[test]
+fn closing_hides_to_the_tray_or_quits() {
+    let mut s = Shell::start_with(false, true);
+    assert!(s.core.snapshot().settings.close_to_tray, "on by default");
+    s.frame(vec![]);
+    let commands = root_commands(&s.frame_with(vec![], true));
+    assert!(HIDE.iter().all(|c| commands.contains(c)), "{commands:?}");
+    // it keeps running: Show brings it back
+    s.window.remote().send(WindowCommand::Show);
+    let commands = root_commands(&s.frame(vec![]));
+    assert!(
+        commands.contains(&ViewportCommand::Visible(true)),
+        "{commands:?}"
+    );
+    assert!(commands.contains(&ViewportCommand::Focus), "{commands:?}");
+
+    // closeToTray off: the close is not called off
+    s.rt.block_on(s.core.update_settings(json!({ "closeToTray": false })));
+    s.until("the setting", |_, core| {
+        !core.snapshot().settings.close_to_tray
+    });
+    let commands = root_commands(&s.frame_with(vec![], true));
+    assert!(
+        !commands.contains(&ViewportCommand::CancelClose),
+        "{commands:?}"
+    );
+
+    // no tray (Linux without a tray host): the same, whatever the setting
+    let mut s = Shell::start_with(false, false);
+    s.frame(vec![]);
+    let commands = root_commands(&s.frame_with(vec![], true));
+    assert!(
+        !commands.contains(&ViewportCommand::CancelClose),
+        "{commands:?}"
+    );
+}
+
+/// The tray's Pause all pauses what runs and waits (`manager.stopAll`); its Quit closes the window
+/// for good (`main` then shuts the core down).
+#[test]
+fn the_trays_pause_all_and_quit() {
+    let mut s = Shell::start_with(false, true);
+    s.server.as_ref().unwrap().set_file(
+        "/files/slow.bin",
+        FileSpec {
+            throttle_bytes_per_sec: Some(1000),
+            ..FileSpec::new(vec![1u8; 200_000])
+        },
+    );
+    s.add_later("/files/slow.bin");
+    let id = s.core.snapshot().downloads[0].record.id.clone();
+    s.core.resume(vec![id]);
+    s.until("downloading", |_, core| {
+        core.snapshot().downloads[0].record.status == DownloadStatus::Downloading
+    });
+    s.window.remote().send(WindowCommand::PauseAll);
+    s.until("paused", |_, core| {
+        core.snapshot().downloads[0].record.status == DownloadStatus::Paused
+    });
+
+    s.window.remote().send(WindowCommand::Quit);
+    let commands = root_commands(&s.frame(vec![]));
+    assert!(commands.contains(&ViewportCommand::Close), "{commands:?}");
+    // the close that follows is not turned into a hide
+    let commands = root_commands(&s.frame_with(vec![], true));
+    assert!(
+        !commands.contains(&ViewportCommand::CancelClose),
+        "{commands:?}"
+    );
+}
+
+/// `--hidden` keeps the window in the tray; with no tray to come back from it shows anyway.
+#[test]
+fn a_hidden_start_needs_a_tray() {
+    let mut s = Shell::start_with(true, true);
+    let commands = root_commands(&s.frame(vec![]));
+    assert!(
+        commands.contains(&ViewportCommand::Visible(false)),
+        "{commands:?}"
+    );
+    let commands = root_commands(&s.frame(vec![]));
+    assert!(!commands.contains(&ViewportCommand::Visible(false)), "once");
+
+    let mut s = Shell::start_with(true, false);
+    let commands = root_commands(&s.frame(vec![]));
+    assert!(
+        !commands.contains(&ViewportCommand::Visible(false)),
+        "{commands:?}"
+    );
 }

@@ -1,16 +1,23 @@
-//! `turbodl-app`: starts `AppCore` on a tokio runtime (worker threads), then runs the window on the
-//! main thread. `--hidden` starts with the window hidden; `--headless` runs without a window until
-//! Ctrl-C (the integration tests use it).
+//! `turbodl-app`: starts `AppCore` on a tokio runtime (worker threads), then runs the window and
+//! the tray on the main thread. `--hidden` starts in the tray; `--headless` runs without a window
+//! until Ctrl-C (the integration tests use it). Quitting (the tray's Quit, or closing the window
+//! when it doesn't go to the tray) shuts the core down, which writes state.json, then exits 0.
+//!
+//! Release builds have no console, so what stops the app is also said in a message box, except
+//! in `--headless` runs. A bridge that can't bind doesn't stop the app: the window's banner says
+//! why.
 
 // a window app: no console window next to it on Windows (debug builds keep theirs for the logs)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use eframe::egui;
 use turbodl_app::autostart::{Autostart, LaunchAtLogin};
-use turbodl_app::core::{AppCore, AppPaths, StartOptions};
-use turbodl_app::ui;
+use turbodl_app::core::{AppCore, AppPaths, StartError, StartOptions};
+use turbodl_app::instance::{self, ShowServer};
+use turbodl_app::ui::{self, WindowCommand, WindowRemote, tray::Tray};
 
 struct Args {
     port: Option<u16>,
@@ -18,56 +25,77 @@ struct Args {
     headless: bool,
 }
 
-fn parse_args() -> Result<Args, String> {
-    let mut args = Args {
+fn parse_args(args: &[String]) -> Result<Args, String> {
+    let mut parsed = Args {
         port: None,
         hidden: false,
         headless: false,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--port" => {
                 let value = it.next().ok_or("--port needs a number")?;
-                args.port = Some(value.parse().map_err(|_| format!("bad port: {value}"))?);
+                parsed.port = Some(value.parse().map_err(|_| format!("bad port: {value}"))?);
             }
-            "--hidden" => args.hidden = true,
-            "--headless" => args.headless = true,
+            "--hidden" => parsed.hidden = true,
+            "--headless" => parsed.headless = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    Ok(args)
+    Ok(parsed)
+}
+
+/// Says why the app stops: on stderr, and in a message box when `alert` (not `--headless`).
+fn report(alert: bool, message: &str) {
+    eprintln!("{message}");
+    if alert {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title(ui::TITLE)
+            .set_description(message)
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
+    }
+}
+
+fn fail(alert: bool, message: &str, code: i32) -> ! {
+    report(alert, message);
+    std::process::exit(code);
 }
 
 fn main() {
-    let args = match parse_args() {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let args = match parse_args(&raw) {
         Ok(args) => args,
-        Err(err) => {
-            eprintln!("{err}");
-            std::process::exit(2);
-        }
+        Err(err) => fail(!raw.iter().any(|a| a == "--headless"), &err, 2),
     };
+    let alert = !args.headless;
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
     {
         Ok(runtime) => runtime,
-        Err(err) => {
-            eprintln!("Cannot start the runtime: {err}");
-            std::process::exit(1);
-        }
+        Err(err) => fail(alert, &format!("Cannot start the runtime: {err}"), 1),
     };
     let options = StartOptions {
         port: args.port,
         launch_at_login: system_launch_at_login(),
         ..StartOptions::default()
     };
-    let core = match runtime.block_on(AppCore::start(AppPaths::from_env(), options)) {
+    let paths = AppPaths::from_env();
+    let data_dir = paths.data_dir.clone();
+    let core = match runtime.block_on(AppCore::start(paths, options)) {
         Ok(core) => core,
-        Err(err) => {
-            eprintln!("{err}");
-            std::process::exit(1);
+        Err(StartError::AlreadyRunning) if alert => {
+            // TS `second-instance`: a background launch (at login) leaves the running copy as it
+            // is; any other brings its window forward
+            if args.hidden || instance::ask_to_show(&data_dir) {
+                std::process::exit(0);
+            }
+            fail(true, &StartError::AlreadyRunning.to_string(), 1)
         }
+        Err(err) => fail(alert, &err.to_string(), 1),
     };
     let bridge = core.snapshot().bridge;
     if bridge.ok {
@@ -76,6 +104,7 @@ fn main() {
         eprintln!("Bridge failed: {}", bridge.error.unwrap_or_default());
     }
 
+    let mut window_error = None;
     if args.headless {
         runtime.block_on(async {
             if let Err(err) = tokio::signal::ctrl_c().await {
@@ -83,13 +112,41 @@ fn main() {
                 std::future::pending::<()>().await;
             }
         });
-    } else if let Err(err) = run_window(core.clone(), args.hidden) {
-        eprintln!("Cannot open the window: {err}");
+    } else {
+        let remote: Arc<OnceLock<WindowRemote>> = Arc::default();
+        let server = ShowServer::start(&data_dir, {
+            let remote = remote.clone();
+            move || {
+                if let Some(remote) = remote.get() {
+                    remote.send(WindowCommand::Show);
+                }
+            }
+        });
+        let server = server
+            .inspect_err(|err| eprintln!("A second launch cannot show this window: {err}"))
+            .ok();
+        if let Err(err) = run_window(core.clone(), args.hidden, remote) {
+            window_error = Some(format!("Cannot open the window: {err}"));
+        }
+        if let Some(server) = server {
+            server.remove_file();
+        }
     }
 
-    if let Err(err) = runtime.block_on(core.shutdown()) {
-        eprintln!("State file problem: {err}");
+    let flushed = runtime.block_on(core.shutdown());
+    drop(core);
+    // a blocking task stuck on the disk must not keep the process
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    let mut code = 0;
+    if let Some(message) = window_error {
+        report(alert, &message);
+        code = 1;
     }
+    if let Err(err) = flushed {
+        report(alert, &format!("State file problem: {err}"));
+        code = 1;
+    }
+    std::process::exit(code);
 }
 
 /// Launch at login under the preview's name; none for test runs (`TURBODL_USER_DATA`), which must
@@ -107,8 +164,13 @@ fn system_launch_at_login() -> Option<Arc<dyn LaunchAtLogin>> {
     }
 }
 
-/// Runs the main window on this thread until it closes.
-fn run_window(core: Arc<AppCore>, hidden: bool) -> eframe::Result {
+/// Runs the main window and the tray on this thread until the window closes for good. `remote`
+/// gets the window's command sender once it exists.
+fn run_window(
+    core: Arc<AppCore>,
+    hidden: bool,
+    remote: Arc<OnceLock<WindowRemote>>,
+) -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(ui::TITLE)
         .with_inner_size(ui::SIZE)
@@ -120,18 +182,22 @@ fn run_window(core: Arc<AppCore>, hidden: bool) -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport,
+        // `main` shuts the core down after the window: never `exit` inside eframe
+        run_and_return: true,
         ..Default::default()
     };
     eframe::run_native(
         ui::TITLE,
         options,
         Box::new(move |cc| {
-            Ok(Box::new(ui::MainWindow::new(
-                cc,
-                core,
-                hidden,
-                ui::system_clipboard(),
-            )))
+            let mut window = ui::MainWindow::new(cc, core, hidden, ui::system_clipboard());
+            // the event loop runs by now, as the tray needs on Windows and macOS
+            match Tray::create(window.remote()) {
+                Ok(tray) => window.set_tray(Box::new(tray)),
+                Err(err) => eprintln!("No tray icon: {err}"),
+            }
+            let _ = remote.set(window.remote());
+            Ok(Box::new(window))
         }),
     )
 }
