@@ -2,6 +2,7 @@
 
 pub mod categories;
 pub mod consts;
+pub mod engine;
 pub mod filename;
 pub mod model;
 pub mod settings;
