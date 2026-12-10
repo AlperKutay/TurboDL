@@ -31,8 +31,16 @@
 //!    pending windows to open): it comes instead of events that were missed, because a receiver
 //!    fell behind or the core itself missed manager events.
 //!
-//! After [`AppCore::shutdown`] commands do nothing: `add_url` and extension requests answer
-//! `TurboDL is quitting.`, settings are neither changed nor saved, the bridge never binds again.
+//! # Quitting
+//!
+//! [`AppCore::shutdown`] first lets the commands the UI started with [`AppCore::spawn`] finish
+//! (for at most [`StartOptions::quit_wait`]), so a delete clicked just before the window closed
+//! still drops the download and its files before state.json is written: abandoned half-way, the
+//! download would come back at the next start or its file would stay behind. Link checks are
+//! called off at once instead (they answer `TurboDL is quitting.`): nothing of theirs is saved.
+//! New `spawn`s from then on never run. After that, commands do nothing: `add_url` and extension
+//! requests answer `TurboDL is quitting.`, settings are neither changed nor saved, the bridge
+//! never binds again.
 
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -47,6 +55,8 @@ use serde_json::Value;
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use turbodl_core::bridge::BridgeServer;
 use turbodl_core::categories::categorize;
 use turbodl_core::engine::http::HttpClient;
@@ -119,6 +129,8 @@ pub struct StartOptions {
     pub opener: Arc<dyn Opener>,
     /// How long `settings.json` and `state.json` saves wait before writing.
     pub save_debounce: Duration,
+    /// How long `shutdown` waits for commands started with [`AppCore::spawn`] to finish.
+    pub quit_wait: Duration,
 }
 
 impl Default for StartOptions {
@@ -128,6 +140,7 @@ impl Default for StartOptions {
             version: env!("CARGO_PKG_VERSION").to_string(),
             opener: Arc::new(SystemOpener),
             save_debounce: Duration::from_millis(250),
+            quit_wait: Duration::from_secs(5),
         }
     }
 }
@@ -266,8 +279,13 @@ pub struct AppCore {
     bridge_status: Mutex<BridgeStatus>,
     /// One settings change at a time, bridge rebind included.
     updating: tokio::sync::Mutex<()>,
-    /// Set by `shutdown`: commands do nothing from then on.
+    /// Set by `shutdown` once the spawned commands are done: commands do nothing from then on.
     closed: AtomicBool,
+    /// Cancelled when `shutdown` begins: link checks stop, new requests are refused.
+    quitting: CancellationToken,
+    /// The commands started with `spawn`; closed when `shutdown` begins.
+    commands: TaskTracker,
+    quit_wait: Duration,
     events: broadcast::Sender<CoreEvent>,
     waker: Mutex<Option<Waker>>,
     forwarder: Mutex<Option<JoinHandle<()>>>,
@@ -366,6 +384,9 @@ impl AppCore {
             }),
             updating: tokio::sync::Mutex::new(()),
             closed: AtomicBool::new(false),
+            quitting: CancellationToken::new(),
+            commands: TaskTracker::new(),
+            quit_wait: options.quit_wait,
             events,
             waker: Mutex::new(None),
             forwarder: Mutex::new(None),
@@ -415,7 +436,9 @@ impl AppCore {
     }
 
     /// Runs `command` on the core's runtime and returns at once; the answer comes through the
-    /// [`Reply`]. E.g. `core.spawn(move |c| async move { c.add_url(url).await })`.
+    /// [`Reply`]. E.g. `core.spawn(move |c| async move { c.add_url(url).await })`. `shutdown`
+    /// waits for it (see the module's "Quitting"); once the quit began, `command` never runs and
+    /// the reply never comes.
     pub fn spawn<T, F, Fut>(self: &Arc<Self>, command: F) -> Reply<T>
     where
         F: FnOnce(Arc<AppCore>) -> Fut,
@@ -423,15 +446,21 @@ impl AppCore {
         T: Send + 'static,
     {
         let (tx, rx) = oneshot::channel();
+        if self.commands.is_closed() {
+            return Reply { rx };
+        }
         let work = command(self.clone());
         let core = Arc::downgrade(self);
-        self.handle.spawn(async move {
-            let answer = work.await;
-            let _ = tx.send(answer);
-            if let Some(core) = core.upgrade() {
-                core.wake();
-            }
-        });
+        self.commands.spawn_on(
+            async move {
+                let answer = work.await;
+                let _ = tx.send(answer);
+                if let Some(core) = core.upgrade() {
+                    core.wake();
+                }
+            },
+            &self.handle,
+        );
         Reply { rx }
     }
 
@@ -466,7 +495,7 @@ impl AppCore {
     /// for confirmation (always for manual and clipboard links, else when
     /// `confirmBeforeDownload`) or starts the download.
     pub async fn handle_download_request(&self, req: DownloadRequest) -> DownloadResponse {
-        if self.is_closed() {
+        if self.quitting.is_cancelled() {
             return DownloadResponse::rejected(QUITTING);
         }
         if is_instagram_page(&req.url) {
@@ -481,7 +510,11 @@ impl AppCore {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let info = match probe(&self.client, &req.url, &probe_headers, PROBE_TIMEOUT).await {
+        let checked = tokio::select! {
+            checked = probe(&self.client, &req.url, &probe_headers, PROBE_TIMEOUT) => checked,
+            () = self.quitting.cancelled() => return DownloadResponse::rejected(QUITTING),
+        };
+        let info = match checked {
             Ok(info) => info,
             Err(err) => return DownloadResponse::rejected(err.describe()),
         };
@@ -514,7 +547,7 @@ impl AppCore {
             ytdlp: None,
             stream: None,
         };
-        if self.is_closed() {
+        if self.quitting.is_cancelled() {
             // quit while the link was probed
             return DownloadResponse::rejected(QUITTING);
         }
@@ -735,13 +768,17 @@ impl AppCore {
         .and_then(|opened| opened)
     }
 
-    /// Stops the downloads (saved as queued, to start again with the app), writes state.json
-    /// and settings.json now, closes the bridge and frees the data folder. A second call does
-    /// nothing.
+    /// Lets the spawned commands finish (see the module's "Quitting"), stops the downloads (saved
+    /// as queued, to start again with the app), writes state.json and settings.json now, closes
+    /// the bridge and frees the data folder. A second call does nothing.
     pub async fn shutdown(&self) -> io::Result<()> {
-        if self.closed.swap(true, Ordering::SeqCst) {
+        if self.quitting.is_cancelled() {
             return Ok(());
         }
+        self.quitting.cancel();
+        self.commands.close();
+        let _ = tokio::time::timeout(self.quit_wait, self.commands.wait()).await;
+        self.closed.store(true, Ordering::SeqCst);
         // a settings change in flight finishes (and saves) before the flush below
         let _no_more_changes = self.updating.lock().await;
         let state = self.manager.shutdown().await;

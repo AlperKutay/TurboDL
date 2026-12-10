@@ -108,6 +108,13 @@ fn run_window(core: Arc<AppCore>, hidden: bool) -> eframe::Result {
     eframe::run_native(
         ui::TITLE,
         options,
-        Box::new(move |cc| Ok(Box::new(ui::MainWindow::new(cc, core, hidden)))),
+        Box::new(move |cc| {
+            Ok(Box::new(ui::MainWindow::new(
+                cc,
+                core,
+                hidden,
+                ui::system_clipboard(),
+            )))
+        }),
     )
 }

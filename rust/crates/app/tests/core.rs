@@ -150,6 +150,7 @@ struct Start {
     /// `--port`; `Some(0)` (any free port) unless the settings name a port.
     port: Option<u16>,
     save_debounce: Duration,
+    quit_wait: Duration,
 }
 
 impl Start {
@@ -163,6 +164,7 @@ impl Start {
             settings,
             port,
             save_debounce: Duration::from_millis(50),
+            quit_wait: StartOptions::default().quit_wait,
         }
     }
 
@@ -190,6 +192,7 @@ impl Start {
                 version: "0.0.1".to_string(),
                 opener: opener.clone(),
                 save_debounce: self.save_debounce,
+                quit_wait: self.quit_wait,
             },
         )
         .await
@@ -1063,4 +1066,84 @@ async fn nothing_happens_after_shutdown() {
         "a second quit is harmless"
     );
     server.close().await;
+}
+
+/// Review Focus 1 meets quit: a delete the window started just before it closed still happens,
+/// so the download neither comes back at the next start nor leaves its file behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_finishes_a_delete_the_window_started() {
+    let server = server_with_zip().await;
+    let mut f = start(json!({})).await;
+    f.core.add_url(server.url("/files/a.zip")).await.unwrap();
+    let pending = f.pending_opened().await;
+    f.core
+        .confirm_download(&pending, decision("a.zip", &f.dl(), Mode::Later))
+        .unwrap();
+    let id = f.core.snapshot().downloads[0].record.id.clone();
+    std::fs::create_dir_all(f.dl()).unwrap();
+    let temp = f.dl().join("a.zip.turbodl");
+    std::fs::write(&temp, b"part").unwrap();
+
+    let mut reply = f
+        .core
+        .spawn(move |c| async move { c.remove(vec![id], true).await });
+    f.core.shutdown().await.unwrap();
+
+    assert_eq!(reply.try_take(), Some(()), "the delete finished first");
+    assert!(!temp.exists(), "its file is gone");
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(f.data_dir().join("state.json")).unwrap()).unwrap();
+    assert_eq!(saved["downloads"], json!([]));
+    server.close().await;
+}
+
+/// A link still being checked doesn't hold the quit: it is called off and answers that TurboDL
+/// is quitting.
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_calls_off_a_link_check() {
+    let f = start(json!({})).await;
+    let (slow_url, _release) = slow_server();
+    let mut reply = f
+        .core
+        .spawn(move |c| async move { c.add_url(slow_url).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = Instant::now();
+    f.core.shutdown().await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "quit took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        reply.try_take(),
+        Some(Err("TurboDL is quitting.".to_string()))
+    );
+}
+
+/// A command that never ends holds the quit no longer than `quit_wait`, and nothing new starts
+/// once the quit began.
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_waits_for_commands_only_so_long() {
+    let mut start = Start::new(json!({}));
+    start.quit_wait = Duration::from_millis(300);
+    let f = start.run().await;
+    let mut stuck = f
+        .core
+        .spawn(|_| async { std::future::pending::<()>().await });
+    let mut quick = f.core.spawn(|_| async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        7
+    });
+    let started = Instant::now();
+    f.core.shutdown().await.unwrap();
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(250) && took < Duration::from_secs(2),
+        "quit took {took:?}"
+    );
+    assert_eq!(quick.try_take(), Some(7));
+    assert_eq!(stuck.try_take(), None);
+    let mut late = f.core.spawn(|_| async { 1 });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(late.try_take(), None);
 }

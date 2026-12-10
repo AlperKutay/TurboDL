@@ -54,6 +54,7 @@ fn item(
     active: bool,
 ) -> bool {
     let color = if active { p.accent } else { p.text };
+    let name = label;
     let label = ui
         .painter()
         .layout_no_wrap(label.to_string(), FontId::proportional(13.0), color);
@@ -63,6 +64,7 @@ fn item(
     let height = 6.0 + label.size().y.max(16.0) + 6.0;
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, name));
     if ui.is_rect_visible(rect) {
         let fill = if active {
             Some(p.accent_soft)

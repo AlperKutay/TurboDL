@@ -1,11 +1,14 @@
 //! The window (`MainWindow.tsx`): toolbar, bridge banner, sidebar, the downloads table with its
-//! details panel and context menu, and the status bar, drawn with egui from what [`AppCore`]
-//! reports. The UI-free parts are `model` (texts, filters), `state` (the core's state as events
-//! update it) and `selection` (the table's selection rules).
+//! details panel and context menu, the status bar and the dialogs, drawn with egui from what
+//! [`AppCore`] reports, plus a confirmation window per pending download. The UI-free parts are
+//! `model` (texts, filters), `state` (the core's state as events update it), `selection` (the
+//! table's selection rules) and the dialogs' forms.
 
+pub mod confirm_window;
 pub mod context_menu;
 pub mod details;
 pub mod icons;
+pub mod modals;
 pub mod model;
 pub mod selection;
 pub mod sidebar;
@@ -15,12 +18,16 @@ pub mod table;
 pub mod theme;
 pub mod toolbar;
 
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
-use eframe::egui::{self, Frame};
+use eframe::egui::{self, Frame, ViewportCommand, ViewportId};
 
-use crate::core::{AppCore, Events};
+use crate::core::{AppCore, Events, Reply};
+use confirm_window::ConfirmWindows;
 use context_menu::{MenuAction, MenuState};
+use modals::add_url::{self, AddUrlForm, clipboard_url};
+use modals::delete::{self, DeleteAction, DeleteForm};
+use modals::refresh_url::{self, RefreshForm};
 use model::{Counts, Filter, sidebar_counts};
 use selection::Selection;
 use state::UiState;
@@ -39,14 +46,26 @@ pub const ICON_PNG: &[u8] = include_bytes!(concat!(
     "/../../../apps/desktop/resources/icons/icon.png"
 ));
 
-/// A dialog the window asked for (TS `ModalState`). Task 5 draws them; until then the request is
-/// only held.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ModalRequest {
-    /// `DeleteModal`: remove `ids` from the list, with their files when `with_files`.
-    Delete { ids: Vec<String>, with_files: bool },
-    /// `RefreshUrlModal` for the download `id`.
-    Refresh { id: String },
+/// Reads the clipboard's text (`None` when there is none or it can't be read). Injected so tests
+/// never touch the owner's clipboard.
+pub type ClipboardReader = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// The system clipboard.
+pub fn system_clipboard() -> ClipboardReader {
+    Arc::new(|| arboard::Clipboard::new().ok()?.get_text().ok())
+}
+
+/// The dialog on top of the window (TS `ModalState`), with the command it waits for.
+enum Modal {
+    Add {
+        form: AddUrlForm,
+        reply: Option<Reply<Result<(), String>>>,
+    },
+    Delete {
+        form: DeleteForm,
+        reply: Option<Reply<()>>,
+    },
+    Refresh(RefreshForm),
 }
 
 pub struct MainWindow {
@@ -58,22 +77,33 @@ pub struct MainWindow {
     rows: TableRows,
     rows_key: Option<(u64, Filter)>,
     counts: Counts,
-    /// Only listed rows: pruned whenever the rows are rebuilt.
+    /// May hold rows the filter hides (TS keeps `selected` and lists `selectedIds`, the listed
+    /// ones); ids of removed downloads are dropped.
     selection: Selection,
-    /// The details panel's download: the topmost selected row.
+    /// The details panel's download: the topmost selected listed row.
     current: Option<String>,
     menu: Option<MenuState>,
-    modal: Option<ModalRequest>,
+    modal: Option<Modal>,
+    confirms: ConfirmWindows,
+    clipboard: ClipboardReader,
+    /// Add URL's clipboard link, being read.
+    prefill: Option<mpsc::Receiver<String>>,
     /// `--hidden`: hide the window eframe shows after its first frame.
     hide_on_start: bool,
 }
 
 impl MainWindow {
-    pub fn new(cc: &eframe::CreationContext<'_>, core: Arc<AppCore>, hidden: bool) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        core: Arc<AppCore>,
+        hidden: bool,
+        clipboard: ClipboardReader,
+    ) -> Self {
         theme::install(&cc.egui_ctx);
         icons::install(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
-        core.set_waker(move || ctx.request_repaint());
+        // the main window's pass keeps the state and declares the confirmation windows
+        core.set_waker(move || ctx.request_repaint_of(ViewportId::ROOT));
         // subscribe, then take the snapshot: nothing in between is lost
         let events = core.subscribe();
         let state = UiState::new(core.snapshot());
@@ -89,6 +119,9 @@ impl MainWindow {
             current: None,
             menu: None,
             modal: None,
+            confirms: ConfirmWindows::default(),
+            clipboard,
+            prefill: None,
             hide_on_start: hidden,
         };
         window.sync_rows();
@@ -96,8 +129,7 @@ impl MainWindow {
     }
 
     /// Rebuilds the rows (and the sidebar's counts) after a change of the downloads or the
-    /// filter; drops selected rows that are no longer listed (TS `selectedIds`) and a menu whose
-    /// download is gone.
+    /// filter; drops removed downloads from the selection and a menu whose download is gone.
     fn sync_rows(&mut self) {
         let revision = self.state.revision();
         let key = (revision, self.filter);
@@ -106,11 +138,11 @@ impl MainWindow {
         }
         if self.rows_key.map(|(r, _)| r) != Some(revision) {
             self.counts = sidebar_counts(self.state.downloads());
+            let state = &self.state;
+            self.selection.retain(|id| state.get(id).is_some());
         }
         self.rows_key = Some(key);
         self.rows = TableRows::build(self.state.downloads(), self.filter);
-        let rows = &self.rows;
-        self.selection.retain(|id| rows.contains(id));
         if let Some(menu) = &self.menu
             && self.state.get(&menu.id).is_none()
         {
@@ -126,14 +158,19 @@ impl MainWindow {
             .map(str::to_string);
     }
 
+    /// TS `selectedIds.length > 0`: a selected row is listed.
+    fn has_selection(&self) -> bool {
+        self.current.is_some()
+    }
+
     /// TS `selectedIds`: the selected rows, top to bottom.
     fn selected_ids(&self) -> Vec<String> {
         self.selection.ids_in(self.rows.rows())
     }
 
-    fn on_toolbar(&mut self, action: ToolbarAction) {
+    fn on_toolbar(&mut self, ctx: &egui::Context, action: ToolbarAction) {
         match action {
-            ToolbarAction::Add => self.open_add_url(),
+            ToolbarAction::Add => self.open_add_url(ctx),
             ToolbarAction::Resume => self.core.resume(self.selected_ids()),
             ToolbarAction::Pause => self.core.pause(self.selected_ids()),
             ToolbarAction::Delete => self.open_delete(self.selected_ids(), false),
@@ -194,7 +231,7 @@ impl MainWindow {
                     ctx.copy_text(d.record.url.clone());
                 }
             }
-            MenuAction::RefreshLink => self.modal = Some(ModalRequest::Refresh { id: menu.id }),
+            MenuAction::RefreshLink => self.modal = Some(Modal::Refresh(RefreshForm::new(menu.id))),
             MenuAction::Remove => self.open_delete(menu.ids, false),
             MenuAction::DeleteWithFile => self.open_delete(menu.ids, true),
         }
@@ -208,15 +245,121 @@ impl MainWindow {
         );
     }
 
-    /// Add URL: the modal comes with Task 5.
-    fn open_add_url(&mut self) {}
+    /// The toolbar's Add URL: reads the clipboard on a thread of its own (it can be held by
+    /// another app), then opens the dialog with the link found there, if any (TS `clipboardUrl`).
+    fn open_add_url(&mut self, ctx: &egui::Context) {
+        if self.prefill.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let read = self.clipboard.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(clipboard_url(read().as_deref()));
+            ctx.request_repaint_of(ViewportId::ROOT);
+        });
+        self.prefill = Some(rx);
+    }
+
+    /// Opens Add URL with `url`; `auto_submit` checks it at once (a paste).
+    fn show_add_url(&mut self, url: String, auto_submit: bool) {
+        self.modal = Some(Modal::Add {
+            form: AddUrlForm::new(url, auto_submit),
+            reply: None,
+        });
+    }
 
     fn open_delete(&mut self, ids: Vec<String>, with_files: bool) {
-        self.modal = Some(ModalRequest::Delete { ids, with_files });
+        self.modal = Some(Modal::Delete {
+            form: DeleteForm::new(ids, with_files),
+            reply: None,
+        });
     }
 
     /// Settings: the modal comes with Task 6.
     fn open_settings(&mut self) {}
+
+    /// Closes the dialog; the selection goes with a Delete dialog, whatever its answer
+    /// (`DeleteModal`'s `onClose` in `MainWindow.tsx`).
+    fn close_modal(&mut self) {
+        if matches!(self.modal, Some(Modal::Delete { .. })) {
+            self.selection.clear();
+            self.selection_changed();
+        }
+        self.modal = None;
+    }
+
+    /// Takes what the dialog's command answered; closes it when it is done.
+    fn poll_modal(&mut self) {
+        let done = match &mut self.modal {
+            Some(Modal::Add { form, reply }) => match reply.as_mut().and_then(Reply::try_take) {
+                Some(result) => {
+                    *reply = None;
+                    form.finish(result)
+                }
+                None => false,
+            },
+            Some(Modal::Delete { reply, .. }) => reply.as_mut().and_then(Reply::try_take).is_some(),
+            _ => false,
+        };
+        if done {
+            self.close_modal();
+        }
+    }
+
+    /// Draws the dialog and runs what it asked for.
+    fn show_modal(&mut self, ctx: &egui::Context) {
+        let core = &self.core;
+        let close = match &mut self.modal {
+            None => return,
+            Some(Modal::Add { form, reply }) => {
+                let pasted = form.auto_submit();
+                let shown = add_url::show(ctx, form);
+                let url = pasted.or_else(|| shown.action.and_then(|_| form.submit()));
+                if let Some(url) = url {
+                    *reply = Some(core.spawn(move |c| async move { c.add_url(url).await }));
+                }
+                shown.close
+            }
+            Some(Modal::Delete { form, reply }) => {
+                let shown = delete::show(ctx, form);
+                if shown.action == Some(DeleteAction::Confirm)
+                    && let Some((ids, files)) = form.confirm()
+                {
+                    *reply = Some(core.spawn(move |c| async move { c.remove(ids, files).await }));
+                }
+                shown.close
+            }
+            Some(Modal::Refresh(form)) => {
+                let shown = refresh_url::show(ctx, form);
+                let saved =
+                    shown.action.is_some() && form.submit(|id, url| core.refresh_url(id, url));
+                shown.close || saved
+            }
+        };
+        if close {
+            self.close_modal();
+        }
+    }
+
+    /// Opens a confirmation window for each newly reported pending download. A main window
+    /// hidden in the tray may only be running its logic: it then asks for one full pass, which
+    /// declares the windows (the ruling: they appear from the tray as in the Electron app).
+    fn open_confirmations(&mut self, ctx: &egui::Context) {
+        let mut changed = false;
+        for id in self.state.take_pending() {
+            if !self.confirms.is_open(&id)
+                && let Some(pending) = self.core.get_pending(&id)
+            {
+                changed |= self.confirms.open(pending);
+            }
+        }
+        changed |= self.confirms.prune();
+        if changed {
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+    }
 }
 
 impl eframe::App for MainWindow {
@@ -224,30 +367,43 @@ impl eframe::App for MainWindow {
         if std::mem::take(&mut self.hide_on_start) {
             // eframe makes the window visible once its first frame is painted, whatever the
             // viewport builder said; this command runs right after that
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
         while let Some(event) = self.events.try_recv() {
             self.state.apply(event);
         }
+        self.open_confirmations(ctx);
+        if let Some(rx) = &self.prefill
+            && let Ok(url) = rx.try_recv()
+        {
+            self.prefill = None;
+            if self.modal.is_none() {
+                self.show_add_url(url, false);
+            }
+        }
+        self.poll_modal();
         self.sync_rows();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let p = theme::palette_of(ui);
         let ctx = ui.ctx().clone();
-        if self.modal.is_none()
-            && let Some(shortcut) = table::shortcut(&ctx, !self.selection.is_empty())
-        {
-            self.on_shortcut(shortcut);
+        self.confirms.show(&ctx, &self.core);
+        if self.modal.is_none() {
+            if let Some(url) = add_url::pasted_link(&ctx) {
+                self.show_add_url(url, true);
+            } else if let Some(shortcut) = table::shortcut(&ctx, self.has_selection()) {
+                self.on_shortcut(shortcut);
+            }
         }
-        let has_selection = !self.selection.is_empty();
+        let has_selection = self.has_selection();
         let action = egui::Panel::top("toolbar")
             .resizable(false)
             .frame(toolbar::frame(p))
             .show(ui, |ui| toolbar::show(ui, has_selection))
             .inner;
         if let Some(action) = action {
-            self.on_toolbar(action);
+            self.on_toolbar(&ctx, action);
         }
         if let Some(text) = status_bar::banner_text(&self.state.bridge) {
             egui::Panel::top("banner")
@@ -286,18 +442,20 @@ impl eframe::App for MainWindow {
             self.on_table(input);
         }
         if let Some(menu) = self.menu.clone() {
-            let Some(d) = self.state.get(&menu.id) else {
-                self.menu = None;
-                return;
-            };
-            let mut open = true;
-            let action = context_menu::show(ui, &menu, d, &mut open);
-            if !open {
-                self.menu = None;
-            }
-            if let Some(action) = action {
-                self.on_menu(&ctx, menu, action);
+            match self.state.get(&menu.id) {
+                None => self.menu = None,
+                Some(d) => {
+                    let mut open = true;
+                    let action = context_menu::show(ui, &menu, d, &mut open);
+                    if !open {
+                        self.menu = None;
+                    }
+                    if let Some(action) = action {
+                        self.on_menu(&ctx, menu, action);
+                    }
+                }
             }
         }
+        self.show_modal(&ctx);
     }
 }

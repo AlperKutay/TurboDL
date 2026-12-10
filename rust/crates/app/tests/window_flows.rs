@@ -1,0 +1,380 @@
+//! The whole main window run headless against a real `AppCore`: egui frames with injected input,
+//! widgets found through their accessibility nodes, the core on its own runtime as in the app
+//! (the test thread has none, like the UI thread). Covers Add URL (clipboard pre-fill and paste),
+//! the confirmation window opening once per pending download, the Delete dialog closing and
+//! clearing the selection, and a selection that a filter hides but keeps (`MainWindow.tsx`).
+//!
+//! A plain `egui::Context` embeds deferred viewports, so the confirmation window shows inside the
+//! main one here, titled as its OS window would be.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::App;
+use eframe::egui::{
+    self, Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, pos2,
+};
+use serde_json::json;
+use turbodl_app::core::{AppCore, AppPaths, StartOptions};
+use turbodl_app::ui::{ClipboardReader, MainWindow};
+use turbodl_core::model::DownloadStatus;
+use turbodl_testkit::{FileSpec, TestServer};
+
+struct Shell {
+    rt: tokio::runtime::Runtime,
+    root: tempfile::TempDir,
+    server: Option<TestServer>,
+    core: Arc<AppCore>,
+    window: MainWindow,
+    frame: eframe::Frame,
+    ctx: egui::Context,
+    time: f64,
+    clipboard: Arc<Mutex<Option<String>>>,
+}
+
+impl Shell {
+    fn start() -> Shell {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("user");
+        std::fs::create_dir_all(&data).unwrap();
+        let settings = json!({ "baseDir": root.path().join("dl").to_string_lossy() });
+        std::fs::write(data.join("settings.json"), settings.to_string()).unwrap();
+        let server = rt.block_on(async {
+            let server = TestServer::start().await;
+            for (path, mime) in [
+                ("/files/a.zip", "application/zip"),
+                ("/files/b.mp3", "audio/mpeg"),
+            ] {
+                server.set_file(
+                    path,
+                    FileSpec {
+                        content_type: Some(mime.into()),
+                        ..FileSpec::new(vec![7u8; 2000])
+                    },
+                );
+            }
+            server
+        });
+        let core = rt
+            .block_on(AppCore::start(
+                AppPaths {
+                    data_dir: data,
+                    downloads_dir: root.path().join("Downloads"),
+                },
+                StartOptions {
+                    port: Some(0),
+                    save_debounce: Duration::from_millis(50),
+                    ..StartOptions::default()
+                },
+            ))
+            .unwrap();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let clipboard = Arc::new(Mutex::new(None::<String>));
+        let reader: ClipboardReader = {
+            let clipboard = clipboard.clone();
+            Arc::new(move || clipboard.lock().unwrap().clone())
+        };
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let window = MainWindow::new(&cc, core.clone(), false, reader);
+        Shell {
+            rt,
+            root,
+            server: Some(server),
+            core,
+            window,
+            frame: eframe::Frame::_new_kittest(),
+            ctx,
+            time: 0.0,
+            clipboard,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        self.server.as_ref().unwrap().url(path)
+    }
+
+    /// One frame of a 1120×700 window with these events: the app's logic, then its ui.
+    fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        self.time += 0.05;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 700.0))),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        let (window, frame) = (&mut self.window, &mut self.frame);
+        let mut output = self.ctx.run_ui(input, |ui| {
+            window.logic(&ui.ctx().clone(), frame);
+            window.ui(ui, frame);
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    /// Frames until `done` accepts one (the core answers on its own threads), within 10 s.
+    fn until(
+        &mut self,
+        what: &str,
+        mut done: impl FnMut(&FullOutput, &AppCore) -> bool,
+    ) -> FullOutput {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let out = self.frame(vec![]);
+            if done(&out, &self.core) {
+                return out;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no frame with {what} within 10 s"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn click(&mut self, pos: Pos2) -> FullOutput {
+        self.frame(vec![Event::PointerMoved(pos)]);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(vec![button(true)]);
+        self.frame(vec![button(false)])
+    }
+
+    fn key(&mut self, key: Key) -> FullOutput {
+        let event = |pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(vec![event(true), event(false)])
+    }
+
+    /// Adds a download the way the window does, without its windows: a scheduled one.
+    fn add_later(&mut self, path: &str) {
+        let url = self.url(path);
+        let core = self.core.clone();
+        self.rt.block_on(async move {
+            let mut events = core.subscribe();
+            core.add_url(url).await.unwrap();
+            let pending = loop {
+                if let Some(turbodl_app::core::CoreEvent::PendingOpened(id)) = events.recv().await {
+                    break id;
+                }
+            };
+            let item = core.get_pending(&pending).unwrap().item;
+            core.confirm_download(
+                &pending,
+                turbodl_app::pending::DownloadDecision {
+                    filename: item.filename,
+                    dir: item.dir,
+                    mode: turbodl_core::manager::Mode::Later,
+                },
+            )
+            .unwrap();
+        });
+        // its confirmation window opened and closed in no frame: nothing left to show
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        let core = self.core.clone();
+        let server = self.server.take();
+        self.rt.block_on(async move {
+            core.shutdown().await.unwrap();
+            if let Some(server) = server {
+                server.close().await;
+            }
+        });
+        let _ = &self.root;
+    }
+}
+
+struct Node {
+    rect: Rect,
+    disabled: bool,
+    value: Option<String>,
+}
+
+/// The accessibility nodes labelled (or with the value) `text`, top to bottom.
+fn nodes(output: &FullOutput, text: &str) -> Vec<Node> {
+    let Some(update) = output.platform_output.accesskit_update.as_ref() else {
+        return Vec::new();
+    };
+    let mut found: Vec<Node> = update
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some(text) || node.value() == Some(text))
+        .filter_map(|(_, node)| {
+            let b = node.bounds()?;
+            Some(Node {
+                rect: Rect::from_min_max(
+                    pos2(b.x0 as f32, b.y0 as f32),
+                    pos2(b.x1 as f32, b.y1 as f32),
+                ),
+                disabled: node.is_disabled(),
+                value: node.value().map(str::to_string),
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y));
+    // a wrapping label also reports its text as a child node with the same bounds
+    found.dedup_by(|a, b| a.rect == b.rect && a.value == b.value);
+    found
+}
+
+fn has(output: &FullOutput, text: &str) -> bool {
+    !nodes(output, text).is_empty()
+}
+
+/// The topmost node named `text`.
+fn top(output: &FullOutput, text: &str) -> Node {
+    nodes(output, text)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("no widget {text:?}"))
+}
+
+/// The lowest node named `text` (a dialog's button below the toolbar's of the same name).
+fn bottom(output: &FullOutput, text: &str) -> Node {
+    nodes(output, text)
+        .into_iter()
+        .last()
+        .unwrap_or_else(|| panic!("no widget {text:?}"))
+}
+
+/// The text in the input named `name` (its label is a node of the same name, with that value).
+fn field_value(output: &FullOutput, name: &str) -> Option<String> {
+    nodes(output, name)
+        .into_iter()
+        .filter_map(|n| n.value)
+        .find(|v| v != name)
+}
+
+const DETAILS: &str = "File download details";
+
+#[test]
+fn add_url_takes_a_copied_link_and_its_confirmation_window_opens_once() {
+    let mut s = Shell::start();
+    let url = s.url("/files/a.zip");
+    *s.clipboard.lock().unwrap() = Some(format!("  {url}\n"));
+    let out = s.frame(vec![]);
+    s.click(top(&out, "Add URL").rect.center());
+    let out = s.until("the dialog filled in", |out, _| {
+        field_value(out, "Download address").as_deref() == Some(url.as_str())
+    });
+    assert!(has(&out, "Add URL"));
+    s.click(bottom(&out, "Add").rect.center());
+
+    let out = s.until("the confirmation window", |out, _| has(out, DETAILS));
+    assert!(!has(&out, "Download address"), "Add URL closed");
+    assert_eq!(nodes(&out, DETAILS).len(), 1);
+    for _ in 0..5 {
+        assert_eq!(nodes(&s.frame(vec![]), DETAILS).len(), 1, "one window");
+    }
+    let out = s.frame(vec![]);
+    assert_eq!(field_value(&out, "File name").as_deref(), Some("a.zip"));
+    assert!(has(&out, "Archives"), "the category");
+    s.click(top(&out, "Download later").rect.center());
+    s.until("the window closed", |out, _| !has(out, DETAILS));
+    assert!(s.core.snapshot().pending.is_empty());
+    let downloads = s.core.snapshot().downloads;
+    assert_eq!(downloads.len(), 1);
+    assert_eq!(downloads[0].record.status, DownloadStatus::Scheduled);
+    s.until("the row", |out, _| has(out, "a.zip"));
+}
+
+#[test]
+fn a_pasted_link_is_checked_at_once_and_errors_stay_in_the_dialog() {
+    let mut s = Shell::start();
+    s.frame(vec![]);
+    // not a link: nothing opens
+    let out = s.frame(vec![Event::Paste("hello there".into())]);
+    s.frame(vec![]);
+    assert!(!has(&out, "Download address"));
+
+    let url = s.url("/files/b.mp3");
+    s.frame(vec![Event::Paste(url)]);
+    s.until("the confirmation window", |out, _| has(out, DETAILS));
+    let out = s.frame(vec![]);
+    assert!(!has(&out, "Download address"), "Add URL closed by itself");
+    s.click(top(&out, "Cancel").rect.center());
+    s.until("the window closed", |out, _| !has(out, DETAILS));
+    assert!(s.core.snapshot().pending.is_empty(), "cancel drops it");
+
+    let missing = s.url("/files/missing.zip");
+    s.frame(vec![Event::Paste(missing)]);
+    // checked at once ("Checking…"), then the answer shows under the address
+    let out = s.frame(vec![]);
+    assert!(has(&out, "Checking…"));
+    let out = s.until("the answer", |out, _| has(out, "Add"));
+    assert!(has(&out, "Download address"), "the dialog stays");
+    assert!(!has(&out, DETAILS));
+    // Escape closes the dialog
+    s.key(Key::Escape);
+    let out = s.frame(vec![]);
+    assert!(!has(&out, "Download address"));
+}
+
+#[test]
+fn deleting_closes_the_dialog_and_clears_the_selection() {
+    let mut s = Shell::start();
+    s.add_later("/files/a.zip");
+    s.add_later("/files/b.mp3");
+    let out = s.until("two rows", |out, _| has(out, "a.zip") && has(out, "b.mp3"));
+    assert!(top(&out, "Delete").disabled, "nothing selected");
+
+    s.click(top(&out, "a.zip").rect.center());
+    s.key(Key::Delete);
+    let out = s.frame(vec![]);
+    assert!(has(&out, "Delete downloads"));
+    assert!(has(&out, "1 download(s) will be removed from the list."));
+    s.click(bottom(&out, "Cancel").rect.center());
+    let out = s.frame(vec![]);
+    assert!(!has(&out, "Delete downloads"), "cancel closes it");
+    assert!(top(&out, "Delete").disabled, "and clears the selection");
+
+    // the keys work again
+    s.click(top(&out, "a.zip").rect.center());
+    s.key(Key::Delete);
+    let out = s.frame(vec![]);
+    assert!(has(&out, "Delete downloads"));
+    s.click(bottom(&out, "Delete").rect.center());
+    let out = s.until("the row removed", |out, core| {
+        core.snapshot().downloads.len() == 1 && !has(out, "Delete downloads")
+    });
+    assert!(!has(&out, "a.zip"));
+    assert!(top(&out, "Delete").disabled);
+}
+
+#[test]
+fn a_selection_hidden_by_a_filter_comes_back_with_it() {
+    let mut s = Shell::start();
+    s.add_later("/files/a.zip");
+    s.add_later("/files/b.mp3");
+    let out = s.until("two rows", |out, _| has(out, "a.zip") && has(out, "b.mp3"));
+    s.click(top(&out, "a.zip").rect.center());
+    let out = s.frame(vec![]);
+    assert!(!top(&out, "Delete").disabled);
+
+    s.click(top(&out, "Music").rect.center());
+    let out = s.frame(vec![]);
+    assert!(!has(&out, "a.zip"), "filtered out");
+    assert!(top(&out, "Delete").disabled, "nothing listed is selected");
+
+    s.click(top(&out, "All downloads").rect.center());
+    let out = s.frame(vec![]);
+    assert!(!top(&out, "Delete").disabled, "selected again");
+    // the details panel shows it too
+    assert_eq!(nodes(&out, "a.zip").len(), 2);
+}

@@ -14,14 +14,18 @@ name = "turbodl-app"
 path = "src/main.rs"
 
 [dependencies]
+arboard = { version = "3", default-features = false }
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "6"
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "glow", "wayland", "x11"] }
 egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
 opener = { version = "0.9", features = ["reveal"] }
+pollster = "0.4"
+rfd = "0.18"
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "net", "sync"] }
+tokio-util = { workspace = true, features = ["rt"] }
 turbodl-core.workspace = true
 url.workspace = true
 
