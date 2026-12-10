@@ -1,0 +1,220 @@
+//! Runs the built `turbodl-app` binary against a temp data dir and the test HTTP server.
+
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+use turbodl_core::consts::EXTENSION_ORIGIN;
+use turbodl_testkit::{FileSpec, TestServer};
+
+struct App {
+    child: Child,
+    port: Option<u16>,
+    stderr: mpsc::Receiver<String>,
+    seen: std::cell::RefCell<String>,
+}
+
+impl App {
+    fn start(data: &Path, port: u16) -> App {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_turbodl-app"))
+            .args(["--port", &port.to_string()])
+            .env("TURBODL_USER_DATA", data)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn turbodl-app");
+        let stdout = child.stdout.take().unwrap();
+        let (out_tx, out_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = out_tx.send(line);
+            }
+        });
+        let mut stderr = child.stderr.take().unwrap();
+        let (err_tx, err_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let mut buf = [0u8; 512];
+            while let Ok(n) = stderr.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                let _ = err_tx.send(text.clone());
+            }
+        });
+        // the listening line, when the bridge binds
+        let mut app = App {
+            child,
+            port: None,
+            stderr: err_rx,
+            seen: Default::default(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(line) = out_rx.recv_timeout(Duration::from_millis(100))
+                && let Some(p) = line.strip_prefix("listening on 127.0.0.1:")
+            {
+                app.port = Some(p.trim().parse().expect("port"));
+                break;
+            }
+            if app.stderr_text().contains("Bridge failed") {
+                break;
+            }
+        }
+        app
+    }
+
+    fn stderr_text(&self) -> String {
+        if let Some(text) = self.stderr.try_iter().last() {
+            *self.seen.borrow_mut() = text;
+        }
+        self.seen.borrow().clone()
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn data_dir_with_settings(base_dir: &Path, extra: &str) -> tempfile::TempDir {
+    let data = tempfile::tempdir().unwrap();
+    let settings = format!(
+        r#"{{"baseDir": {}{extra}}}"#,
+        serde_json::to_string(&base_dir.to_string_lossy()).unwrap()
+    );
+    std::fs::write(data.path().join("settings.json"), settings).unwrap();
+    data
+}
+
+fn sha(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))
+}
+
+async fn post_download(port: u16, body: serde_json::Value) -> (u16, serde_json::Value) {
+    let res = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://127.0.0.1:{port}/v1/downloads"))
+        .header("Origin", EXTENSION_ORIGIN)
+        .header("Content-Type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    (
+        status,
+        serde_json::from_slice(&res.bytes().await.unwrap()).unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_download_via_bridge() {
+    let server = TestServer::start().await;
+    let payload: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    server.set_file("/blob.bin", FileSpec::new(payload.clone()));
+    let base = tempfile::tempdir().unwrap();
+    let data = data_dir_with_settings(base.path(), "");
+    let app = App::start(data.path(), 0);
+    let port = app.port.expect("the app prints its port");
+
+    let (status, body) = post_download(
+        port,
+        serde_json::json!({"url": server.url("/blob.bin"), "source": "intercept"}),
+    )
+    .await;
+    assert_eq!((status, body), (202, serde_json::json!({"accepted": true})));
+
+    let file = base.path().join("Other").join("blob.bin");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !file.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(sha(&std::fs::read(&file).expect("file")), sha(&payload));
+
+    // killed (a child can't be sent Ctrl-C portably): the periodic persist wrote state.json
+    let state = data.path().join("state.json");
+    let mut statuses = Vec::new();
+    while Instant::now() < deadline {
+        statuses = read_statuses(&state);
+        if statuses == ["completed"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(app);
+    assert_eq!(statuses, ["completed"]);
+    server.close().await;
+}
+
+fn read_statuses(state: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(state) else {
+        return Vec::new();
+    };
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    json["downloads"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|d| d["status"].as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn busy_port_reports_bridge_error() {
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let base = tempfile::tempdir().unwrap();
+    let data = data_dir_with_settings(base.path(), "");
+    let mut app = App::start(data.path(), port);
+    assert_eq!(app.port, None);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(app.child.try_wait().unwrap().is_none(), "still running");
+    let err = app.stderr_text();
+    assert!(err.contains("Bridge failed"), "stderr: {err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_instagram_html_and_probe_errors() {
+    let server = TestServer::start().await;
+    server.set_file(
+        "/page",
+        FileSpec {
+            content_type: Some("text/html".into()),
+            ..FileSpec::new(b"<html></html>".to_vec())
+        },
+    );
+    server.set_status("/gone", 404);
+    let base = tempfile::tempdir().unwrap();
+    let data = data_dir_with_settings(base.path(), "");
+    let app = App::start(data.path(), 0);
+    let port = app.port.unwrap();
+    let reason = |body: serde_json::Value| async move {
+        let (_, v) = post_download(port, body).await;
+        assert_eq!(v["accepted"], false);
+        v["reason"].as_str().unwrap().to_string()
+    };
+    assert_eq!(
+        reason(serde_json::json!({"url": "https://www.instagram.com/p/abc/"})).await,
+        "Instagram is not supported in this build yet."
+    );
+    assert_eq!(
+        reason(serde_json::json!({"url": server.url("/page"), "source": "manual"})).await,
+        "This address returns a web page instead of a file."
+    );
+    assert_eq!(
+        reason(serde_json::json!({"url": server.url("/gone")})).await,
+        "The server could not find the file (404). The link may have expired."
+    );
+    server.close().await;
+}
