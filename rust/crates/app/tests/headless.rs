@@ -84,6 +84,58 @@ impl Drop for App {
     }
 }
 
+/// How a copy of the app that is expected to stop on its own ended.
+struct Exited {
+    /// Still running after 10 s (then killed); `code` is meaningless then.
+    timed_out: bool,
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_to_exit(data: &Path, port: u16) -> Exited {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_turbodl-app"))
+        .args(["--port", &port.to_string()])
+        .env("TURBODL_USER_DATA", data)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn turbodl-app");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            let _ = child.kill();
+            break child.wait().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    Exited {
+        timed_out,
+        code: status.code(),
+        stdout,
+        stderr,
+    }
+}
+
 fn data_dir_with_settings(base_dir: &Path, extra: &str) -> tempfile::TempDir {
     let data = tempfile::tempdir().unwrap();
     let settings = format!(
@@ -183,6 +235,63 @@ async fn busy_port_reports_bridge_error() {
     assert!(app.child.try_wait().unwrap().is_none(), "still running");
     let err = app.stderr_text();
     assert!(err.contains("Bridge failed"), "stderr: {err}");
+}
+
+#[test]
+fn a_second_copy_on_the_same_data_folder_exits() {
+    let base = tempfile::tempdir().unwrap();
+    let data = data_dir_with_settings(base.path(), "");
+    let mut first = App::start(data.path(), 0);
+    assert!(first.port.is_some(), "the first copy starts");
+
+    let second = run_to_exit(data.path(), 0);
+    assert!(!second.timed_out, "the second copy kept running");
+    assert_eq!(second.code, Some(1));
+    assert!(
+        second
+            .stderr
+            .contains("TurboDL is already running with this data folder."),
+        "stderr: {}",
+        second.stderr
+    );
+    assert!(!second.stdout.contains("listening on"));
+    assert!(
+        first.child.try_wait().unwrap().is_none(),
+        "the first copy still runs"
+    );
+
+    // the lock goes with the process
+    drop(first);
+    let third = App::start(data.path(), 0);
+    assert!(
+        third.port.is_some(),
+        "a new copy starts after the first ended"
+    );
+}
+
+/// A state.json that can't be read nor copied aside must not be replaced by the next save.
+#[test]
+fn an_unreadable_state_file_stops_the_app() {
+    let base = tempfile::tempdir().unwrap();
+    let data = data_dir_with_settings(base.path(), "");
+    let state = data.path().join("state.json");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::write(state.join("inside.txt"), "kept").unwrap();
+
+    let run = run_to_exit(data.path(), 0);
+    assert!(!run.timed_out, "the app kept running");
+    assert_eq!(run.code, Some(1));
+    assert!(
+        run.stderr.contains("State file problem: "),
+        "stderr: {}",
+        run.stderr
+    );
+    assert!(!run.stdout.contains("listening on"), "the bridge started");
+    assert!(state.is_dir());
+    assert_eq!(
+        std::fs::read_to_string(state.join("inside.txt")).unwrap(),
+        "kept"
+    );
 }
 
 /// A video record (from a state.json the Electron app wrote) must not be fetched as a plain file.

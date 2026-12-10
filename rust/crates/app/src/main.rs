@@ -5,6 +5,8 @@ mod controller;
 mod paths;
 mod tasks;
 
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,6 +43,27 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
+/// Locks `<data dir>/turbodl.lock` for as long as the returned file lives: two copies on one data
+/// folder would run the same downloads into the same files and overwrite each other's state.json.
+fn lock_data_dir(dir: &Path) -> Result<File, String> {
+    let file = std::fs::create_dir_all(dir)
+        .and_then(|()| {
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.join("turbodl.lock"))
+        })
+        .map_err(|err| format!("Cannot open the data folder: {err}"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            Err("TurboDL is already running with this data folder.".to_string())
+        }
+        Err(TryLockError::Error(err)) => Err(format!("Cannot lock the data folder: {err}")),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let args = match parse_args() {
@@ -51,6 +74,14 @@ async fn main() {
         }
     };
     let data_dir = paths::user_data_dir();
+    // held until the process ends
+    let _instance_lock = match lock_data_dir(&data_dir) {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    };
 
     // settings.json is read as plain JSON and normalized, so an older or newer file is never thrown away
     let defaults = paths::default_settings(&paths::downloads_dir());
@@ -78,7 +109,9 @@ async fn main() {
         },
     )));
     if let Err(err) = manager.init() {
+        // state.json could be neither read nor copied aside: stop before a save replaces it
         eprintln!("State file problem: {err}");
+        std::process::exit(1);
     }
 
     let controller = Arc::new(Controller::new(
