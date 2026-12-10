@@ -127,6 +127,7 @@ jobs:
 
   # The Rust preview: a separate download next to the installers. Its tests run first (they spawn the built binary).
   rust-preview:
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -153,6 +154,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config cmake libxkbcommon-dev libwayland-dev
       - name: Test
+        timeout-minutes: 25
         run: cargo test --release
       - name: Build
         run: cargo build --release -p turbodl-app
