@@ -1576,9 +1576,14 @@ fn install_extension_files(source: &Path, target: &Path) -> Result<PathBuf, Stri
     if !source.join("manifest.json").is_file() {
         return Err(EXTENSION_NOT_FOUND.to_string());
     }
-    // never delete the files that are to be copied
-    if source.starts_with(target) {
+    // never delete the files that are to be copied, nor copy a folder into itself (endlessly);
+    // compared resolved (`..`, links, case on Windows), the paths themselves stay as given
+    let (from, to) = (resolved(source), resolved(target));
+    if from.starts_with(&to) {
         return Err("The extension folder is inside the folder it would replace.".to_string());
+    }
+    if to.starts_with(&from) {
+        return Err("The folder it would replace is inside the extension folder.".to_string());
     }
     match std::fs::remove_dir_all(target) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.to_string()),
@@ -1586,6 +1591,37 @@ fn install_extension_files(source: &Path, target: &Path) -> Result<PathBuf, Stri
     }
     copy_dir(source, target).map_err(|err| err.to_string())?;
     Ok(target.to_path_buf())
+}
+
+/// `path` resolved: its nearest existing ancestor canonicalized, then the rest (which doesn't
+/// exist yet) as written, without `.` and `..` steps.
+fn resolved(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut base = path;
+    loop {
+        if let Ok(real) = base.canonicalize() {
+            let mut out = real;
+            for part in rest.into_iter().rev() {
+                match part {
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    std::path::Component::Normal(name) => out.push(name),
+                    _ => {}
+                }
+            }
+            return out;
+        }
+        let mut components = base.components();
+        match components.next_back() {
+            Some(last) => {
+                rest.push(last);
+                base = components.as_path();
+            }
+            // nothing of it exists (a relative path in a missing folder): as written
+            None => return path.to_path_buf(),
+        }
+    }
 }
 
 fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
@@ -1605,6 +1641,65 @@ fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn extension_at(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), "{}").unwrap();
+    }
+
+    /// The source inside the folder it would replace, written so that only the resolved paths
+    /// show it (a `..` step): the files to copy must not be deleted.
+    #[test]
+    fn install_extension_refuses_a_source_inside_the_target_however_it_is_written() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("Documents").join("TurboDL Extension");
+        extension_at(&target.join("ext"));
+        let source = root
+            .path()
+            .join("Documents")
+            .join("other")
+            .join("..")
+            .join("TurboDL Extension")
+            .join("ext");
+        std::fs::create_dir_all(root.path().join("Documents").join("other")).unwrap();
+        assert_eq!(
+            install_extension_files(&source, &target).unwrap_err(),
+            "The extension folder is inside the folder it would replace."
+        );
+        assert!(target.join("ext").join("manifest.json").exists());
+    }
+
+    /// The folder to replace inside the source (it doesn't exist yet): copying would never end.
+    #[test]
+    fn install_extension_refuses_a_target_inside_the_source() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("ext");
+        extension_at(&source);
+        let target = root
+            .path()
+            .join("x")
+            .join("..")
+            .join("ext")
+            .join("sub")
+            .join("TurboDL Extension");
+        assert_eq!(
+            install_extension_files(&source, &target).unwrap_err(),
+            "The folder it would replace is inside the extension folder."
+        );
+        assert!(!source.join("sub").exists());
+        assert!(source.join("manifest.json").exists());
+    }
+
+    #[test]
+    fn install_extension_copies_between_unrelated_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("ext");
+        extension_at(&source);
+        // a target whose parent doesn't exist yet
+        let target = root.path().join("Documents").join("TurboDL Extension");
+        assert_eq!(install_extension_files(&source, &target).unwrap(), target);
+        assert!(target.join("manifest.json").exists());
+    }
 
     #[test]
     fn http_addresses() {
