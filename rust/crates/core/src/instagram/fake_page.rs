@@ -28,6 +28,9 @@ pub struct FakeScript {
     pub load_error: Option<String>,
     /// `load` never finishes.
     pub load_hangs: bool,
+    /// `load` waits until the page is looked at for the n-th time and finishes during that look (failing with
+    /// `load_error` when set): a load that fails late.
+    pub load_ends_at_look: Option<usize>,
     /// The documents follow the scrolls instead of the looks (a page that lists more as it is scrolled).
     pub steps_by_scroll: bool,
     /// `close` blocks its thread until `release_close` (a browser slow to go away).
@@ -87,6 +90,8 @@ pub struct FakePage {
     state: Arc<Mutex<State>>,
     /// Set once a blocking close may go on.
     released: Arc<(Mutex<bool>, Condvar)>,
+    /// Woken at every look, for a load that ends at a given one.
+    looked: Arc<tokio::sync::Notify>,
 }
 
 impl FakePage {
@@ -101,7 +106,24 @@ impl FakePage {
                 record: FakeRecord::default(),
             })),
             released: Arc::default(),
+            looked: Arc::default(),
         }
+    }
+
+    /// A real-time guard for a test whose page close blocks: unless disarmed within `limit`, it lets the close go
+    /// on, so a reader that wrongly waits for the close ends instead of hanging (a running blocking task keeps a
+    /// paused clock from moving on).
+    pub fn release_after(&self, limit: Duration) -> Watchdog {
+        let (disarm, armed) = std::sync::mpsc::channel::<()>();
+        let page = self.clone();
+        let thread = std::thread::spawn(move || {
+            let fired = armed.recv_timeout(limit).is_err();
+            if fired {
+                page.release_close();
+            }
+            fired
+        });
+        Watchdog { disarm, thread }
     }
 
     /// Lets a blocking `close` go on.
@@ -137,30 +159,52 @@ impl FakePage {
 #[async_trait]
 impl PageDriver for FakePage {
     async fn load(&self, url: &str) -> Result<(), String> {
-        let (error, hangs) = {
+        let (error, hangs, ends_at) = {
             let mut s = self.state();
             s.record.loads.push(url.to_string());
-            (s.script.load_error.clone(), s.script.load_hangs)
+            (
+                s.script.load_error.clone(),
+                s.script.load_hangs,
+                s.script.load_ends_at_look,
+            )
         };
         if hangs {
             std::future::pending::<()>().await;
+        }
+        if let Some(look) = ends_at {
+            loop {
+                let looked = self.looked.notified();
+                if self.state().record.looks >= look {
+                    break;
+                }
+                looked.await;
+            }
         }
         error.map_or(Ok(()), Err)
     }
 
     async fn documents(&self) -> Vec<String> {
-        let mut s = self.state();
-        let step = if s.script.steps_by_scroll {
-            s.record.scrolls
-        } else {
-            s.record.looks
+        let (found, ends_here) = {
+            let mut s = self.state();
+            let step = if s.script.steps_by_scroll {
+                s.record.scrolls
+            } else {
+                s.record.looks
+            };
+            s.record.looks += 1;
+            let steps = &s.script.steps;
+            let found = steps
+                .get(step.min(steps.len().saturating_sub(1)))
+                .cloned()
+                .unwrap_or_default();
+            (found, s.script.load_ends_at_look == Some(s.record.looks))
         };
-        s.record.looks += 1;
-        let steps = &s.script.steps;
-        steps
-            .get(step.min(steps.len().saturating_sub(1)))
-            .cloned()
-            .unwrap_or_default()
+        if ends_here {
+            // the load ends while this look is under way
+            self.looked.notify_waiters();
+            tokio::task::yield_now().await;
+        }
+        found
     }
 
     fn final_url(&self) -> String {
@@ -233,6 +277,20 @@ impl ProfileDriver for FakePage {
 
     async fn rescan_scripts(&self) {
         self.state().record.rescans += 1;
+    }
+}
+
+/// See [`FakePage::release_after`].
+pub struct Watchdog {
+    disarm: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<bool>,
+}
+
+impl Watchdog {
+    /// Stops it; whether it had fired (the limit passed first).
+    pub fn disarm(self) -> bool {
+        let _ = self.disarm.send(());
+        self.thread.join().unwrap_or(true)
     }
 }
 
@@ -349,6 +407,25 @@ mod tests {
         assert_eq!(page.documents().await, ["a", "b"]);
         assert_eq!(page.documents().await, ["a", "b"]);
         assert_eq!(page.record().looks, 3);
+    }
+
+    #[tokio::test]
+    async fn a_load_may_end_during_a_given_look() {
+        let page = FakePage::new(FakeScript {
+            load_error: Some("late".into()),
+            load_ends_at_look: Some(2),
+            ..FakeScript::default()
+        });
+        let loading = tokio::spawn({
+            let page = page.clone();
+            async move { page.load("https://www.instagram.com/a/").await }
+        });
+        tokio::task::yield_now().await;
+        page.documents().await;
+        assert!(!loading.is_finished());
+        page.documents().await;
+        assert!(loading.is_finished());
+        assert_eq!(loading.await.unwrap(), Err("late".to_string()));
     }
 
     #[tokio::test]

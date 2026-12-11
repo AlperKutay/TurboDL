@@ -1,6 +1,5 @@
 //! A profile page read page by page, signed in or as signed-out visitors see it (TS `profile-feed.ts`).
 
-use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use futures_util::FutureExt;
@@ -20,7 +19,9 @@ use super::profile::{
     highlights_tray, profile_in, profile_posts, profile_posts_answer, signed_out_posts_answer,
     signed_out_profile, signed_out_profile_view, signed_out_tray_answer,
 };
-use super::reading::{LoadOnce, after, is_cancelled, sleep, start_load, within};
+use super::reading::{
+    LoadError, LoadOnce, after, failed_at_last, is_cancelled, sleep, start_load, within,
+};
 use super::saved::{SavedError, SavedErrorKind, SavedPage};
 use super::signed_out::{OperationIds, STALE_SIGNED_OUT, STALE_SIGNED_OUT_TRAY, operation_ids};
 
@@ -85,6 +86,7 @@ impl SignedOutState {
 impl SignedOutState {
     /// `look` has ended: it is no longer the one under way. The look's task clears it itself as it ends; this
     /// covers a task that never ran (dropped with its runtime), whose look would otherwise stay "under way".
+    /// `look` must be a handle never polled itself (`Shared::ptr_eq` is false for one polled to completion).
     fn done(&self, look: &Rescan) {
         let mut slot = self.slot();
         if slot.as_ref().is_some_and(|running| running.ptr_eq(look)) {
@@ -170,39 +172,6 @@ struct Inner {
 pub struct ProfileFeed {
     inner: Arc<Inner>,
     loading: LoadOnce<Result<InstagramProfile, LoadError>>,
-}
-
-/// Why a first load failed: Instagram's answer (signed out, nothing readable), or no page at all (no browser, say),
-/// with the reason for the user. Cloned for every caller of a shared load; given out as a [`SourceError`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LoadError {
-    Saved(SavedError),
-    Failed(String),
-}
-
-impl LoadError {
-    /// A `SavedError` boxed as it is (so `failed_page`/`push_back` find it), a reason as its text.
-    pub(crate) fn into_source(self) -> SourceError {
-        match self {
-            Self::Saved(e) => Box::new(e),
-            Self::Failed(message) => message.into(),
-        }
-    }
-}
-
-impl From<SavedError> for LoadError {
-    fn from(e: SavedError) -> Self {
-        Self::Saved(e)
-    }
-}
-
-impl fmt::Display for LoadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Saved(e) => e.fmt(f),
-            Self::Failed(message) => f.write_str(message),
-        }
-    }
 }
 
 impl ProfileFeed {
@@ -444,6 +413,10 @@ impl Inner {
                 sleep(o.poll).await;
             }
         }
+        // the page may have failed to open during the last look
+        if let Some(message) = failed_at_last(&failed).await {
+            return Err(LoadError::Failed(message));
+        }
         Err(bad_answer().into())
     }
 
@@ -494,6 +467,7 @@ impl Inner {
                         .clone()
                 };
                 if within(rescan.clone(), None, cancel).await.is_some() {
+                    // the clone was polled to its end; `done` gets the original, never polled
                     self.o.signed_out.done(&rescan);
                 }
             }

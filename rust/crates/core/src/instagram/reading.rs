@@ -4,6 +4,7 @@
 //!
 //! Time is Tokio's, so tests run on a paused clock.
 
+use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -13,7 +14,9 @@ use futures_util::future::{BoxFuture, Shared};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::backup::SourceError;
 use super::driver::PageDriver;
+use super::saved::SavedError;
 
 /// What a page held when nothing readable was on it, for a debug dump: its address and its documents.
 pub type Report = Arc<dyn Fn(&str, &[String]) + Send + Sync>;
@@ -87,6 +90,13 @@ pub async fn start_load<D: PageDriver + ?Sized + 'static>(
     failed
 }
 
+/// Why the page couldn't be opened, read once the looks are over: the reader yields first, so a load that ended
+/// during the last look has recorded why (as the TS `.catch` runs before the next check).
+pub async fn failed_at_last(failed: &LoadFailure) -> Option<String> {
+    tokio::task::yield_now().await;
+    failed.get().cloned()
+}
+
 /// Closes a page when dropped, however the reading ends (done, or dropped midway). A page's close may block (a
 /// browser killed, its profile removed): inside a runtime it goes to a blocking thread and nobody waits for it, so
 /// an outcome or a cancel is never held up by the teardown; outside one it closes here.
@@ -138,6 +148,8 @@ impl<V: Clone, E: Clone> LoadOnce<Result<V, E>> {
             let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
             slot.get_or_insert_with(|| start().shared()).clone()
         };
+        // the clone is polled to its end; the kept original stays comparable (`Shared::ptr_eq` is false once polled
+        // to completion)
         let outcome = loading.clone().await;
         if outcome.is_err() {
             // a failed load may be tried again
@@ -147,6 +159,39 @@ impl<V: Clone, E: Clone> LoadOnce<Result<V, E>> {
             }
         }
         outcome
+    }
+}
+
+/// Why a first load failed: Instagram's answer (signed out, nothing readable), or no page at all (no browser, say),
+/// with the reason for the user. Cloned for every caller of a shared load; given out as a [`SourceError`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LoadError {
+    Saved(SavedError),
+    Failed(String),
+}
+
+impl LoadError {
+    /// A `SavedError` boxed as it is (so `failed_page`/`push_back` find it), a reason as its text.
+    pub(crate) fn into_source(self) -> SourceError {
+        match self {
+            Self::Saved(e) => Box::new(e),
+            Self::Failed(message) => message.into(),
+        }
+    }
+}
+
+impl From<SavedError> for LoadError {
+    fn from(e: SavedError) -> Self {
+        Self::Saved(e)
+    }
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Saved(e) => e.fmt(f),
+            Self::Failed(message) => f.write_str(message),
+        }
     }
 }
 

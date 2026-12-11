@@ -19,8 +19,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use turbodl_core::media::process::{ToolProcess, spawn_tool_tied};
 
-/// How long the browser may take to start listening.
-const START_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the browser may take to start listening (about 1 s as a rule): shorter than the finder's 12 s, so a
+/// browser that never starts reaches the user as such.
+const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a killed browser is waited for before its profile is removed.
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 /// How long removing the profile is retried (Windows keeps a dead browser's files locked for a moment, longer under

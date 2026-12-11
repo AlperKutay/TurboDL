@@ -372,10 +372,13 @@ async fn answers_without_waiting_for_the_page_to_close() {
         close_blocks: true,
         ..FakeScript::default()
     });
-    let search = finder(&page, None);
-    let link = post();
-    let outcome = tokio::time::timeout(Duration::from_secs(5), search.find(&link, None)).await;
-    assert!(matches!(outcome, Ok(FindOutcome::Items { .. })));
+    let watchdog = page.release_after(Duration::from_secs(10));
+    let outcome = finder(&page, None).find(&post(), None).await;
+    assert!(
+        !watchdog.disarm(),
+        "the answer waited for the page to close"
+    );
+    assert!(matches!(outcome, FindOutcome::Items { .. }));
     page.release_close();
     assert!(page.wait_closed().await);
 }
@@ -441,4 +444,31 @@ fn opens_each_links_own_page_and_none_for_profiles() {
         ),
         None
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn says_why_when_the_page_fails_during_the_last_look_and_reports_nothing() {
+    let (seen, report) = reporting();
+    let page = FakePage::new(FakeScript {
+        steps: vec![vec![]],
+        load_error: Some("The browser didn't start in time.".into()),
+        load_ends_at_look: Some(1),
+        ..FakeScript::default()
+    });
+    let search = with(
+        &page,
+        FinderOptions {
+            poll: 5,
+            timeout: 0,
+            report: Some(report),
+            ..FinderOptions::default()
+        },
+    );
+    assert_eq!(
+        search.find(&post(), None).await,
+        FindOutcome::Failed("The browser didn't start in time.".into())
+    );
+    // the one look was the last, and the load failed during it
+    assert_eq!(page.record().looks, 1);
+    assert!(seen.lock().unwrap().is_empty());
 }

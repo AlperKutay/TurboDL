@@ -11,8 +11,10 @@ use super::backup::SourceError;
 use super::driver::TaggedDriver;
 use super::options::encode_uri_component;
 use super::profile::ProfilePosts;
-use super::profile_feed::{LOOK, LoadError, on_sign_in_page, resend_paging, to_page};
-use super::reading::{LoadOnce, Report, after, sleep, start_load, within};
+use super::profile_feed::{LOOK, on_sign_in_page, resend_paging, to_page};
+use super::reading::{
+    LoadError, LoadOnce, Report, after, failed_at_last, sleep, start_load, within,
+};
 use super::saved::{SavedError, SavedErrorKind, SavedPage};
 use super::tagged::{tagged_answer, tagged_posts};
 
@@ -165,6 +167,10 @@ impl Inner {
             if !last_look {
                 sleep(o.poll).await;
             }
+        }
+        // the page may have failed to open during the last look: nothing to report then
+        if let Some(message) = failed_at_last(&failed).await {
+            return Err(LoadError::Failed(message));
         }
         if let Some(report) = &o.report {
             report(&url, &documents);

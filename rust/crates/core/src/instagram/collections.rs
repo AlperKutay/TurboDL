@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use super::driver::PageDriver;
 use super::options::encode_uri_component;
 use super::profile_feed::on_sign_in_page;
-use super::reading::{Closing, after, sleep, start_load, within};
+use super::reading::{Closing, after, failed_at_last, sleep, start_load, within};
 use super::saved::{SavedCollection, saved_collections};
 
 #[derive(Debug, Clone)]
@@ -86,9 +86,9 @@ pub async fn load_collections(
         }
     }
     if list.is_empty()
-        && let Some(message) = failed.get()
+        && let Some(message) = failed_at_last(&failed).await
     {
-        return Err(message.clone());
+        return Err(message);
     }
     Ok((!list.is_empty()).then_some(list))
 }

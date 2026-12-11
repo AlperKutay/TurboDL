@@ -378,9 +378,35 @@ async fn says_why_when_the_page_cant_be_opened() {
             ..options()
         },
     );
+    let started = tokio::time::Instant::now();
     let err = f.load().await.unwrap_err();
+    assert!(started.elapsed() < std::time::Duration::from_millis(100));
     assert!(err.downcast_ref::<SavedError>().is_none());
     assert_eq!(err.to_string(), "No Chrome or Edge was found.");
     // nothing to dump: no page ever opened
+    assert!(reports.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn says_why_when_the_page_fails_during_the_last_look_and_reports_nothing() {
+    let (reports, report) = reporting();
+    let page = FakePage::new(FakeScript {
+        steps: vec![vec![]],
+        load_error: Some("The browser didn't start in time.".into()),
+        load_ends_at_look: Some(1),
+        ..FakeScript::default()
+    });
+    let f = feed(
+        &page,
+        TaggedFeedOptions {
+            first_load: 0,
+            report: Some(report),
+            ..options()
+        },
+    );
+    let err = f.load().await.unwrap_err();
+    assert!(err.downcast_ref::<SavedError>().is_none());
+    assert_eq!(err.to_string(), "The browser didn't start in time.");
+    assert_eq!(page.record().looks, 1);
     assert!(reports.lock().unwrap().is_empty());
 }

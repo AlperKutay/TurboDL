@@ -1198,3 +1198,25 @@ fn the_process_wide_state_uses_the_apps_one_id_store() {
         shared
     ));
 }
+
+#[tokio::test(start_paused = true)]
+async fn says_why_when_the_page_fails_during_the_last_look() {
+    let page = FakePage::new(FakeScript {
+        steps: vec![vec![]],
+        load_error: Some("The browser didn't start in time.".into()),
+        load_ends_at_look: Some(1),
+        ..FakeScript::default()
+    });
+    let f = feed(
+        &page,
+        Waits {
+            first_load: 0,
+            ..WAITS
+        },
+    );
+    assert_eq!(
+        message_of(f.profile().await),
+        "The browser didn't start in time."
+    );
+    assert_eq!(page.record().looks, 1);
+}

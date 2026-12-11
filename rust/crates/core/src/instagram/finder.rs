@@ -13,7 +13,9 @@ use super::media::{
     post_needs_sign_in, story_items,
 };
 use super::options::encode_uri_component;
-use super::reading::{Closing, Report, after, is_cancelled, sleep, start_load, within};
+use super::reading::{
+    Closing, Report, after, failed_at_last, is_cancelled, sleep, start_load, within,
+};
 
 /// What a look at a link's page found.
 #[derive(Debug, Clone, PartialEq)]
@@ -176,6 +178,10 @@ impl InstagramFinder {
             if is_cancelled(cancel) {
                 return FindOutcome::Nothing;
             }
+        }
+        // the page may have failed to open during the last look: nothing to report then
+        if let Some(message) = failed_at_last(&failed).await {
+            return FindOutcome::Failed(message);
         }
         // the session TurboDL keeps no longer works: Instagram served the page as to a signed-out visitor
         if self.o.signed_in && logged_out_view(&documents) {

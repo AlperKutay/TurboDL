@@ -155,12 +155,13 @@ async fn answers_without_waiting_for_the_page_to_close() {
         ..FakeScript::default()
     });
     let o = options(2000, 10);
-    let listed = tokio::time::timeout(
-        Duration::from_secs(5),
-        load_collections(Arc::new(page.clone()), "sample.user", &o),
-    )
-    .await;
-    assert!(matches!(listed, Ok(Ok(Some(_)))));
+    let watchdog = page.release_after(Duration::from_secs(10));
+    let listed = load_collections(Arc::new(page.clone()), "sample.user", &o).await;
+    assert!(
+        !watchdog.disarm(),
+        "the answer waited for the page to close"
+    );
+    assert!(matches!(listed, Ok(Some(_))));
     page.release_close();
     assert!(page.wait_closed().await);
 }
