@@ -193,6 +193,17 @@ pub(crate) async fn launch(o: &Launch<'_>) -> Result<Chrome, String> {
     })
 }
 
+/// How the connection drives each page: certificates checked as any browser checks them (chromiumoxide's default
+/// would tell every page to ignore certificate errors), the window's own size, the cache as asked.
+fn handler_config(cache: bool) -> HandlerConfig {
+    HandlerConfig {
+        ignore_https_errors: false,
+        viewport: None,
+        cache_enabled: cache,
+        ..HandlerConfig::default()
+    }
+}
+
 type Started = (Browser, ToolProcess, CancellationToken, Vec<JoinHandle<()>>);
 
 async fn start(o: &Launch<'_>, profile: &Path) -> Result<Started, String> {
@@ -215,11 +226,7 @@ async fn start(o: &Launch<'_>, profile: &Path) -> Result<Started, String> {
         return Err(failed(&"it didn't open its DevTools port"));
     };
     tasks.extend(drain(Some(rest)));
-    let config = HandlerConfig {
-        viewport: None,
-        cache_enabled: o.cache,
-        ..HandlerConfig::default()
-    };
+    let config = handler_config(o.cache);
     let (browser, mut handler) = match Browser::connect_with_config(address, config).await {
         Ok(connected) => connected,
         Err(e) => {

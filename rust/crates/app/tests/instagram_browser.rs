@@ -70,7 +70,10 @@ struct Rig {
 }
 
 async fn rig() -> Rig {
-    let server = TestServer::start().await;
+    rig_on(TestServer::start().await)
+}
+
+fn rig_on(server: TestServer) -> Rig {
     let base = server.url("");
     let base = base.trim_end_matches('/').to_string();
     let profiles = tempfile::tempdir().unwrap();
@@ -742,6 +745,42 @@ async fn a_worker_of_the_page_sends_the_same_user_agent() {
     }
     assert!(!page_agent.contains("Headless"));
     page.close();
+    rig.assert_clean().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_with_a_certificate_nobody_trusts_never_loads() {
+    if !browser_found() {
+        return;
+    }
+    let rig = rig_on(TestServer::start_tls().await);
+    assert!(rig.base.starts_with("https://"));
+    rig.server.set_file(
+        "/p/X/",
+        html(r#"<script type="application/json">{"loaded":1}</script>"#),
+    );
+    rig.server.set_file(
+        "/accounts/login/",
+        html(r#"<script>document.cookie = "sessionid=bad; path=/";</script>"#),
+    );
+    let page = rig.browser.page(&[], posts_request);
+    page.load(&rig.url("/p/X/")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!page.documents().await.iter().any(|d| d.contains("loaded")));
+    page.close();
+    // the sign-in window doesn't show it either: no page, no session
+    let signed_in =
+        tokio::time::timeout(Duration::from_secs(4), rig.browser.sign_in(None, &[])).await;
+    assert!(signed_in.is_err(), "{signed_in:?}");
+    assert!(
+        rig.server.requests().is_empty(),
+        "{:?}",
+        rig.server
+            .requests()
+            .iter()
+            .map(|r| &r.url)
+            .collect::<Vec<_>>()
+    );
     rig.assert_clean().await;
 }
 
