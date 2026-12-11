@@ -9,6 +9,7 @@ pub mod instance;
 pub mod notify;
 mod paths;
 pub mod pending;
+pub mod power;
 pub mod settings_io;
 mod tasks;
 pub mod ui;

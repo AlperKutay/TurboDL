@@ -10,5 +10,6 @@ pub mod format;
 pub mod manager;
 pub mod media;
 pub mod model;
+pub mod scheduler;
 pub mod settings;
 pub mod store;
