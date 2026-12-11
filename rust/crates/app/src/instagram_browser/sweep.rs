@@ -4,44 +4,71 @@
 //!
 //! A process counts as one of ours only when its executable is Chrome's, Edge's or Chromium's (or Edge's
 //! `identity_helper.exe`) and one of its arguments is exactly `--user-data-dir=<profile>`. TurboDL itself and every
-//! process it started are never killed: only an orphan (left by an earlier, killed TurboDL) is. The listing is the
-//! same shape everywhere (`pid ppid command line`): `ps -ww` on Linux and macOS, CIM on Windows.
+//! process it started are never killed. The listing has one shape everywhere (`pid ppid executable<TAB>command
+//! line`): `ps -ww` on Linux and macOS, CIM on Windows. Without a listing (it failed or took longer than
+//! `LIST_TIMEOUT`) nothing is deleted.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
 use super::launch::PROFILE_PREFIX;
+
+/// How long listing the processes may take.
+const LIST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// One process as listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Process {
     pid: u32,
     ppid: u32,
+    /// Its executable (a file name or a path).
+    executable: String,
     command: String,
 }
 
-/// Every process: `pid ppid command line` per line; `None` when they can't be listed.
-fn listing() -> Option<String> {
-    #[cfg(windows)]
-    let listed = {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                // UTF-8 out: a profile under a user folder with non-ASCII letters must read as it is
-                "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)\" }",
-            ])
-            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-            .output()
+/// What `command` prints, or `None` when it fails or takes longer than `limit` (then it is killed).
+fn output_within(mut command: Command, limit: Duration) -> Option<String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reading = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out);
+        out
+    });
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     };
-    #[cfg(unix)]
-    let listed = std::process::Command::new("ps")
-        .args(["-ww", "-eo", "pid=,ppid=,args="])
+    let out = reading.join().ok()?;
+    status
+        .success()
+        .then(|| String::from_utf8_lossy(&out).into_owned())
+}
+
+#[cfg(unix)]
+fn ps(args: &[&str]) -> Command {
+    let mut command = Command::new("ps");
+    command
+        .args(args)
         // a UTF-8 locale: in the C locale `ps` prints every non-ASCII letter of a path as `?`
         .env(
             "LC_ALL",
@@ -50,42 +77,99 @@ fn listing() -> Option<String> {
             } else {
                 "C.UTF-8"
             },
-        )
-        .output();
-    let listed = listed.ok().filter(|o| o.status.success())?;
-    Some(String::from_utf8_lossy(&listed.stdout).into_owned())
+        );
+    command
+}
+
+/// Every process (or only `pid`): `pid ppid executable<TAB>command line` per line; `None` when they can't be listed.
+fn listing(pid: Option<u32>) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let filter = pid.map_or(String::new(), |pid| format!(" -Filter \"ProcessId={pid}\""));
+        let mut command = Command::new("powershell");
+        command
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                // UTF-8 out: a profile under a user folder with non-ASCII letters must read as it is
+                &format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process{filter} | ForEach-Object {{ \"$($_.ProcessId) $($_.ParentProcessId) $($_.Name)`t$($_.CommandLine)\" }}"),
+            ])
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        output_within(command, LIST_TIMEOUT)
+    }
+    #[cfg(unix)]
+    {
+        // the executable apart (`comm`, the last column, may hold spaces on macOS), joined by pid
+        let (args, comm) = match pid {
+            Some(pid) => {
+                let pid = pid.to_string();
+                (
+                    output_within(
+                        ps(&["-ww", "-o", "pid=,ppid=,args=", "-p", &pid]),
+                        LIST_TIMEOUT,
+                    )?,
+                    output_within(ps(&["-o", "pid=,comm=", "-p", &pid]), LIST_TIMEOUT)?,
+                )
+            }
+            None => (
+                output_within(ps(&["-ww", "-eo", "pid=,ppid=,args="]), LIST_TIMEOUT)?,
+                output_within(ps(&["-eo", "pid=,comm="]), LIST_TIMEOUT)?,
+            ),
+        };
+        Some(join_ps(&args, &comm))
+    }
+}
+
+/// `pid ppid args` and `pid comm` lines into `pid ppid comm<TAB>args` lines.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn join_ps(args: &str, comm: &str) -> String {
+    let names: std::collections::HashMap<&str, &str> = comm
+        .lines()
+        .filter_map(|l| l.trim_start().split_once(char::is_whitespace))
+        .map(|(pid, name)| (pid, name.trim()))
+        .collect();
+    args.lines()
+        .filter_map(|l| {
+            let (pid, rest) = l.trim_start().split_once(char::is_whitespace)?;
+            let (ppid, command) = rest
+                .trim_start()
+                .split_once(char::is_whitespace)
+                .unwrap_or((rest.trim(), ""));
+            Some(format!(
+                "{pid} {ppid} {}\t{}\n",
+                names.get(pid)?,
+                command.trim()
+            ))
+        })
+        .collect()
 }
 
 fn parse_listing(text: &str) -> Vec<Process> {
     text.lines()
         .filter_map(|line| {
-            let mut parts = line.trim_start().splitn(2, char::is_whitespace);
-            let pid = parts.next()?.parse().ok()?;
-            let rest = parts.next()?.trim_start();
-            let (ppid, command) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
+            let (ppid, rest) = rest.trim_start().split_once(char::is_whitespace)?;
+            let (executable, command) = rest.split_once('\t').unwrap_or((rest, ""));
             Some(Process {
-                pid,
+                pid: pid.parse().ok()?,
                 ppid: ppid.parse().ok()?,
+                executable: executable.trim().to_string(),
                 command: command.trim().to_string(),
             })
         })
         .collect()
 }
 
-/// The executable's file name, lower case: the quoted first part, or everything before the first ` -` argument (a
-/// path with spaces, as `ps` joins them).
-fn executable(command: &str) -> String {
-    let path = match command.strip_prefix('"') {
-        Some(quoted) => quoted.split('"').next().unwrap_or(""),
-        None => command.split(" -").next().unwrap_or(""),
-    };
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    name.trim().to_lowercase()
-}
-
-/// Chrome, Edge or Chromium (their helpers included), or Edge's identity helper.
-fn is_browser(command: &str) -> bool {
-    let name = executable(command);
+/// Chrome, Edge or Chromium (their helpers included), or Edge's identity helper, by the executable's file name.
+fn is_browser(executable: &str) -> bool {
+    let name = executable
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(executable)
+        .trim()
+        .to_lowercase();
     [
         "chrome",
         "chromium",
@@ -139,7 +223,7 @@ fn same_dir(value: &str, dir: &Path) -> bool {
 
 /// A browser running with `dir` as its profile.
 fn runs_from(process: &Process, dir: &Path) -> bool {
-    is_browser(&process.command)
+    is_browser(&process.executable)
         && data_dirs(&process.command)
             .iter()
             .any(|value| same_dir(value, dir))
@@ -163,8 +247,8 @@ fn family(root: u32, processes: &[Process]) -> HashSet<u32> {
     }
 }
 
-/// The browsers an earlier, killed TurboDL left running from one of `stale`: neither `me` nor any process it
-/// started.
+/// The browsers running from one of `stale` that are neither `me` nor any process `me` started, however deep: what
+/// an earlier, killed TurboDL left (re-parented to init or a subreaper).
 #[cfg_attr(not(unix), allow(dead_code))]
 fn orphans(processes: &[Process], stale: &[PathBuf], me: u32) -> Vec<u32> {
     let ours = family(me, processes);
@@ -197,24 +281,38 @@ fn profile_folders(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Kills `pid` if it is still a browser running from one of `stale` (the pid isn't reused by something else
+/// meanwhile).
+#[cfg(unix)]
+fn kill_if_still(pid: u32, stale: &[PathBuf], list: &dyn Fn(Option<u32>) -> Option<String>) {
+    let Some(now) = list(Some(pid)) else {
+        return;
+    };
+    let still = parse_listing(&now)
+        .iter()
+        .any(|p| p.pid == pid && stale.iter().any(|dir| runs_from(p, dir)));
+    if let (true, Ok(pid)) = (still, i32::try_from(pid)) {
+        // SAFETY: sends a signal to a browser left running from one of our stale profiles, checked just before.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+}
+
 /// Removes the temporary browser profiles under `root` left by an earlier run, and returns how many went. Only the
-/// folders there as it starts are looked at. On Unix a browser an earlier, killed TurboDL left running from one of
-/// them is killed first (never this TurboDL or anything it started). A folder a browser still runs from, or that
-/// can't be deleted, is kept; without a process list nothing goes on Unix (it would delete a folder in use) and on
-/// Windows only what can be deleted (a running browser keeps its files locked).
+/// folders there as it starts are looked at. On Unix a browser running from one of them that is neither this
+/// TurboDL nor anything it started is killed first. A folder a browser still runs from, or that can't be deleted,
+/// is kept. Without a process list (it failed or took too long) nothing goes, on any system.
 pub fn sweep_profiles(root: &Path) -> usize {
+    sweep_with(root, &listing)
+}
+
+/// `sweep_profiles` with `list` listing the processes (every one, or only the given pid).
+fn sweep_with(root: &Path, list: &dyn Fn(Option<u32>) -> Option<String>) -> usize {
     let stale = profile_folders(root);
     if stale.is_empty() {
         return 0;
     }
-    let Some(text) = listing() else {
-        if cfg!(unix) {
-            return 0;
-        }
-        return stale
-            .iter()
-            .filter(|dir| std::fs::remove_dir_all(dir).is_ok())
-            .count();
+    let Some(text) = list(None) else {
+        return 0;
     };
     #[allow(unused_mut)]
     let mut processes = parse_listing(&text);
@@ -222,14 +320,11 @@ pub fn sweep_profiles(root: &Path) -> usize {
     {
         let orphans = orphans(&processes, &stale, std::process::id());
         for pid in &orphans {
-            if let Ok(pid) = i32::try_from(*pid) {
-                // SAFETY: sends a signal to a browser left running from one of our stale profiles.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
-            }
+            kill_if_still(*pid, &stale, list);
         }
         if !orphans.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            let Some(text) = listing() else { return 0 };
+            std::thread::sleep(Duration::from_millis(500));
+            let Some(text) = list(None) else { return 0 };
             processes = parse_listing(&text);
         }
     }
@@ -278,8 +373,9 @@ impl Gate {
 /// The process's gate: every browser start waits for it.
 pub(crate) static START_SWEEP: LazyLock<Gate> = LazyLock::new(Gate::new);
 
-/// The start sweep: holds every browser start back from now until the returned work (run it on a blocking thread)
-/// has swept `root`.
+/// The start sweep: holds every browser start back from now (call it before anything can start a browser) until
+/// the returned work, run on a blocking thread, has swept `root`. The gate opens again however that work ends (also
+/// when it is dropped unrun).
 pub fn sweep_at_start(root: PathBuf) -> impl FnOnce() -> usize + Send + 'static {
     let held = START_SWEEP.hold();
     move || {
@@ -314,38 +410,84 @@ mod tests {
     }
 
     #[test]
+    fn without_a_process_list_nothing_goes() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("turbodl-browser-aaa").join("Default")).unwrap();
+        assert_eq!(sweep_with(root.path(), &|_| None), 0);
+        assert!(
+            root.path()
+                .join("turbodl-browser-aaa")
+                .join("Default")
+                .is_dir()
+        );
+    }
+
+    #[test]
+    fn a_listing_that_takes_too_long_is_none_and_its_process_is_killed() {
+        #[cfg(windows)]
+        let command = {
+            let mut c = Command::new("powershell");
+            c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"]);
+            c
+        };
+        #[cfg(unix)]
+        let command = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "sleep 30; :"]);
+            c
+        };
+        let started = Instant::now();
+        assert_eq!(output_within(command, Duration::from_millis(500)), None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
     fn a_missing_root_is_nothing_to_sweep() {
         let root = tempfile::tempdir().unwrap();
         assert_eq!(sweep_profiles(&root.path().join("browser-profiles")), 0);
     }
 
     #[test]
-    fn a_listing_reads_as_pid_parent_and_command_line() {
+    fn a_listing_reads_as_pid_parent_executable_and_command_line() {
         let listed = parse_listing(
-            "  101     1 /opt/google/chrome/chrome --user-data-dir=/d/p --no-first-run\n\
-             102 101 /opt/google/chrome/chrome --type=zygote\n\
+            "  101     1 chrome\t/opt/google/chrome/chrome --user-data-dir=/d/p --no-first-run\n\
+             102 101 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome\t--type=zygote\n\
              garbage\n\
-             4 0\n",
+             4 0 kthreadd\t\n",
         );
+        let process = |pid, ppid, executable: &str, command: &str| Process {
+            pid,
+            ppid,
+            executable: executable.into(),
+            command: command.into(),
+        };
         assert_eq!(
             listed,
             [
-                Process {
-                    pid: 101,
-                    ppid: 1,
-                    command: "/opt/google/chrome/chrome --user-data-dir=/d/p --no-first-run".into()
-                },
-                Process {
-                    pid: 102,
-                    ppid: 101,
-                    command: "/opt/google/chrome/chrome --type=zygote".into()
-                },
-                Process {
-                    pid: 4,
-                    ppid: 0,
-                    command: String::new()
-                },
+                process(
+                    101,
+                    1,
+                    "chrome",
+                    "/opt/google/chrome/chrome --user-data-dir=/d/p --no-first-run"
+                ),
+                process(
+                    102,
+                    101,
+                    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                    "--type=zygote"
+                ),
+                process(4, 0, "kthreadd", ""),
             ]
+        );
+    }
+
+    #[test]
+    fn ps_columns_join_by_pid_with_the_executable_apart() {
+        let args = "  10     1 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/d\n   11 10 vim /d/x\n";
+        let comm = "10 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n11 vim\n";
+        assert_eq!(
+            join_ps(args, comm),
+            "10 1 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome\t/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/d\n11 10 vim\tvim /d/x\n"
         );
     }
 
@@ -380,29 +522,25 @@ mod tests {
     }
 
     #[test]
-    fn only_browsers_count() {
-        assert!(is_browser("/opt/google/chrome/chrome --type=renderer"));
-        assert!(is_browser("/usr/lib/chromium/chromium --user-data-dir=/d"));
+    fn only_browsers_count_by_their_executable() {
+        assert!(is_browser("chrome"));
+        assert!(is_browser("/opt/google/chrome/chrome"));
+        assert!(is_browser("/usr/lib/chromium/chromium"));
         assert!(is_browser(
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/d"
-        ));
-        assert!(is_browser(
-            "/Applications/Microsoft Edge.app/Contents/Frameworks/Microsoft Edge Helper (Renderer).app/Contents/MacOS/Microsoft Edge Helper (Renderer) --type=renderer"
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
         ));
         assert!(is_browser(
-            r#""C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --type=gpu"#
+            "/Applications/Microsoft Edge.app/Contents/Frameworks/Microsoft Edge Helper (Renderer).app/Contents/MacOS/Microsoft Edge Helper (Renderer)"
         ));
-        assert!(is_browser(
-            r#""C:\P\Edge\Application\158.0\identity_helper.exe" --type=utility"#
-        ));
-        assert!(!is_browser(
-            "vim /d/browser-profiles/turbodl-browser-x/Default/Cookies"
-        ));
-        assert!(!is_browser("bash -c rm -rf --user-data-dir=/d"));
+        assert!(is_browser("msedge.exe"));
+        assert!(is_browser("identity_helper.exe"));
+        assert!(!is_browser("vim"));
+        assert!(!is_browser("bash"));
+        assert!(!is_browser("/usr/bin/python3"));
     }
 
-    fn line(pid: u32, ppid: u32, command: &str) -> String {
-        format!("{pid} {ppid} {command}\n")
+    fn line(pid: u32, ppid: u32, executable: &str, command: &str) -> String {
+        format!("{pid} {ppid} {executable}\t{command}\n")
     }
 
     #[test]
@@ -412,30 +550,31 @@ mod tests {
         let mine = root.join("turbodl-browser-mine");
         let near = root.join("turbodl-browser-lef");
         let me = 500;
+        let chrome = "/opt/google/chrome/chrome";
         let listing = [
-            line(1, 0, "/sbin/init"),
-            line(me, 1, "/usr/bin/turbodl-app"),
+            line(1, 0, "init", "/sbin/init"),
+            line(me, 1, "turbodl-app", "/usr/bin/turbodl-app"),
             // this TurboDL's own browser and its helper
             line(
                 510,
                 me,
-                &format!(
-                    "/opt/google/chrome/chrome --user-data-dir={} --no-first-run",
-                    mine.display()
-                ),
+                "chrome",
+                &format!("{chrome} --user-data-dir={} --no-first-run", mine.display()),
             ),
             line(
                 511,
                 510,
+                "chrome",
                 &format!(
-                    "/opt/google/chrome/chrome --type=renderer --user-data-dir={}",
+                    "{chrome} --type=renderer --user-data-dir={}",
                     mine.display()
                 ),
             ),
-            // an editor naming a profile
+            // an editor naming a profile, even with the argument
             line(
                 600,
                 1,
+                "vim",
                 &format!(
                     "vim {}/Default/Cookies --user-data-dir={}",
                     left.display(),
@@ -446,27 +585,24 @@ mod tests {
             line(
                 700,
                 1,
+                "chrome",
                 &format!(
-                    "/opt/google/chrome/chrome --user-data-dir={}d --no-first-run",
+                    "{chrome} --user-data-dir={}d --no-first-run",
                     left.display()
                 ),
             ),
-            // the orphan: reparented to init
+            // the orphan: re-parented to init, with its helper
             line(
                 800,
                 1,
-                &format!(
-                    "/opt/google/chrome/chrome --user-data-dir={} --no-first-run",
-                    left.display()
-                ),
+                "chrome",
+                &format!("{chrome} --user-data-dir={} --no-first-run", left.display()),
             ),
             line(
                 801,
                 800,
-                &format!(
-                    "/opt/google/chrome/chrome --type=zygote --user-data-dir={}",
-                    left.display()
-                ),
+                "chrome",
+                &format!("{chrome} --type=zygote --user-data-dir={}", left.display()),
             ),
         ]
         .concat();
@@ -502,35 +638,41 @@ mod tests {
     #[test]
     fn the_listing_keeps_non_ascii_command_lines_as_they_are() {
         // a process whose command line holds a path with a space and non-ASCII letters, as a profile under a user's
-        // own folder would
+        // own folder would; the process itself (no child of its own) is what is listed and killed
         let marker = "--user-data-dir=/tmp/Çalışma ü ş 中/turbodl-browser-ğ";
         #[cfg(windows)]
         let mut child = {
             use std::os::windows::process::CommandExt;
-            std::process::Command::new("cmd")
-                .raw_arg(format!("/c ping -n 20 127.0.0.1 >nul & rem {marker}"))
-                .stdout(std::process::Stdio::null())
+            Command::new("powershell")
+                .raw_arg(format!(
+                    "-NoProfile -Command \"Start-Sleep -Seconds 20 # {marker}\""
+                ))
+                .stdout(Stdio::null())
                 .spawn()
                 .unwrap()
         };
+        // `; :` keeps the shell from exec'ing `sleep` in its place (bash as sh does), so the marker stays listed
         #[cfg(unix)]
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "sleep 20", "sh", marker])
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 20; :", "sh", marker])
             .spawn()
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut found = None;
-        while found.is_none() && std::time::Instant::now() < deadline {
-            found = parse_listing(&listing().unwrap())
+        while found.is_none() && Instant::now() < deadline {
+            found = parse_listing(&listing(None).unwrap())
                 .into_iter()
                 .find(|p| p.pid == child.id());
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(100));
         }
+        let one = listing(Some(child.id())).map(|l| parse_listing(&l));
         let _ = child.kill();
         let _ = child.wait();
         let found = found.expect("the process is listed");
         assert!(found.command.contains(marker), "{}", found.command);
         assert_eq!(found.ppid, std::process::id());
+        // listed alone too (the check before a kill)
+        assert_eq!(one.unwrap(), [found]);
     }
 
     #[tokio::test]
@@ -539,11 +681,10 @@ mod tests {
         // nothing holds it: passes at once
         gate.passed().await;
         let held = gate.hold();
-        let waited =
-            tokio::time::timeout(std::time::Duration::from_millis(100), gate.passed()).await;
+        let waited = tokio::time::timeout(Duration::from_millis(100), gate.passed()).await;
         assert!(waited.is_err());
         drop(held);
-        tokio::time::timeout(std::time::Duration::from_secs(1), gate.passed())
+        tokio::time::timeout(Duration::from_secs(1), gate.passed())
             .await
             .unwrap();
     }

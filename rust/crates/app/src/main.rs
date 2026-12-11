@@ -113,6 +113,11 @@ fn main() {
     let paths = AppPaths::from_env();
     let data_dir = paths.data_dir.clone();
     install_panic_hook(data_dir.clone(), alert);
+    // no Instagram browser starts until the start sweep has run: the gate closes before anything could start one
+    // (the sweep itself runs once this is the only copy, below)
+    let sweep = turbodl_app::instagram_browser::sweep_at_start(
+        turbodl_app::instagram_browser::profiles_root(&data_dir),
+    );
     let core = match runtime.block_on(AppCore::start(paths, options)) {
         Ok(core) => core,
         Err(StartError::AlreadyRunning) if alert => {
@@ -126,10 +131,8 @@ fn main() {
         Err(err) => fail(alert, &err.to_string(), 1),
     };
     // the only copy runs now: whatever an earlier, killed one left of its Instagram browsers goes (off the UI
-    // thread; it may list processes); no browser starts before it is done
-    runtime.spawn_blocking(turbodl_app::instagram_browser::sweep_at_start(
-        turbodl_app::instagram_browser::profiles_root(&data_dir),
-    ));
+    // thread; it may list processes)
+    runtime.spawn_blocking(sweep);
     // let the extension start TurboDL; debug builds and test runs (TURBODL_USER_DATA) must not
     // touch the real browser registration (TS: packaged, without TURBODL_USER_DATA)
     if REGISTER_NATIVE_HOST && !cfg!(debug_assertions) && !test_run() {

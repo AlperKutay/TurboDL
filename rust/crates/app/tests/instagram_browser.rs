@@ -190,7 +190,7 @@ fn processes_running_from(dir: &Path) -> Vec<String> {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }",
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }",
         ])
         .output();
     #[cfg(unix)]
