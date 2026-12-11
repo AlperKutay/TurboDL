@@ -380,14 +380,28 @@ async fn emits_views_without_cookies_with_live_speed() {
 async fn views_drop_stream_details_and_ytdlp_cookies() {
     let s = setup(0);
     let mut new = input("v.mp4");
-    new.ytdlp =
-        Some(json!({"formatSelector": "b", "audioOnly": false, "cookies": [{"name": "x"}]}));
-    new.stream = Some(json!({"output": "mp4", "tracks": []}));
+    new.ytdlp = Some(
+        serde_json::from_value(json!({
+            "formatSelector": "b", "audioOnly": false, "future": 1,
+            "cookies": [{
+                "domain": ".x.com", "hostOnly": false, "path": "/", "secure": true,
+                "expires": 0.5, "name": "x", "value": "y"
+            }]
+        }))
+        .unwrap(),
+    );
+    new.stream = Some(
+        serde_json::from_value(json!({
+            "origin": {"type": "hls", "url": "u", "variant": null},
+            "output": "mp4", "tracks": []
+        }))
+        .unwrap(),
+    );
     let rec = s.manager.add(new, Mode::Now);
     let view = s.manager.list().remove(0);
     assert_eq!(
-        view.record.ytdlp,
-        Some(json!({"formatSelector": "b", "audioOnly": false}))
+        serde_json::to_value(&view.record.ytdlp).unwrap(),
+        json!({"formatSelector": "b", "audioOnly": false})
     );
     assert_eq!(view.record.stream, None);
     assert_eq!(view.speed, 0.0);
@@ -398,7 +412,7 @@ async fn views_drop_stream_details_and_ytdlp_cookies() {
     assert_eq!(value["eta"], serde_json::Value::Null);
     // the stored record keeps them
     let stored = s.manager.get(&rec.id).unwrap();
-    assert!(stored.ytdlp.unwrap().get("cookies").is_some());
+    assert!(stored.ytdlp.unwrap().cookies.is_some());
     assert!(stored.stream.is_some());
 }
 

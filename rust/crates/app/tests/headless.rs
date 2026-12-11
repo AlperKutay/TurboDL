@@ -329,7 +329,12 @@ async fn video_records_end_with_an_error_without_downloading() {
                 etag: None,
                 last_modified: None,
                 segments: Vec::new(),
-                ytdlp: Some(serde_json::json!({"formatSelector": "best"})),
+                ytdlp: Some(turbodl_core::model::YtdlpOptions {
+                    format_selector: "best".into(),
+                    audio_only: false,
+                    cookies: None,
+                    extra: Default::default(),
+                }),
                 stream: None,
                 via_scheduler: false,
                 created_at: 1,

@@ -16,14 +16,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared, join_all};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tokio::sync::broadcast;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::consts::TEMP_SUFFIX;
 use crate::engine::task::TaskHandle;
 use crate::filename::unique_name;
-use crate::model::{DownloadRecord, DownloadStatus, NewDownload, StateFile};
+use crate::model::{DownloadRecord, DownloadStatus, NewDownload, StateFile, YtdlpOptions};
 use crate::settings::Settings;
 use crate::store::JsonStore;
 
@@ -190,16 +190,14 @@ fn load_records(file: &Path) -> (Vec<DownloadRecord>, io::Result<()>) {
     let saved = if skipped { backup(file) } else { Ok(()) };
     (records, saved)
 }
-
-/// `ytdlp` without the stored browser cookies.
-fn public_ytdlp(ytdlp: &Value) -> Value {
-    let mut out = Map::new();
-    for key in ["formatSelector", "audioOnly"] {
-        if let Some(value) = ytdlp.get(key) {
-            out.insert(key.to_string(), value.clone());
-        }
+/// `ytdlp` without the stored browser cookies (and without fields only a newer build knows).
+fn public_ytdlp(ytdlp: &YtdlpOptions) -> YtdlpOptions {
+    YtdlpOptions {
+        format_selector: ytdlp.format_selector.clone(),
+        audio_only: ytdlp.audio_only,
+        cookies: None,
+        extra: serde_json::Map::new(),
     }
-    Value::Object(out)
 }
 
 /// Resolves once a run ended and `on_task_done` handled it.

@@ -8,6 +8,7 @@ pub mod engine;
 pub mod filename;
 pub mod format;
 pub mod manager;
+pub mod media;
 pub mod model;
 pub mod settings;
 pub mod store;

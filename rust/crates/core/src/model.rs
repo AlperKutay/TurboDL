@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -70,6 +70,213 @@ pub struct Segment {
     pub received: u64,
 }
 
+/// yt-dlp options of a `ytdlp` download.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YtdlpOptions {
+    /// Value passed to `yt-dlp -f`.
+    pub format_selector: String,
+    pub audio_only: bool,
+    /// Browser cookies handed to yt-dlp as a cookie file (login-only videos, hls/dash with cookies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookies: Option<Vec<BrowserCookie>>,
+    /// Fields a newer build wrote; kept so a load/save does not lose them.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Where a stream download gets its addresses; resolved again on every start (YouTube links
+/// expire). The JSON is internally tagged by `type`. A `type` this build does not know (or a
+/// known one whose fields do not fit) is kept as `Other` with the raw JSON, so one odd record
+/// never makes `state.json` unparseable, and it is written back unchanged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "Value", into = "Value")]
+pub enum StreamOrigin {
+    Ytdlp {
+        page_url: String,
+        format_selector: String,
+        cookies: Option<Vec<BrowserCookie>>,
+        extra: Map<String, Value>,
+    },
+    /// `variant`: the chosen quality key, `"audio"` for audio only, `None` for a playlist
+    /// without variants.
+    Hls {
+        url: String,
+        variant: Option<String>,
+        extra: Map<String, Value>,
+    },
+    /// Representation ids; `video: None` = audio only, `audio: None` = the best audio.
+    Dash {
+        url: String,
+        video: Option<String>,
+        audio: Option<String>,
+        extra: Map<String, Value>,
+    },
+    Other(Value),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum KnownOrigin {
+    #[serde(rename_all = "camelCase")]
+    Ytdlp {
+        page_url: String,
+        format_selector: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cookies: Option<Vec<BrowserCookie>>,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
+    Hls {
+        url: String,
+        variant: Option<String>,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
+    Dash {
+        url: String,
+        video: Option<String>,
+        audio: Option<String>,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
+}
+
+impl From<Value> for StreamOrigin {
+    fn from(value: Value) -> Self {
+        match serde_json::from_value::<KnownOrigin>(value.clone()) {
+            Ok(KnownOrigin::Ytdlp {
+                page_url,
+                format_selector,
+                cookies,
+                extra,
+            }) => Self::Ytdlp {
+                page_url,
+                format_selector,
+                cookies,
+                extra,
+            },
+            Ok(KnownOrigin::Hls {
+                url,
+                variant,
+                extra,
+            }) => Self::Hls {
+                url,
+                variant,
+                extra,
+            },
+            Ok(KnownOrigin::Dash {
+                url,
+                video,
+                audio,
+                extra,
+            }) => Self::Dash {
+                url,
+                video,
+                audio,
+                extra,
+            },
+            Err(_) => Self::Other(value),
+        }
+    }
+}
+
+impl From<StreamOrigin> for Value {
+    fn from(origin: StreamOrigin) -> Self {
+        let known = match origin {
+            StreamOrigin::Ytdlp {
+                page_url,
+                format_selector,
+                cookies,
+                extra,
+            } => KnownOrigin::Ytdlp {
+                page_url,
+                format_selector,
+                cookies,
+                extra,
+            },
+            StreamOrigin::Hls {
+                url,
+                variant,
+                extra,
+            } => KnownOrigin::Hls {
+                url,
+                variant,
+                extra,
+            },
+            StreamOrigin::Dash {
+                url,
+                video,
+                audio,
+                extra,
+            } => KnownOrigin::Dash {
+                url,
+                video,
+                audio,
+                extra,
+            },
+            StreamOrigin::Other(value) => return value,
+        };
+        serde_json::to_value(known).expect("a stream origin is plain JSON")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackRole {
+    Video,
+    Audio,
+    Av,
+}
+
+/// Progress of a fragmented track.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FragProgress {
+    pub count: u64,
+    pub init_done: bool,
+    pub done: u64,
+    pub bytes: u64,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamTrackState {
+    /// Format id / representation id / playlist key: a different id means different content.
+    pub id: String,
+    pub role: TrackRole,
+    pub ext: String,
+    pub done: bool,
+    /// A single-file track: the inner HTTP download's record (parts, bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<Box<DownloadRecord>>,
+    /// A fragmented track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frag: Option<FragProgress>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamOutput {
+    Mp4,
+    Mp3,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamInfo {
+    pub origin: StreamOrigin,
+    pub output: StreamOutput,
+    /// Filled on the first start.
+    pub tracks: Vec<StreamTrackState>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadRecord {
@@ -93,12 +300,10 @@ pub struct DownloadRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_modified: Option<String>,
     pub segments: Vec<Segment>,
-    /// yt-dlp options; kept as raw JSON until the video engine is ported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ytdlp: Option<Value>,
-    /// Stream info; kept as raw JSON until the video engine is ported.
+    pub ytdlp: Option<YtdlpOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream: Option<Value>,
+    pub stream: Option<StreamInfo>,
     /// Started by the scheduler (stop time and after-all action).
     pub via_scheduler: bool,
     /// Milliseconds since the Unix epoch.
@@ -121,9 +326,9 @@ pub struct NewDownload {
     pub resumable: bool,
     pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ytdlp: Option<Value>,
+    pub ytdlp: Option<YtdlpOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream: Option<Value>,
+    pub stream: Option<StreamInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,4 +504,128 @@ impl Default for StateFile {
             downloads: Vec::new(),
         }
     }
+}
+
+/// One quality the user can pick for a video page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaFormatOption {
+    pub id: String,
+    pub label: String,
+    pub format_selector: String,
+    pub audio_only: bool,
+    /// Pixel height of a video quality, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum MediaChoice {
+    Item {
+        index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        option: Option<MediaFormatOption>,
+    },
+    Format {
+        option: MediaFormatOption,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionMode {
+    Now,
+    Later,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaDecision {
+    pub dir: String,
+    pub mode: DecisionMode,
+}
+
+/// `{"ok": true, title, options, usedLogin}` or `{"ok": false, "error"}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "RawFormats", into = "RawFormats")]
+pub enum FormatsResult {
+    Ok {
+        title: String,
+        options: Vec<MediaFormatOption>,
+        used_login: bool,
+    },
+    Err {
+        error: String,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawFormats {
+    ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    options: Option<Vec<MediaFormatOption>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    used_login: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl From<RawFormats> for FormatsResult {
+    fn from(raw: RawFormats) -> Self {
+        if raw.ok {
+            Self::Ok {
+                title: raw.title.unwrap_or_default(),
+                options: raw.options.unwrap_or_default(),
+                used_login: raw.used_login.unwrap_or_default(),
+            }
+        } else {
+            Self::Err {
+                error: raw.error.unwrap_or_default(),
+            }
+        }
+    }
+}
+
+impl From<FormatsResult> for RawFormats {
+    fn from(result: FormatsResult) -> Self {
+        match result {
+            FormatsResult::Ok {
+                title,
+                options,
+                used_login,
+            } => RawFormats {
+                ok: true,
+                title: Some(title),
+                options: Some(options),
+                used_login: Some(used_login),
+                error: None,
+            },
+            FormatsResult::Err { error } => RawFormats {
+                ok: false,
+                title: None,
+                options: None,
+                used_login: None,
+                error: Some(error),
+            },
+        }
+    }
+}
+
+/// A video page waiting for the user's quality choice.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingMedia {
+    pub pending_id: String,
+    pub page_url: String,
+    pub title: String,
+    pub items: Vec<MediaItem>,
+    pub headers: BTreeMap<String, String>,
+    pub default_dir: String,
+    /// The browser's cookies for `page_url`.
+    pub cookie_jar: Vec<BrowserCookie>,
+    /// Set once yt-dlp needed the browser session for this page.
+    pub use_login: bool,
 }
