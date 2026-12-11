@@ -424,6 +424,143 @@ async fn downloads_a_pages_chosen_quality_with_turbodls_engine_and_ytdlp_only_fo
     server.close().await;
 }
 
+/// The page's cookies (the request's `cookies`) are for the page itself: yt-dlp never gets them,
+/// not when it lists qualities, not in the login retry, not when a download resolves its
+/// addresses, and not when it downloads a captured stream itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pages_cookies_never_reach_ytdlp() {
+    let server = TestServer::start().await;
+    let video = random_bytes(64 * 1024, 3);
+    server.set_file("/yt/v.mp4", FileSpec::new(video.clone()));
+    let info = json!({
+        "title": "Local Video",
+        "formats": [{ "height": 240, "vcodec": "avc1" }],
+        "requested_formats": [
+            { "format_id": "v1", "protocol": "https", "url": server.url("/yt/v.mp4"), "ext": "mp4",
+              "vcodec": "avc1", "acodec": "mp4a", "filesize": video.len() }
+        ]
+    });
+    server.set_file(
+        "/yt/page.info.json",
+        FileSpec::new(info.to_string().into_bytes()),
+    );
+    let mut f = Fixture::start().await;
+    let with_cookies = |req: MediaRequest| MediaRequest {
+        cookies: Some("page=1".into()),
+        ..req
+    };
+
+    // the login retry
+    let id = f
+        .media(with_cookies(page(
+            "https://video.example/login",
+            Some(login_jar("ok")),
+        )))
+        .await;
+    assert!(matches!(
+        f.core.probe_media_formats(&id).await,
+        FormatsResult::Ok {
+            used_login: true,
+            ..
+        }
+    ));
+    f.core.cancel_pending(&id);
+
+    // the qualities, then the download resolving its addresses
+    let id = f
+        .media(with_cookies(page(&server.url("/yt/page"), None)))
+        .await;
+    let FormatsResult::Ok { options, .. } = f.core.probe_media_formats(&id).await else {
+        panic!("no qualities");
+    };
+    f.core
+        .confirm_media(
+            &id,
+            MediaChoice::Format {
+                option: options[0].clone(),
+            },
+            decision(&f.dir("v"), DecisionMode::Now),
+        )
+        .await
+        .unwrap();
+    f.wait_completed().await;
+
+    // a captured stream without a quality, downloaded by yt-dlp
+    let id = f
+        .media(with_cookies(MediaRequest {
+            title: "Captured".into(),
+            items: vec![MediaItem {
+                url: "https://video.example/stream.m3u8".into(),
+                kind: MediaKind::Hls,
+                content_type: None,
+                size: None,
+                cookies: None,
+            }],
+            ..page("https://video.example/w", None)
+        }))
+        .await;
+    f.core
+        .confirm_media(
+            &id,
+            MediaChoice::Item {
+                index: 0,
+                option: None,
+            },
+            decision(&f.dir("c"), DecisionMode::Later),
+        )
+        .await
+        .unwrap();
+    let captured = f
+        .core
+        .snapshot()
+        .downloads
+        .into_iter()
+        .find(|d| d.record.filename == "Captured.mp4")
+        .unwrap()
+        .record
+        .id;
+    f.core.resume(vec![captured.clone()]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let snapshot = f.core.snapshot();
+        let record = &snapshot
+            .downloads
+            .iter()
+            .find(|d| d.record.id == captured)
+            .unwrap()
+            .record;
+        if record.status == DownloadStatus::Completed {
+            break;
+        }
+        assert!(
+            record.status != DownloadStatus::Error && Instant::now() < deadline,
+            "{:?}: {:?}",
+            record.status,
+            record.error
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let runs = f.runs();
+    // login (2), qualities, the download's addresses, the captured stream
+    assert!(runs.len() >= 5, "{runs:?}");
+    for arg in runs.iter().flatten() {
+        assert!(!arg.contains("page=1"), "the page's cookies in {runs:?}");
+        assert!(
+            !arg.to_ascii_lowercase().starts_with("cookie:"),
+            "a Cookie header in {runs:?}"
+        );
+    }
+    let last = runs.last().unwrap();
+    assert_eq!(
+        last.last().map(String::as_str),
+        Some("https://video.example/stream.m3u8")
+    );
+    assert_eq!(cookie_file(last), None, "no cookies came with the item");
+    f.core.shutdown().await.unwrap();
+    server.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn downloads_the_chosen_quality_of_a_captured_hls_item_itself() {
     let server = TestServer::start().await;
