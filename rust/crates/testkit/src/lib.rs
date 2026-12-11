@@ -62,6 +62,8 @@ pub struct FileSpec {
     pub refuse_extra_connections: Option<(usize, u16)>,
     /// More response headers (`Set-Cookie`, say), each added as it is.
     pub headers: Vec<(String, String)>,
+    /// Wait this long before answering at all.
+    pub delay: Option<Duration>,
 }
 
 impl FileSpec {
@@ -84,6 +86,7 @@ impl FileSpec {
             omit_length: false,
             refuse_extra_connections: None,
             headers: Vec::new(),
+            delay: None,
         }
     }
 }
@@ -419,6 +422,9 @@ async fn handle(
         return plain(404);
     };
     let spec = &entry.spec;
+    if let Some(delay) = spec.delay {
+        tokio::time::sleep(delay).await;
+    }
     if let Some(target) = &spec.redirect_to {
         let mut res = plain(302);
         set_header(&mut res, header::LOCATION, target);
