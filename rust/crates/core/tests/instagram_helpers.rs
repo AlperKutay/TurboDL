@@ -414,6 +414,10 @@ async fn paces_on_tokios_clock_and_stops_waiting_when_cancelled() {
     let before = tokio::time::Instant::now();
     p.pace(Some(&token)).await;
     assert_eq!(before.elapsed().as_millis(), 0);
+    // the cancelled pace still took its slot (4.5 s): the next one waits behind it, 3 s from now instead of 1.5 s
+    let again = tokio::time::Instant::now();
+    p.pace(None).await;
+    assert_eq!(again.elapsed().as_millis(), 3000);
 }
 
 #[test]

@@ -68,7 +68,10 @@ fn write(value: &Json, out: &mut String) {
 
 /// A canonical array index (`0`, `7`, `4294967294`; not `01`, not `4294967295`).
 fn array_index(key: &str) -> Option<u32> {
-    if key.is_empty() || key.len() > 10 || (key.len() > 1 && key.starts_with('0')) {
+    if !key.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || key.len() > 10
+        || (key.len() > 1 && key.starts_with('0'))
+    {
         return None;
     }
     key.parse::<u32>().ok().filter(|n| *n != u32::MAX)

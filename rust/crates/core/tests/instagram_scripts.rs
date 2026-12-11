@@ -527,3 +527,13 @@ fn reads_and_writes_json_as_javascript_does() {
     assert_eq!(stringify(&Json::Number(f64::NAN)), "null");
     assert_eq!(stringify(&Json::Array(vec![])), "[]");
 }
+
+#[test]
+fn lists_only_canonical_digit_keys_first() {
+    // "+7", "01", " 7" and "-1" are plain string keys in JavaScript, kept where they were written
+    let value = parse(r#"{"+7":1,"01":2,"b":3," 7":4,"-1":5,"7":6,"3":7}"#).unwrap();
+    assert_eq!(
+        stringify(&value),
+        r#"{"3":7,"7":6,"+7":1,"01":2,"b":3," 7":4,"-1":5}"#
+    );
+}
