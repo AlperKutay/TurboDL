@@ -2,7 +2,10 @@
 //!
 //! A random 256-bit key lives in the OS keyring (Windows Credential Manager, macOS Keychain, Linux Secret Service);
 //! the session file is sealed with AES-256-GCM under it, a fresh random nonce per write: `nonce (12) || ciphertext+tag`.
-//! No keyring (or it can't be read) means `available() == false`: the session is then memory-only.
+//! No keyring (or it can't be reached) means `available() == false`: the session is then memory-only.
+//!
+//! Only `encrypt` (a sign-in saving the session) ever creates the key. Reading (`available`, `decrypt`) never writes
+//! to the keyring: a missing or unreadable key just makes the stored session unreadable.
 
 use std::io;
 use std::sync::Mutex;
@@ -18,6 +21,14 @@ pub const SESSION_KEY_ACCOUNT: &str = "instagram-session-key";
 
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
+
+/// Every keyring call of the process goes through this lock: Windows Credential Manager loses updates when several
+/// threads write at once.
+static STORE: Mutex<()> = Mutex::new(());
+
+fn store_lock() -> std::sync::MutexGuard<'static, ()> {
+    STORE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn seal(key: &[u8; KEY_LEN], plain: &[u8]) -> io::Result<Vec<u8>> {
     let cipher = Aes256Gcm::new_from_slice(key).map_err(io::Error::other)?;
@@ -47,11 +58,14 @@ fn open(key: &[u8; KEY_LEN], sealed: &[u8]) -> io::Result<Vec<u8>> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "wrong key or damaged data"))
 }
 
-/// AES-256-GCM under a key kept in the OS keyring. The key is created on first use and cached afterwards.
+fn keyring_error(err: keyring::Error) -> io::Error {
+    io::Error::other(format!("the system keyring failed: {err}"))
+}
+
+/// AES-256-GCM under a key kept in the OS keyring.
 pub struct KeyringCrypt {
     service: String,
     account: String,
-    key: Mutex<Option<[u8; KEY_LEN]>>,
 }
 
 impl KeyringCrypt {
@@ -63,45 +77,55 @@ impl KeyringCrypt {
         Self {
             service: service.into(),
             account: account.into(),
-            key: Mutex::new(None),
         }
     }
 
-    /// The key, read from the keyring or created there; `None` when the keyring can't be used.
-    fn key(&self) -> Option<[u8; KEY_LEN]> {
-        let mut cached = self.key.lock().unwrap_or_else(|e| e.into_inner());
-        if cached.is_none() {
-            *cached = self.read_or_create();
-        }
-        *cached
+    fn entry(&self) -> io::Result<keyring::Entry> {
+        keyring::Entry::new(&self.service, &self.account).map_err(keyring_error)
     }
 
-    fn read_or_create(&self) -> Option<[u8; KEY_LEN]> {
-        let entry = keyring::Entry::new(&self.service, &self.account).ok()?;
-        match entry.get_secret() {
-            Ok(secret) => {
-                if let Ok(key) = <[u8; KEY_LEN]>::try_from(secret.as_slice()) {
-                    return Some(key);
-                }
-                // an entry that is not a key (damaged): replace it, the session sealed under it is unreadable anyway
-            }
-            Err(keyring::Error::NoEntry) => {}
-            // locked, denied or no service: don't touch it, there is no key to use
-            Err(_) => return None,
+    /// The stored key, read only: `NotFound` when there is none, `InvalidData` when the entry is not a key.
+    /// Call with the store lock held.
+    fn read_key(&self) -> io::Result<[u8; KEY_LEN]> {
+        match self.entry()?.get_secret() {
+            Ok(secret) => <[u8; KEY_LEN]>::try_from(secret.as_slice()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "the stored key is damaged")
+            }),
+            Err(keyring::Error::NoEntry) => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no session key in the system keyring",
+            )),
+            Err(err) => Err(keyring_error(err)),
+        }
+    }
+
+    /// The key for sealing: the stored one, or a new one when there is none (or the entry is damaged, so nothing
+    /// sealed under it could be read anyway). A keyring that can't be read is an error: its key is never replaced.
+    fn key_for_writing(&self) -> io::Result<[u8; KEY_LEN]> {
+        let _lock = store_lock();
+        match self.read_key() {
+            Ok(key) => return Ok(key),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) => {}
+            Err(err) => return Err(err),
         }
         let mut key = [0u8; KEY_LEN];
-        getrandom::fill(&mut key).ok()?;
-        entry.set_secret(&key).ok()?;
-        Some(key)
+        getrandom::fill(&mut key).map_err(io::Error::other)?;
+        self.entry()?.set_secret(&key).map_err(keyring_error)?;
+        Ok(key)
     }
 
-    /// Removes the key from the keyring and from memory; a missing entry is fine. Sign-out does this (through
-    /// `Crypt::forget`) so a session file that could not be deleted can never be read again; the next sign-in makes a
-    /// new key.
-    pub fn forget_key(&self) {
-        *self.key.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if let Ok(entry) = keyring::Entry::new(&self.service, &self.account) {
-            let _ = entry.delete_credential();
+    /// Removes the key from the keyring; a missing entry is fine, any other failure is returned. Sign-out does this
+    /// (through `Crypt::forget`) so a session file that could not be deleted can never be read again; the next
+    /// sign-in makes a new key.
+    pub fn forget_key(&self) -> io::Result<()> {
+        let _lock = store_lock();
+        match self.entry()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(keyring_error(err)),
         }
     }
 }
@@ -113,26 +137,29 @@ impl Default for KeyringCrypt {
 }
 
 impl Crypt for KeyringCrypt {
+    /// Whether the keyring can be reached; writes nothing.
     fn available(&self) -> bool {
-        self.key().is_some()
+        let _lock = store_lock();
+        let Ok(entry) = self.entry() else {
+            return false;
+        };
+        matches!(entry.get_secret(), Ok(_) | Err(keyring::Error::NoEntry))
     }
 
     fn encrypt(&self, plain: &[u8]) -> io::Result<Vec<u8>> {
-        let key = self
-            .key()
-            .ok_or_else(|| io::Error::other("the system keyring is not available"))?;
-        seal(&key, plain)
+        seal(&self.key_for_writing()?, plain)
     }
 
     fn decrypt(&self, sealed: &[u8]) -> io::Result<Vec<u8>> {
-        let key = self
-            .key()
-            .ok_or_else(|| io::Error::other("the system keyring is not available"))?;
+        let key = {
+            let _lock = store_lock();
+            self.read_key()?
+        };
         open(&key, sealed)
     }
 
-    fn forget(&self) {
-        self.forget_key();
+    fn forget(&self) -> io::Result<()> {
+        self.forget_key()
     }
 }
 
@@ -164,107 +191,129 @@ mod tests {
         assert!(open(&key, b"not ours, but long enough to have a nonce").is_err());
     }
 
+    /// Real Windows Credential Manager entries: three tests, one entry each, one at a time, always cleaned up.
     #[cfg(windows)]
     mod real_keyring {
         use super::*;
-        use std::sync::Arc;
+        use std::sync::{Arc, MutexGuard};
+        use std::time::Duration;
         use turbodl_core::instagram::session::InstagramSession;
         use turbodl_core::model::BrowserCookie;
 
-        /// Deletes the throwaway entry even when the test fails.
-        struct Cleanup(KeyringCrypt);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                self.0.forget_key();
+        /// Serialises the tests that touch the real store.
+        static REAL_STORE_TESTS: Mutex<()> = Mutex::new(());
+
+        /// A throwaway entry. Fields drop in order: the entry is deleted (and checked gone) before the lock is let go.
+        struct TestEntry {
+            crypt: KeyringCrypt,
+            _serial: MutexGuard<'static, ()>,
+        }
+
+        impl TestEntry {
+            fn new() -> Self {
+                let serial = REAL_STORE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+                let account = format!("{SESSION_KEY_ACCOUNT}-test-{}", uuid::Uuid::new_v4());
+                assert_ne!(account, SESSION_KEY_ACCOUNT);
+                Self {
+                    crypt: KeyringCrypt::with_entry(KEYRING_SERVICE, &account),
+                    _serial: serial,
+                }
+            }
+
+            fn another(&self) -> KeyringCrypt {
+                KeyringCrypt::with_entry(KEYRING_SERVICE, &self.crypt.account)
+            }
+
+            fn is_gone(&self) -> bool {
+                let _lock = store_lock();
+                matches!(
+                    self.crypt.entry().unwrap().get_secret(),
+                    Err(keyring::Error::NoEntry)
+                )
             }
         }
 
-        fn test_crypt() -> Cleanup {
-            let account = format!("{SESSION_KEY_ACCOUNT}-test-{}", uuid::Uuid::new_v4());
-            assert_ne!(account, SESSION_KEY_ACCOUNT);
-            Cleanup(KeyringCrypt::with_entry(KEYRING_SERVICE, &account))
+        impl Drop for TestEntry {
+            fn drop(&mut self) {
+                let _ = self.crypt.forget_key();
+                for _ in 0..20 {
+                    if self.is_gone() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                    let _ = self.crypt.forget_key();
+                }
+                eprintln!("test keyring entry {} was not removed", self.crypt.account);
+                assert!(
+                    std::thread::panicking(),
+                    "test keyring entry was not removed"
+                );
+            }
+        }
+
+        fn session_cookie() -> BrowserCookie {
+            BrowserCookie {
+                domain: ".instagram.com".into(),
+                host_only: false,
+                path: "/".into(),
+                secure: true,
+                expires: 0.0,
+                name: "sessionid".into(),
+                value: "v".into(),
+                http_only: None,
+                same_site: None,
+            }
         }
 
         #[test]
         fn a_real_credential_manager_entry_keeps_a_session_across_instances() {
-            let first = test_crypt();
-            assert!(
-                first.0.available(),
-                "Windows Credential Manager should be usable"
-            );
-            let sealed = first.0.encrypt(b"cookies").unwrap();
+            let entry = TestEntry::new();
+            let sealed = entry.crypt.encrypt(b"cookies").unwrap();
             // a second instance on the same entry reads the same key from the store
-            let second = Cleanup(KeyringCrypt::with_entry(KEYRING_SERVICE, &first.0.account));
-            assert_eq!(second.0.decrypt(&sealed).unwrap(), b"cookies");
-            // second's drop deletes the entry; first's drop then finds nothing, which is fine
+            assert_eq!(entry.another().decrypt(&sealed).unwrap(), b"cookies");
         }
 
         #[test]
-        fn a_lost_key_reads_the_stored_session_as_signed_out() {
+        fn reading_never_creates_a_key() {
+            let entry = TestEntry::new();
+            assert!(entry.crypt.available());
+            assert!(entry.is_gone());
+            let err = entry.crypt.decrypt(&[0u8; 40]).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+            assert!(entry.is_gone());
+            // a signed-out start (load) writes nothing either
             let dir = tempfile::tempdir().unwrap();
             let file = dir.path().join("instagram-session.bin");
-            let crypt = test_crypt();
-            let account = crypt.0.account.clone();
-            let cookie = BrowserCookie {
-                domain: ".instagram.com".into(),
-                host_only: false,
-                path: "/".into(),
-                secure: true,
-                expires: 0.0,
-                name: "sessionid".into(),
-                value: "v".into(),
-                http_only: None,
-                same_site: None,
-            };
-            let mut s = InstagramSession::new(
-                file.clone(),
-                Arc::new(KeyringCrypt::with_entry(KEYRING_SERVICE, &account)),
-            );
-            assert!(s.take(&[cookie]).unwrap());
-            assert!(file.exists());
+            std::fs::write(&file, b"whatever").unwrap();
+            let mut s = InstagramSession::new(file, Arc::new(entry.another()));
+            s.load();
+            assert!(!s.signed_in());
+            assert!(entry.is_gone());
+        }
+
+        #[test]
+        fn a_lost_key_reads_the_session_as_signed_out_and_sign_out_removes_the_key() {
+            let entry = TestEntry::new();
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("instagram-session.bin");
+            let mut s = InstagramSession::new(file.clone(), Arc::new(entry.another()));
+            assert!(s.take(&[session_cookie()]).unwrap());
             // control: with the key in place a new instance reads the session
-            let mut control = InstagramSession::new(
-                file.clone(),
-                Arc::new(KeyringCrypt::with_entry(KEYRING_SERVICE, &account)),
-            );
+            let mut control = InstagramSession::new(file.clone(), Arc::new(entry.another()));
             control.load();
             assert!(control.signed_in());
-            // the key goes missing: a new one is made, the old file no longer opens
-            crypt.0.forget_key();
-            let mut again = InstagramSession::new(
-                file,
-                Arc::new(KeyringCrypt::with_entry(KEYRING_SERVICE, &account)),
-            );
+            // the key goes missing: the old file no longer opens, and nothing makes a new key
+            entry.crypt.forget_key().unwrap();
+            let mut again = InstagramSession::new(file.clone(), Arc::new(entry.another()));
             again.load();
             assert!(!again.signed_in());
-            // `crypt`'s guard removes the entry `again` recreated
-        }
-
-        #[test]
-        fn sign_out_removes_the_key_from_the_credential_manager() {
-            let dir = tempfile::tempdir().unwrap();
-            let file = dir.path().join("instagram-session.bin");
-            let crypt = test_crypt();
-            let account = crypt.0.account.clone();
-            let mut s = InstagramSession::new(
-                file,
-                Arc::new(KeyringCrypt::with_entry(KEYRING_SERVICE, &account)),
-            );
-            s.take(&[BrowserCookie {
-                domain: ".instagram.com".into(),
-                host_only: false,
-                path: "/".into(),
-                secure: true,
-                expires: 0.0,
-                name: "sessionid".into(),
-                value: "v".into(),
-                http_only: None,
-                same_site: None,
-            }])
-            .unwrap();
-            s.clear().unwrap();
-            let entry = keyring::Entry::new(KEYRING_SERVICE, &account).unwrap();
-            assert!(matches!(entry.get_secret(), Err(keyring::Error::NoEntry)));
+            assert!(entry.is_gone());
+            // a new sign-in makes a new key; sign-out destroys it with the file
+            assert!(again.take(&[session_cookie()]).unwrap());
+            assert!(!entry.is_gone());
+            again.clear().unwrap();
+            assert!(entry.is_gone());
+            assert!(!file.exists());
         }
     }
 }
