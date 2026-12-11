@@ -4,7 +4,7 @@
 //!
 //! yt-dlp and Deno are fetched into `TURBODL_TOOLS` (default: a folder in the temp directory, kept
 //! between runs). ffmpeg comes from `TURBODL_FFMPEG`, else from next to the test binary or the
-//! checkout's dev copies (`ffmpeg_path`).
+//! dev copies found walking up from it (`ffmpeg_path_within`; a worktree finds the main checkout's).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,7 +18,7 @@ use turbodl_core::media::resolve::{
     Resolver, ResolverDeps, StreamKind, create_resolver, stream_options,
 };
 use turbodl_core::media::stream_task::{StreamTask, StreamTaskOptions};
-use turbodl_core::media::tools::{ToolManager, ToolOptions, ffmpeg_path};
+use turbodl_core::media::tools::{ToolManager, ToolOptions, ffmpeg_path_within};
 use turbodl_core::media::ytdlp::{format_options_from_info, height_selector};
 use turbodl_core::media::ytdlp_process::{MediaInfoOptions, fetch_media_info};
 use turbodl_core::model::{DownloadRecord, DownloadStatus, MediaFormatOption};
@@ -32,7 +32,7 @@ fn ffmpeg() -> PathBuf {
         return PathBuf::from(path);
     }
     let exe = std::env::current_exe().unwrap();
-    ffmpeg_path(exe.parent().unwrap()).expect("no ffmpeg: set TURBODL_FFMPEG")
+    ffmpeg_path_within(exe.parent().unwrap(), None).expect("no ffmpeg: set TURBODL_FFMPEG")
 }
 
 fn tools() -> ToolManager {

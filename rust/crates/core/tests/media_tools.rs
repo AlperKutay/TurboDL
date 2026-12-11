@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime};
 
 use turbodl_core::engine::http::HttpClient;
 use turbodl_core::media::tools::{
-    ToolManager, ToolOptions, deno_asset_name, extract_zip, ffmpeg_path_within, ytdlp_asset_name,
+    ToolManager, ToolOptions, deno_asset_name, extract_zip, ffmpeg_path, ffmpeg_path_within,
+    ytdlp_asset_name,
 };
 use turbodl_testkit::{FileSpec, TestServer};
 
@@ -293,6 +294,59 @@ fn ffmpeg_walk_stops_at_the_given_root() {
         ffmpeg_path_within(&exe_dir, Some(&dir.path().join("a/b"))),
         None
     );
+}
+
+/// `<tmp>/outer/node_modules/...` (outside the checkout), `<tmp>/outer/checkout` holding
+/// `pnpm-workspace.yaml`, and the executable in `checkout/rust/target/debug`.
+fn checkout_layout(dir: &Path) -> (PathBuf, PathBuf) {
+    let checkout = dir.join("outer/checkout");
+    touch(&checkout.join("pnpm-workspace.yaml"));
+    let exe_dir = checkout.join("rust/target/debug");
+    fs::create_dir_all(&exe_dir).unwrap();
+    touch(
+        &dir.join("outer/node_modules/ffmpeg-static")
+            .join(exe_name()),
+    );
+    (checkout, exe_dir)
+}
+
+#[test]
+fn release_builds_only_use_the_ffmpeg_next_to_the_executable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (checkout, exe_dir) = checkout_layout(dir.path());
+    touch(&checkout.join("node_modules/ffmpeg-static").join(exe_name()));
+    assert_eq!(ffmpeg_path(&exe_dir, false), None);
+    touch(&exe_dir.join(exe_name()));
+    assert_eq!(ffmpeg_path(&exe_dir, false), Some(exe_dir.join(exe_name())));
+}
+
+#[test]
+fn dev_builds_walk_up_to_the_checkout_root_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (checkout, exe_dir) = checkout_layout(dir.path());
+    // the copy above the checkout is never taken
+    assert_eq!(ffmpeg_path(&exe_dir, true), None);
+    let dev = checkout
+        .join("apps/desktop/node_modules/ffmpeg-static")
+        .join(exe_name());
+    touch(&dev);
+    assert_eq!(ffmpeg_path(&exe_dir, true), Some(dev));
+    // the bundled one still wins
+    touch(&exe_dir.join(exe_name()));
+    assert_eq!(ffmpeg_path(&exe_dir, true), Some(exe_dir.join(exe_name())));
+}
+
+#[test]
+fn dev_builds_outside_a_checkout_do_not_walk_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe_dir = dir.path().join("a/b");
+    fs::create_dir_all(&exe_dir).unwrap();
+    touch(
+        &dir.path()
+            .join("a/node_modules/ffmpeg-static")
+            .join(exe_name()),
+    );
+    assert_eq!(ffmpeg_path(&exe_dir, true), None);
 }
 
 #[cfg(target_os = "linux")]

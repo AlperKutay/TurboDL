@@ -359,20 +359,34 @@ async fn run_ytdlp_update(ytdlp: &Path) {
     }
 }
 
-/// The ffmpeg TurboDL should use: the one next to the executable (packaged app), else the dev
-/// copies found by walking up from it: Linux's `build/ffmpeg-linux/ffmpeg` (BtbN build, fetched by
-/// `scripts/fetch-ffmpeg-linux.mjs`), then `node_modules/ffmpeg-static/ffmpeg[.exe]`.
-pub fn ffmpeg_path(exe_dir: &Path) -> Option<PathBuf> {
-    ffmpeg_path_within(exe_dir, None)
-}
-
-/// `ffmpeg_path` whose walk up stops at `root` (inclusive) instead of the filesystem root.
-pub fn ffmpeg_path_within(exe_dir: &Path, root: Option<&Path>) -> Option<PathBuf> {
-    let name = if cfg!(windows) {
+fn ffmpeg_name() -> &'static str {
+    if cfg!(windows) {
         "ffmpeg.exe"
     } else {
         "ffmpeg"
-    };
+    }
+}
+
+/// The ffmpeg TurboDL should use: the one next to the executable. Only when `allow_dev` (a debug
+/// build; the TS uses dev locations only when not packaged) and the executable sits in a checkout
+/// (a folder up from it holds `pnpm-workspace.yaml`), the dev copies found walking up to that
+/// folder: see `ffmpeg_path_within`.
+pub fn ffmpeg_path(exe_dir: &Path, allow_dev: bool) -> Option<PathBuf> {
+    let checkout = exe_dir
+        .ancestors()
+        .find(|dir| dir.join("pnpm-workspace.yaml").is_file());
+    match checkout {
+        Some(root) if allow_dev => ffmpeg_path_within(exe_dir, Some(root)),
+        _ => Some(exe_dir.join(ffmpeg_name())).filter(|bundled| bundled.is_file()),
+    }
+}
+
+/// The ffmpeg next to the executable, else the dev copies found by walking up from it, up to
+/// `root` (inclusive; `None`: the filesystem root): Linux's `build/ffmpeg-linux/ffmpeg` (BtbN
+/// build, fetched by `scripts/fetch-ffmpeg-linux.mjs`), then
+/// `node_modules/ffmpeg-static/ffmpeg[.exe]`.
+pub fn ffmpeg_path_within(exe_dir: &Path, root: Option<&Path>) -> Option<PathBuf> {
+    let name = ffmpeg_name();
     let bundled = exe_dir.join(name);
     if bundled.is_file() {
         return Some(bundled);
