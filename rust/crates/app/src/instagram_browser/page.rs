@@ -202,15 +202,18 @@ impl CdpPage {
 
     async fn open(&self, url: &str) -> Result<(), String> {
         let executable = self.shared.executable()?;
-        let chrome = launch(&Launch {
-            executable: &executable,
-            headless: true,
-            window: WINDOW,
-            app: None,
-            cache: false,
-            profiles: &self.shared.profiles,
-        })
-        .await?;
+        // every early way out below drops the browser (kill, wait, remove its profile: up to 15 s) off this thread
+        let chrome = OffThread::new(
+            launch(&Launch {
+                executable: &executable,
+                headless: true,
+                window: WINDOW,
+                app: None,
+                cache: false,
+                profiles: &self.shared.profiles,
+            })
+            .await?,
+        );
         // closed while the browser started: no page is made at all
         if self.inner().closed.load(Ordering::SeqCst) {
             return Ok(());
@@ -292,7 +295,7 @@ impl CdpPage {
             *live = Some(Live {
                 page: page.clone(),
                 tasks,
-                chrome,
+                chrome: chrome.take(),
             });
         }
         // a redirect (to the sign-in page, say) or a blocked address fails the first navigation; the page that
@@ -341,12 +344,43 @@ impl Drop for CdpPage {
     fn drop(&mut self) {
         self.inner().closed.store(true, Ordering::SeqCst);
         let live = lock(&self.inner().live).take();
-        let Some(live) = live else { return };
+        if let Some(live) = live {
+            drop(OffThread::new(live));
+        }
+    }
+}
+
+/// Holds what is slow to drop (a browser to kill and wait for, its profile to remove) and drops it on a blocking
+/// thread when a runtime is around, never on a runtime's worker; outside a runtime it drops where it is. `take`
+/// hands it back to be kept.
+struct OffThread<T: Send + 'static>(Option<T>);
+
+impl<T: Send + 'static> OffThread<T> {
+    fn new(value: T) -> Self {
+        Self(Some(value))
+    }
+
+    fn take(mut self) -> T {
+        self.0.take().expect("taken once")
+    }
+}
+
+impl<T: Send + 'static> std::ops::Deref for OffThread<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0.as_ref().expect("not taken")
+    }
+}
+
+impl<T: Send + 'static> Drop for OffThread<T> {
+    fn drop(&mut self) {
+        let Some(value) = self.0.take() else { return };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn_blocking(move || drop(live));
+                runtime.spawn_blocking(move || drop(value));
             }
-            Err(_) => drop(live),
+            Err(_) => drop(value),
         }
     }
 }
@@ -951,6 +985,40 @@ impl ProfileDriver for CdpPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Says on which thread it was dropped.
+    struct Probe(std::sync::mpsc::Sender<std::thread::ThreadId>);
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let _ = self.0.send(std::thread::current().id());
+        }
+    }
+
+    #[test]
+    fn a_slow_drop_leaves_the_runtimes_threads_alone() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        // outside a runtime: dropped where it is
+        drop(OffThread::new(Probe(tx.clone())));
+        assert_eq!(rx.recv().unwrap(), std::thread::current().id());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let worker = runtime.block_on(async {
+            drop(OffThread::new(Probe(tx.clone())));
+            std::thread::current().id()
+        });
+        let dropped_on = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_ne!(dropped_on, worker);
+        // taken out, it is the caller's to drop
+        let kept = runtime.block_on(async {
+            let probe = OffThread::new(Probe(tx)).take();
+            drop(probe);
+            std::thread::current().id()
+        });
+        assert_eq!(rx.recv().unwrap(), kept);
+    }
 
     #[test]
     fn lengths_count_as_javascript_counts_them() {
