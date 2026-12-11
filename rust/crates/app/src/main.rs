@@ -114,7 +114,8 @@ fn main() {
     let data_dir = paths.data_dir.clone();
     install_panic_hook(data_dir.clone(), alert);
     // no Instagram browser starts until the start sweep has run: the gate closes before anything could start one
-    // (the sweep itself runs once this is the only copy, below)
+    // (the sweep itself runs once this is the only copy, below). Nothing awaited inside `AppCore::start` may reach a
+    // browser launch (`instagram_browser::launch`): it would wait for a gate that opens only after start returns.
     let sweep = turbodl_app::instagram_browser::sweep_at_start(
         turbodl_app::instagram_browser::profiles_root(&data_dir),
     );

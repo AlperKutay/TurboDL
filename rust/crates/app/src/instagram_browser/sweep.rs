@@ -110,12 +110,12 @@ fn listing(pid: Option<u32>) -> Option<String> {
                         ps(&["-ww", "-o", "pid=,ppid=,args=", "-p", &pid]),
                         LIST_TIMEOUT,
                     )?,
-                    output_within(ps(&["-o", "pid=,comm=", "-p", &pid]), LIST_TIMEOUT)?,
+                    output_within(ps(&["-ww", "-o", "pid=,comm=", "-p", &pid]), LIST_TIMEOUT)?,
                 )
             }
             None => (
                 output_within(ps(&["-ww", "-eo", "pid=,ppid=,args="]), LIST_TIMEOUT)?,
-                output_within(ps(&["-eo", "pid=,comm="]), LIST_TIMEOUT)?,
+                output_within(ps(&["-ww", "-eo", "pid=,comm="]), LIST_TIMEOUT)?,
             ),
         };
         Some(join_ps(&args, &comm))
@@ -305,17 +305,25 @@ pub fn sweep_profiles(root: &Path) -> usize {
     sweep_with(root, &listing)
 }
 
+/// Every process, or `None` when `list` gives no listing or one that lacks this very process (cut short or
+/// garbled: it can't be trusted to show every browser either).
+fn every_process(list: &dyn Fn(Option<u32>) -> Option<String>) -> Option<Vec<Process>> {
+    let processes = parse_listing(&list(None)?);
+    let me = std::process::id();
+    processes.iter().any(|p| p.pid == me).then_some(processes)
+}
+
 /// `sweep_profiles` with `list` listing the processes (every one, or only the given pid).
 fn sweep_with(root: &Path, list: &dyn Fn(Option<u32>) -> Option<String>) -> usize {
     let stale = profile_folders(root);
     if stale.is_empty() {
         return 0;
     }
-    let Some(text) = list(None) else {
+    let Some(processes) = every_process(list) else {
         return 0;
     };
     #[allow(unused_mut)]
-    let mut processes = parse_listing(&text);
+    let mut processes = processes;
     #[cfg(unix)]
     {
         let orphans = orphans(&processes, &stale, std::process::id());
@@ -324,8 +332,10 @@ fn sweep_with(root: &Path, list: &dyn Fn(Option<u32>) -> Option<String>) -> usiz
         }
         if !orphans.is_empty() {
             std::thread::sleep(Duration::from_millis(500));
-            let Some(text) = list(None) else { return 0 };
-            processes = parse_listing(&text);
+            let Some(again) = every_process(list) else {
+                return 0;
+            };
+            processes = again;
         }
     }
     let busy = in_use(&processes, &stale);
@@ -423,6 +433,26 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_without_this_process_counts_as_none() {
+        let root = tempfile::tempdir().unwrap();
+        let left = root.path().join("turbodl-browser-aaa");
+        std::fs::create_dir_all(left.join("Default")).unwrap();
+        // cut short: other processes, but not this one
+        let cut = |_: Option<u32>| Some("1 0 init\t/sbin/init\n2 1 bash\tbash\n".to_string());
+        assert_eq!(sweep_with(root.path(), &cut), 0);
+        assert!(left.join("Default").is_dir());
+        // whole: this process is there, and no browser runs from the folder
+        let me = std::process::id();
+        let whole = move |_: Option<u32>| {
+            Some(format!(
+                "1 0 init\t/sbin/init\n{me} 1 turbodl-app\tturbodl-app\n"
+            ))
+        };
+        assert_eq!(sweep_with(root.path(), &whole), 1);
+        assert!(!left.exists());
+    }
+
+    #[test]
     fn a_listing_that_takes_too_long_is_none_and_its_process_is_killed() {
         #[cfg(windows)]
         let command = {
@@ -430,10 +460,11 @@ mod tests {
             c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"]);
             c
         };
+        // `exec`: one process, so killing it leaves nothing behind
         #[cfg(unix)]
         let command = {
             let mut c = Command::new("sh");
-            c.args(["-c", "sleep 30; :"]);
+            c.args(["-c", "exec sleep 30"]);
             c
         };
         let started = Instant::now();
@@ -651,12 +682,17 @@ mod tests {
                 .spawn()
                 .unwrap()
         };
-        // `; :` keeps the shell from exec'ing `sleep` in its place (bash as sh does), so the marker stays listed
+        // `; :` keeps the shell from exec'ing `sleep` in its place (bash as sh does), so the marker stays listed; its
+        // own process group, so `sleep` goes with it
         #[cfg(unix)]
-        let mut child = Command::new("sh")
-            .args(["-c", "sleep 20; :", "sh", marker])
-            .spawn()
-            .unwrap();
+        let mut child = {
+            use std::os::unix::process::CommandExt;
+            Command::new("sh")
+                .args(["-c", "sleep 20; :", "sh", marker])
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut found = None;
         while found.is_none() && Instant::now() < deadline {
@@ -666,6 +702,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         let one = listing(Some(child.id())).map(|l| parse_listing(&l));
+        #[cfg(unix)]
+        // SAFETY: signals the test's own child process group
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL)
+        };
         let _ = child.kill();
         let _ = child.wait();
         let found = found.expect("the process is listed");
