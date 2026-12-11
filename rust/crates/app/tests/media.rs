@@ -671,3 +671,46 @@ async fn refuses_video_pages_once_the_quit_began() {
     );
     assert!(f.core.snapshot().pending.is_empty());
 }
+
+/// TS `init`'s `updateIfStale`: a yt-dlp older than a week is updated (and stamped fresh) in the
+/// background when the app starts. The placeholder can't run, so nothing is downloaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn updates_a_week_old_ytdlp_in_the_background_at_start() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("user");
+    let tools = data.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let exe = if cfg!(windows) { ".exe" } else { "" };
+    let ytdlp = tools.join(format!("yt-dlp{exe}"));
+    std::fs::write(&ytdlp, b"").unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&ytdlp)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let core = AppCore::start(
+        AppPaths {
+            data_dir: data,
+            downloads_dir: root.path().join("Downloads"),
+        },
+        StartOptions {
+            port: Some(0),
+            opener: Arc::new(NoOpener),
+            ..StartOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let modified = std::fs::metadata(&ytdlp).unwrap().modified().unwrap();
+        if modified > old + Duration::from_secs(24 * 3600) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no update ran");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    core.shutdown().await.unwrap();
+}
