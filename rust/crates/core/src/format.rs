@@ -8,7 +8,7 @@ const DASH: &str = "—";
 
 /// JavaScript's `Number.prototype.toFixed` for non-negative values: ties of the exact binary value
 /// round up (Rust's `{:.N}` rounds them to even).
-fn to_fixed(value: f64, decimals: usize) -> String {
+pub(crate) fn to_fixed(value: f64, decimals: usize) -> String {
     let exact = format!("{value:.60}");
     let (whole, fraction) = exact.split_once('.').unwrap_or((&exact, ""));
     let tail = &fraction[decimals.min(fraction.len())..];

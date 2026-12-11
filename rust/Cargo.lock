@@ -4349,6 +4349,7 @@ dependencies = [
  "percent-encoding",
  "regex",
  "reqwest",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",

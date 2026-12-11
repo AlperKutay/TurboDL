@@ -20,6 +20,8 @@ axum = { version = "0.8", default-features = false, features = ["tokio"] }
 async-trait = "0.1"
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+roxmltree = "0.21"
+tempfile.workspace = true
 
 [dev-dependencies]
 sha2 = "0.10"
