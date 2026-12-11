@@ -224,6 +224,16 @@ fn every_os_list_names_relative_files_with_a_regular_face() {
     assert_eq!(fonts::WINDOWS[0].regular, Face::file("segoeui.ttf"));
     assert_eq!(fonts::WINDOWS[0].semibold, Face::file("seguisb.ttf"));
     assert_eq!(fonts::WINDOWS[0].bold, Face::file("segoeuib.ttf"));
+    // the variable Noto Sans, under both of its file names
+    for file in ["NotoSans[wght].ttf", "NotoSans[wdth,wght].ttf"] {
+        assert!(
+            fonts::LINUX
+                .iter()
+                .any(|f| f.regular.file == format!("google-noto-vf/{file}")
+                    && f.regular.wght == Some(400.0)),
+            "{file}"
+        );
+    }
 }
 
 #[test]
@@ -278,9 +288,16 @@ fn the_windows_text_has_its_glyphs_in_every_weight() {
 }
 
 #[test]
-fn install_binds_the_families_with_whatever_this_machine_has() {
+fn bundled_is_egui_fonts_alone_with_the_bold_families_bound() {
+    // what tests lay out with: the same on every OS, whatever fonts the machine has
+    assert_egui_defaults_only(&fonts::bundled());
+    assert_glyphs(fonts::bundled());
+}
+
+#[test]
+fn the_system_fonts_bind_the_families_with_whatever_this_machine_has() {
     let ctx = egui::Context::default();
-    fonts::install(&ctx);
+    ctx.set_fonts(fonts::system());
     ctx.run_ui(Default::default(), |ui| {
         ui.label(egui::RichText::new("Downloads").font(fonts::bold(16.0)));
         ui.label(egui::RichText::new("File name").font(fonts::semibold(12.0)));

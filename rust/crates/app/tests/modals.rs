@@ -304,7 +304,7 @@ fn a_video_page_gets_one_download_video_window() {
 fn the_dialogs_text_has_its_glyphs_in_the_fonts() {
     let ctx = eframe::egui::Context::default();
     turbodl_app::ui::theme::install(&ctx);
-    turbodl_app::ui::fonts::install(&ctx);
+    ctx.set_fonts(turbodl_app::ui::fonts::bundled());
     ctx.run_ui(Default::default(), |_| {})
         .textures_delta
         .clear();

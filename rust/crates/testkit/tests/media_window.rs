@@ -106,7 +106,13 @@ impl Shell {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let window = MainWindow::new(&cc, core.clone(), false, Arc::new(|| None));
+        let window = MainWindow::new(
+            &cc,
+            core.clone(),
+            false,
+            Arc::new(|| None),
+            turbodl_app::ui::fonts::bundled(),
+        );
         Shell {
             rt,
             root,

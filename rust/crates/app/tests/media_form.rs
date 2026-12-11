@@ -317,7 +317,7 @@ fn qualities_wrap_as_whole_boxes() {
 
     let ctx = egui::Context::default();
     theme::install(&ctx);
-    fonts::install(&ctx);
+    ctx.set_fonts(fonts::bundled());
     icons::install(&ctx);
     ctx.enable_accesskit();
     let labels = [

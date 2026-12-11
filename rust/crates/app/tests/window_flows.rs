@@ -114,7 +114,13 @@ impl Shell {
             Arc::new(move || clipboard.lock().unwrap().clone())
         };
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut window = MainWindow::new(&cc, core.clone(), hidden, reader);
+        let mut window = MainWindow::new(
+            &cc,
+            core.clone(),
+            hidden,
+            reader,
+            turbodl_app::ui::fonts::bundled(),
+        );
         if tray {
             window.set_tray(Box::new(()));
         }

@@ -31,7 +31,7 @@ use super::icons::{self, IconName};
 use super::media_window::{self, MediaAction, MediaWindow};
 use super::modals::{ButtonKind, button, error_text, input};
 use super::model::category_icon;
-use super::theme::{paint_gradient, palette_of};
+use super::theme::{BODY_SIZE, paint_gradient, palette_of};
 use crate::core::AppCore;
 use crate::pending::{DownloadDecision, PendingDownload};
 
@@ -284,7 +284,11 @@ fn body(ui: &mut egui::Ui, form: &mut ConfirmForm) -> Option<ConfirmAction> {
         ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
         for (fact, value) in form.facts() {
             ui.label(RichText::new(fact).color(p.muted));
-            ui.label(RichText::new(value).font(fonts::bold(13.0)).color(p.text));
+            ui.label(
+                RichText::new(value)
+                    .font(fonts::bold(BODY_SIZE))
+                    .color(p.text),
+            );
             ui.add_space(18.0);
         }
         ui.label(RichText::new(form.resumable_text()).color(p.muted));

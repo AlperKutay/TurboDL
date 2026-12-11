@@ -146,6 +146,9 @@ pub fn visuals(dark: bool) -> Visuals {
     v
 }
 
+/// The body's font size (`font: 13px/1.4 …` on `body`): text that sets no size of its own.
+pub const BODY_SIZE: f32 = 13.0;
+
 /// Font sizes of `styles.css` (body 13px).
 fn text_styles(style: &mut egui::Style) {
     style.text_styles = [
@@ -153,10 +156,13 @@ fn text_styles(style: &mut egui::Style) {
             TextStyle::Small,
             FontId::new(11.0, FontFamily::Proportional),
         ),
-        (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
+        (
+            TextStyle::Body,
+            FontId::new(BODY_SIZE, FontFamily::Proportional),
+        ),
         (
             TextStyle::Button,
-            FontId::new(13.0, FontFamily::Proportional),
+            FontId::new(BODY_SIZE, FontFamily::Proportional),
         ),
         (
             TextStyle::Heading,

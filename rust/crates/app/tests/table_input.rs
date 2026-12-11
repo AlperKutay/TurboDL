@@ -27,7 +27,7 @@ impl Harness {
     fn new() -> Self {
         let ctx = egui::Context::default();
         theme::install(&ctx);
-        fonts::install(&ctx);
+        ctx.set_fonts(fonts::bundled());
         icons::install(&ctx);
         ctx.enable_accesskit();
         Self {

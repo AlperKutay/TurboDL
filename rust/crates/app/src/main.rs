@@ -377,7 +377,13 @@ fn run_window(
         ui::TITLE,
         options,
         Box::new(move |cc| {
-            let mut window = ui::MainWindow::new(cc, core, hidden, ui::system_clipboard());
+            let mut window = ui::MainWindow::new(
+                cc,
+                core,
+                hidden,
+                ui::system_clipboard(),
+                ui::fonts::system(),
+            );
             // the event loop runs by now, as the tray needs on Windows and macOS
             match Tray::create(window.remote()) {
                 Ok(tray) => window.set_tray(Box::new(tray)),

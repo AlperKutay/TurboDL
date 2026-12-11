@@ -116,7 +116,12 @@ pub const LINUX: &[SystemFont] = &[
         "noto/NotoSans-SemiBold.ttf",
         "noto/NotoSans-Bold.ttf",
     ),
+    // the variable Noto Sans: older packages name it by its weight axis, newer ones (with a
+    // width axis too) by both
     SystemFont::variable("google-noto-vf/NotoSans[wght].ttf"),
+    SystemFont::variable("google-noto-vf/NotoSans[wdth,wght].ttf"),
+    SystemFont::variable("noto/NotoSans[wdth,wght].ttf"),
+    SystemFont::variable("truetype/noto/NotoSans[wdth,wght].ttf"),
     // Debian/Ubuntu (fonts-dejavu-core), Fedora, Arch
     SystemFont::statics(
         "truetype/dejavu/DejaVuSans.ttf",
@@ -237,7 +242,14 @@ impl<'a> Files<'a> {
     }
 }
 
-/// Gives the context the system font of this OS (or egui's fonts when there is none).
-pub fn install(ctx: &egui::Context) {
-    ctx.set_fonts(font_definitions(&system_fonts().0));
+/// The fonts with this OS's system font (egui's fonts alone when there is none): what the app
+/// draws with.
+pub fn system() -> FontDefinitions {
+    font_definitions(&system_fonts().0)
+}
+
+/// egui's fonts alone, with the bold families bound to them; reads no file. Tests lay out with
+/// these, so their results don't depend on the fonts of the machine they run on.
+pub fn bundled() -> FontDefinitions {
+    definitions_from(Path::new(""), &[])
 }

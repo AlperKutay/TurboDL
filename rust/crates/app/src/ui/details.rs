@@ -10,7 +10,7 @@ use turbodl_core::model::DownloadStatus;
 
 use super::fonts;
 use super::model::details_text;
-use super::theme::{Palette, over, paint_gradient, palette_of};
+use super::theme::{BODY_SIZE, Palette, over, paint_gradient, palette_of};
 
 /// `.details`: `--panel`, padding 12/14 (the border is the panel's separator line).
 pub fn frame(p: &Palette) -> Frame {
@@ -128,7 +128,7 @@ pub fn show(ui: &mut egui::Ui, d: &DownloadView) {
                 ui.add(
                     Label::new(
                         RichText::new(&text.filename)
-                            .font(fonts::bold(13.0))
+                            .font(fonts::bold(BODY_SIZE))
                             .color(p.text),
                     )
                     .selectable(false)

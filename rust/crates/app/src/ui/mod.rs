@@ -172,14 +172,16 @@ pub struct MainWindow {
 }
 
 impl MainWindow {
+    /// `fonts`: [`fonts::system`] in the app; tests pass [`fonts::bundled`], the same on every OS.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         core: Arc<AppCore>,
         hidden: bool,
         clipboard: ClipboardReader,
+        fonts: egui::FontDefinitions,
     ) -> Self {
         theme::install(&cc.egui_ctx);
-        fonts::install(&cc.egui_ctx);
+        cc.egui_ctx.set_fonts(fonts);
         icons::install(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         // the main window's pass keeps the state and declares the confirmation windows

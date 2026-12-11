@@ -26,7 +26,7 @@ use super::fonts;
 use super::icons::{self, IconName};
 use super::modals::{ButtonKind, button, error_text, input};
 use super::model::describe_media;
-use super::theme::{paint_gradient, palette_of};
+use super::theme::{BODY_SIZE, paint_gradient, palette_of};
 use crate::core::{AppCore, Reply};
 
 /// `windows.ts` `openDialog` for a video page.
@@ -485,7 +485,7 @@ fn choice(ui: &mut egui::Ui, checked: bool, main: &str, row: Option<(&str, &str,
                         .radio(
                             checked,
                             RichText::new(main)
-                                .font(fonts::semibold(13.0))
+                                .font(fonts::semibold(BODY_SIZE))
                                 .color(p.text),
                         )
                         .clicked();
@@ -497,7 +497,7 @@ fn choice(ui: &mut egui::Ui, checked: bool, main: &str, row: Option<(&str, &str,
                             .radio(
                                 checked,
                                 RichText::new(main)
-                                    .font(fonts::semibold(13.0))
+                                    .font(fonts::semibold(BODY_SIZE))
                                     .color(p.text),
                             )
                             .clicked();
