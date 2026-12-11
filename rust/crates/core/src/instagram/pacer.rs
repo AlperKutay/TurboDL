@@ -76,6 +76,15 @@ impl AsksToSlowDown for SavedError {
     }
 }
 
+/// A client's error (`saved_client::ClientError`): a slow-down when it is a `SavedError` saying so (the TS
+/// `instanceof SavedError`).
+impl AsksToSlowDown for Box<dyn Error + Send + Sync> {
+    fn asks_to_slow_down(&self) -> bool {
+        self.downcast_ref::<SavedError>()
+            .is_some_and(AsksToSlowDown::asks_to_slow_down)
+    }
+}
+
 #[derive(Default)]
 struct Slots {
     next_at: u64,

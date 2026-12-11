@@ -63,6 +63,37 @@ pub fn parse_document(text: &str) -> Json {
     }
 }
 
+/// Whether `text` nests brackets deeper than [`MAX_DEPTH`] (outside strings): a document [`parse_document`] gives up
+/// on for its depth rather than for not being JSON. Counted without parsing, so it needs no stack.
+pub fn nests_too_deep(text: &str) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for byte in text.bytes() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return true;
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Each document parsed with [`parse_document`], those that gave nothing (or `null`) left out.
 pub fn parse_documents<S: AsRef<str>>(documents: &[S]) -> Vec<Json> {
     documents

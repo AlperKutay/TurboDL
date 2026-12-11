@@ -402,6 +402,24 @@ async fn doesnt_hold_after_other_failures() {
     assert_eq!(p.ask(async { Ok::<_, Offline>(7) }).await.ok(), Some(7));
 }
 
+#[tokio::test]
+async fn holds_for_a_slow_down_a_client_answers_boxed_and_not_for_its_other_errors() {
+    type ClientError = Box<dyn std::error::Error + Send + Sync>;
+    let (p, _) = pacer();
+    let other: Result<(), ClientError> = p.ask(async { Err("offline".into()) }).await;
+    assert!(other.is_err());
+    let http: Result<(), ClientError> = p
+        .ask(async { Err(Box::new(SavedError::http(500)) as ClientError) })
+        .await;
+    assert!(http.is_err());
+    assert!(!p.held());
+    let limited: Result<(), ClientError> = p
+        .ask(async { Err(Box::new(SavedError::new(SavedErrorKind::RateLimited)) as ClientError) })
+        .await;
+    assert!(limited.is_err());
+    assert!(p.held());
+}
+
 #[tokio::test(start_paused = true)]
 async fn paces_on_tokios_clock_and_stops_waiting_when_cancelled() {
     let p = InstagramPacer::system();

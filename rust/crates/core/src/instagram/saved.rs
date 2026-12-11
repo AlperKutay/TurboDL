@@ -1,12 +1,13 @@
 //! Saved posts and collections, and how Instagram pushes back (TS `saved.ts`).
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use super::json::{
-    Json, JsonObject, arr, dict_of, int, is_json, objects_in, parse_document, parse_documents, str,
-    url,
+    Json, JsonObject, MAX_DEPTH, arr, dict_of, int, is_json, nests_too_deep, objects_in,
+    parse_document, parse_documents, str, url,
 };
 use super::media::{InstagramItem, candidates, preview, v1_details, v1_items};
 
@@ -249,7 +250,23 @@ pub(crate) fn answer_of(body: &str, status: u16) -> Result<JsonObject, SavedErro
         _ => None,
     };
     push_back(answer.as_ref(), status)?;
-    answer.ok_or(SavedError::new(SavedErrorKind::SignedOut))
+    answer.ok_or_else(|| {
+        if nests_too_deep(body) {
+            too_deep_once(status, body.len());
+        }
+        SavedError::new(SavedErrorKind::SignedOut)
+    })
+}
+
+/// An answer nested deeper than the parser reads reads as signed out, like a sign-in page: said once per run on
+/// stderr, so a session that keeps "signing out" can be told apart (the body itself is never written out).
+fn too_deep_once(status: u16, length: usize) {
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    if !TOLD.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "Instagram answered HTTP {status} with {length} bytes nested deeper than {MAX_DEPTH} levels; TurboDL reads it as signed out."
+        );
+    }
 }
 
 /// The answer as an object, or why there is none (first rule that matches wins).

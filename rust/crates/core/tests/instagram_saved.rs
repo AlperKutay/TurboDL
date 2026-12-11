@@ -168,6 +168,13 @@ fn classifies_instagram_pushing_back_first_rule_first() {
         kind(saved_page("<!DOCTYPE html><html>Log in</html>", 200)),
         Some(SignedOut)
     );
+    // an answer nested deeper than TurboDL reads is none either (and says so on stderr, once)
+    let deep = format!(
+        r#"{{"status":"ok","items":{}{}}}"#,
+        "[".repeat(1000),
+        "]".repeat(1000)
+    );
+    assert_eq!(kind(saved_page(&deep, 200)), Some(SignedOut));
     assert_eq!(failure(saved_page("oops", 500)), Some((Http, Some(500))));
     assert_eq!(
         kind(saved_page(&answer(r#""message":"something else""#), 200)),

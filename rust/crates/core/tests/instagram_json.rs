@@ -2,8 +2,8 @@
 //! `media.test.ts`), plus the cases the Rust port has to get right on its own: long ids, key order, JS number rules.
 
 use turbodl_core::instagram::json::{
-    Json, JsonObject, MAX_DEPTH, arr, dict, int, num, objects_in, objects_in_documents,
-    parse_document, parse_documents, str, url,
+    Json, JsonObject, MAX_DEPTH, arr, dict, int, nests_too_deep, num, objects_in,
+    objects_in_documents, parse_document, parse_documents, str, url,
 };
 
 const FIXTURES: [&str; 16] = [
@@ -232,6 +232,18 @@ fn gives_up_on_documents_nested_past_the_limit() {
     let deep = |levels: usize| format!("{}{}", "[".repeat(levels), "]".repeat(levels));
     assert_ne!(parse_document(&deep(200)), Json::Null);
     assert_eq!(parse_document(&deep(100_000)), Json::Null);
+}
+
+#[test]
+fn tells_a_document_nested_past_the_limit_from_one_that_is_no_json() {
+    let deep = |levels: usize| format!("{}{}", "[".repeat(levels), "]".repeat(levels));
+    assert!(!nests_too_deep(&deep(MAX_DEPTH)));
+    assert!(nests_too_deep(&deep(MAX_DEPTH + 2)));
+    assert!(nests_too_deep(&format!(r#"{{"a":{}}}"#, deep(100_000))));
+    // brackets in strings are text
+    let quoted = format!(r#"{{"a":"{}\"{}"}}"#, "[".repeat(1000), "{".repeat(1000));
+    assert!(!nests_too_deep(&quoted));
+    assert!(!nests_too_deep("<!DOCTYPE html><html>Log in</html>"));
 }
 
 #[test]
