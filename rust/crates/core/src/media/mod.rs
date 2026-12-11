@@ -4,13 +4,16 @@ pub mod cookies;
 pub mod dash;
 pub mod hls;
 mod js;
+pub mod mux;
 pub mod new_download;
 pub mod process;
 pub mod quality;
 pub mod resolve;
+pub mod stream_task;
 pub mod tools;
 pub mod ytdlp;
 pub mod ytdlp_process;
+pub mod ytdlp_task;
 
 use url::Url;
 

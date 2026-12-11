@@ -4442,8 +4442,10 @@ dependencies = [
 name = "turbodl-testkit"
 version = "0.11.0"
 dependencies = [
+ "aes",
  "axum",
  "bytes",
+ "cbc",
  "futures-util",
  "hyper-util",
  "libc",

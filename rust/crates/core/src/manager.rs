@@ -23,7 +23,10 @@ use tokio::task::{AbortHandle, JoinHandle};
 use crate::consts::TEMP_SUFFIX;
 use crate::engine::task::TaskHandle;
 use crate::filename::unique_name;
-use crate::model::{DownloadRecord, DownloadStatus, NewDownload, StateFile, YtdlpOptions};
+use crate::media::stream_task::stream_temp_files;
+use crate::model::{
+    DownloadKind, DownloadRecord, DownloadStatus, NewDownload, StateFile, YtdlpOptions,
+};
 use crate::settings::Settings;
 use crate::store::JsonStore;
 
@@ -102,14 +105,17 @@ pub enum ManagerEvent {
     Idle,
 }
 
-/// The completed file, or the temp file of an unfinished download.
+/// The completed file, or the temp files of an unfinished download (none for yt-dlp's, which
+/// keeps its own part files).
 pub fn default_files_of(record: &DownloadRecord) -> Vec<PathBuf> {
     let dir = Path::new(&record.dir);
     if record.status == DownloadStatus::Completed {
-        vec![dir.join(&record.filename)]
-    } else {
-        // stream and yt-dlp downloads get their own temp files with the video engine
-        vec![dir.join(format!("{}{TEMP_SUFFIX}", record.filename))]
+        return vec![dir.join(&record.filename)];
+    }
+    match record.kind {
+        DownloadKind::Http => vec![dir.join(format!("{}{TEMP_SUFFIX}", record.filename))],
+        DownloadKind::Stream => stream_temp_files(record),
+        DownloadKind::Ytdlp => Vec::new(),
     }
 }
 

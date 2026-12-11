@@ -20,6 +20,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 libc = "0.2"
 
 [dev-dependencies]
+aes = "0.9"
+cbc = "0.2"
 reqwest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

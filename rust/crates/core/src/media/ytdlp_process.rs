@@ -8,10 +8,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::process::spawn_tool;
+use super::process::{DRAIN_WAIT, join_reader, spawn_tool};
 use super::tools::ToolPaths;
 use super::ytdlp::{build_info_args, last_error_line};
 use crate::engine::http::EngineError;
@@ -23,8 +22,6 @@ pub const YTDLP_ENV: [(&str, &str); 2] = [("PYTHONUTF8", "1"), ("PYTHONIOENCODIN
 pub const INFO_TIMEOUT: Duration = Duration::from_secs(180);
 /// Most bytes kept from yt-dlp's stdout or stderr (Node's `maxBuffer`); more is a failure.
 const MAX_OUTPUT: usize = 64 * 1024 * 1024;
-/// How long the output is still read once the process is gone.
-const DRAIN_WAIT: Duration = Duration::from_secs(5);
 const UNREADABLE: &str = "Could not read yt-dlp's output.";
 
 /// The program and leading arguments that stand for yt-dlp.
@@ -85,20 +82,6 @@ async fn read_capped(reader: Option<impl AsyncRead + Unpin>) -> Captured {
     }
 }
 
-/// The reader's output, or nothing when it doesn't finish within `DRAIN_WAIT` (then it is
-/// stopped: a grandchild that holds the pipe open must not keep it reading).
-async fn collect(task: JoinHandle<Captured>) -> Captured {
-    let abort = task.abort_handle();
-    match tokio::time::timeout(DRAIN_WAIT, task).await {
-        Ok(Ok(captured)) => captured,
-        Ok(Err(_)) => Captured::default(),
-        Err(_) => {
-            abort.abort();
-            Captured::default()
-        }
-    }
-}
-
 enum End {
     Cancelled,
     TimedOut,
@@ -149,12 +132,12 @@ pub async fn fetch_media_info(
         End::TimedOut => {
             stdout.abort();
             let _ = tokio::time::timeout(DRAIN_WAIT, proc.child.wait()).await;
-            return Err(failed(&collect(stderr).await.bytes));
+            return Err(failed(&join_reader(stderr).await.bytes));
         }
         End::Exited(status) => status,
     };
-    let out = collect(stdout).await;
-    let err = collect(stderr).await;
+    let out = join_reader(stdout).await;
+    let err = join_reader(stderr).await;
     if !status.is_ok_and(|s| s.success()) || out.overflow || err.overflow {
         return Err(failed(&err.bytes));
     }

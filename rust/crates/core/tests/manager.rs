@@ -2,8 +2,7 @@
 //!
 //! Skipped until the scheduler slice: "keeps 'later' downloads scheduled until the scheduler
 //! activates them" (only its first half, `later_downloads_stay_scheduled`, is here) and "puts
-//! scheduler work back to 'scheduled' at the stop time". Skipped until the stream slice: "deletes a
-//! stream download's track files" (`defaultFilesOf` for stream records).
+//! scheduler work back to 'scheduled' at the stop time".
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -516,10 +515,26 @@ fn default_files_of_is_the_temp_file_until_completed() {
     rec.dir = "/d".into();
     let temp = PathBuf::from("/d").join(format!("K.mp4{TEMP_SUFFIX}"));
     assert_eq!(default_files_of(&rec), std::slice::from_ref(&temp));
+    // yt-dlp keeps its own part files, as in the TS
     rec.kind = DownloadKind::Ytdlp;
-    assert_eq!(default_files_of(&rec), [temp]);
+    assert!(default_files_of(&rec).is_empty());
     rec.status = DownloadStatus::Completed;
     assert_eq!(default_files_of(&rec), [PathBuf::from("/d").join("K.mp4")]);
+}
+
+#[test]
+fn deletes_a_stream_downloads_track_files() {
+    let rec: DownloadRecord = serde_json::from_value(json!({
+        "id": "s", "kind": "stream", "url": "https://v.example/w", "filename": "K.mp4", "dir": "/d",
+        "category": "video", "size": null, "received": 0, "status": "paused", "headers": { "Cookie": "x" },
+        "resumable": true, "segments": [], "viaScheduler": false, "createdAt": 0,
+        "stream": { "origin": { "type": "ytdlp", "pageUrl": "https://v.example/w", "formatSelector": "b", "cookies": [] },
+                    "output": "mp4", "tracks": [{ "id": "v", "role": "video", "ext": "mp4", "done": false }] }
+    }))
+    .unwrap();
+    let files = default_files_of(&rec);
+    assert!(files.contains(&PathBuf::from("/d").join("K.mp4.turbodl-t0.turbodl")));
+    assert!(files.contains(&PathBuf::from("/d").join("K.mp4.turbodl-mux")));
 }
 
 #[tokio::test]

@@ -17,8 +17,48 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
+
+/// How long a tool's output is still read, or the tool waited for, once it is gone or killed.
+pub(crate) const DRAIN_WAIT: Duration = Duration::from_secs(5);
+
+/// The reader's result, or `T::default()` when it doesn't finish within `DRAIN_WAIT` (then it is
+/// stopped: a grandchild that holds the pipe open must not keep it reading).
+pub(crate) async fn join_reader<T: Default>(task: JoinHandle<T>) -> T {
+    let abort = task.abort_handle();
+    match tokio::time::timeout(DRAIN_WAIT, task).await {
+        Ok(Ok(value)) => value,
+        Ok(Err(_)) => T::default(),
+        Err(_) => {
+            abort.abort();
+            T::default()
+        }
+    }
+}
+
+/// Reads `reader` to its end (or first error) and keeps the last `max` bytes.
+pub(crate) async fn read_tail(reader: Option<impl AsyncRead + Unpin>, max: usize) -> Vec<u8> {
+    let mut tail = Vec::new();
+    let Some(mut reader) = reader else {
+        return tail;
+    };
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => return tail,
+            Ok(n) => {
+                tail.extend_from_slice(&buf[..n]);
+                if tail.len() > max {
+                    tail.drain(..tail.len() - max);
+                }
+            }
+        }
+    }
+}
 
 /// A running tool with its stdout and stderr piped (stdin is closed). Dropping it kills the tree.
 pub struct ToolProcess {

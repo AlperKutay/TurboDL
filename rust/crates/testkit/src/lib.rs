@@ -3,6 +3,7 @@
 //! It binds `127.0.0.1:0`, serves in-memory files with optional range support, throttling, dropped
 //! connections, redirects, connection limits and POST handlers, and records every request.
 
+pub mod fake_ffmpeg;
 pub mod process;
 
 use std::collections::HashMap;
