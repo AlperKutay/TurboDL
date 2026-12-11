@@ -6,7 +6,7 @@ This is a preview of the next TurboDL, rewritten in Rust. It is meant to run nex
 What works: downloads from the browser extension and from Add URL, video downloads (pages such as YouTube, HLS and DASH streams), the segmented multi-connection engine, the queue, the tray icon, settings, notifications and clipboard links.
 What is not in the preview yet: Instagram, the scheduler, the Telegram bot and the command-line tool.
 
-Video downloads: yt-dlp and Deno are fetched the first time you download a video and kept in the "tools" folder of the data folder (below). ffmpeg ships in this archive next to turbodl-app; keep it there. Its licence files (ffmpeg.LICENSE / ffmpeg.README on Windows and macOS) are in the archive too. On Linux it is BtbN's GPL build (https://github.com/BtbN/FFmpeg-Builds), which uses your system's glibc.
+Video downloads: yt-dlp and Deno are fetched the first time you download a video and kept in the "tools" folder of the data folder (below). ffmpeg ships in this archive next to turbodl-app; keep it there. Its licence files are in the archive too: ffmpeg.exe.LICENSE and ffmpeg.exe.README on Windows, ffmpeg.LICENSE and ffmpeg.README on macOS, LICENSE.ffmpeg.txt on Linux, where it is BtbN's GPL build (https://github.com/BtbN/FFmpeg-Builds), which uses your system's glibc.
 
 It keeps its own data, so it does not touch your regular TurboDL:
 - Data folder: "TurboDL-rust", in the same place as the regular TurboDL's data folder:

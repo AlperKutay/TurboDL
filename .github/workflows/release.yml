@@ -186,7 +186,8 @@ jobs:
           Copy-Item .github/rust-preview/README.txt $dir
           $ff = "apps/desktop/node_modules/ffmpeg-static"
           Copy-Item "$ff/ffmpeg.exe" $dir
-          Copy-Item "$ff/ffmpeg.exe.LICENSE", "$ff/ffmpeg.exe.README" $dir -ErrorAction SilentlyContinue
+          # ffmpeg-static only warns when it could not fetch these: the archive must not ship without them
+          Copy-Item "$ff/ffmpeg.exe.LICENSE", "$ff/ffmpeg.exe.README" $dir -ErrorAction Stop
           Compress-Archive -Path "$dir/*" -DestinationPath "rust-preview-out/TurboDL-rust-preview-$tag-windows-x64.zip"
       - name: Package (macOS)
         if: runner.os == 'macOS'
@@ -197,7 +198,8 @@ jobs:
           cp rust/target/release/turbodl-app .github/rust-preview/README.txt rust-preview-out/pkg/
           ff=apps/desktop/node_modules/ffmpeg-static
           cp "$ff/ffmpeg" rust-preview-out/pkg/
-          cp "$ff/ffmpeg.LICENSE" "$ff/ffmpeg.README" rust-preview-out/pkg/ 2>/dev/null || true
+          # ffmpeg-static only warns when it could not fetch these: the archive must not ship without them
+          cp "$ff/ffmpeg.LICENSE" "$ff/ffmpeg.README" rust-preview-out/pkg/
           # ffmpeg-static fetches the build for the runner's CPU: it must be the Apple Silicon one
           file rust-preview-out/pkg/ffmpeg | grep arm64
           chmod +x rust-preview-out/pkg/ffmpeg
@@ -210,7 +212,9 @@ jobs:
           mkdir -p rust-preview-out/pkg
           cp rust/target/release/turbodl-app .github/rust-preview/README.txt rust-preview-out/pkg/
           cp apps/desktop/build/ffmpeg-linux/ffmpeg rust-preview-out/pkg/
-          tar -C rust-preview-out/pkg -czf "rust-preview-out/TurboDL-rust-preview-$tag-linux-x64.tar.gz" turbodl-app ffmpeg README.txt
+          # fetch-ffmpeg-linux.mjs keeps only bin/ffmpeg from BtbN's archive: a note points to its licence
+          cp .github/rust-preview/LICENSE.ffmpeg.txt rust-preview-out/pkg/
+          tar -C rust-preview-out/pkg -czf "rust-preview-out/TurboDL-rust-preview-$tag-linux-x64.tar.gz" turbodl-app ffmpeg README.txt LICENSE.ffmpeg.txt
       - uses: actions/upload-artifact@v4
         with:
           name: installer-rust-${{ matrix.label }}
