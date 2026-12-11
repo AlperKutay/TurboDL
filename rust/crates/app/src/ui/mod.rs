@@ -1,14 +1,15 @@
 //! The window (`MainWindow.tsx`): toolbar, bridge banner, sidebar, the downloads table with its
 //! details panel and context menu, the status bar and the dialogs, drawn with egui from what
-//! [`AppCore`] reports, plus a confirmation window per pending download and the tray icon, whose
-//! commands (and a second launch's) come in as [`WindowCommand`]s. The UI-free parts are
-//! `model` (texts, filters), `state` (the core's state as events update it), `selection` (the
-//! table's selection rules) and the dialogs' forms.
+//! [`AppCore`] reports, plus a confirmation window per pending download or video page and the
+//! tray icon, whose commands (and a second launch's) come in as [`WindowCommand`]s. The UI-free
+//! parts are `model` (texts, filters), `state` (the core's state as events update it),
+//! `selection` (the table's selection rules) and the dialogs' forms.
 
 pub mod confirm_window;
 pub mod context_menu;
 pub mod details;
 pub mod icons;
+pub mod media_window;
 pub mod modals;
 pub mod model;
 pub mod selection;
@@ -509,18 +510,23 @@ impl MainWindow {
         }
     }
 
-    /// Opens a confirmation window for each newly reported pending download. A main window
-    /// hidden in the tray may only be running its logic: it then asks for one full pass, which
-    /// declares the windows (the ruling: they appear from the tray as in the Electron app).
+    /// Opens a window for each newly reported confirmation, of its kind: "New download" for a
+    /// download, "Download video" for a video page. A main window hidden in the tray may only be
+    /// running its logic: it then asks for one full pass, which declares the windows (the ruling:
+    /// they appear from the tray as in the Electron app). Also runs the video windows' commands.
     fn open_confirmations(&mut self, ctx: &egui::Context) {
         let mut changed = false;
         for id in self.state.take_pending() {
-            if !self.confirms.is_open(&id)
-                && let Some(pending) = self.core.get_pending(&id)
-            {
+            if self.confirms.is_open(&id) {
+                continue;
+            }
+            if let Some(pending) = self.core.get_pending(&id) {
                 changed |= self.confirms.open(pending);
+            } else if let Some(media) = self.core.get_pending_media(&id) {
+                changed |= self.confirms.open_media(media);
             }
         }
+        self.confirms.poll(ctx, &self.core);
         changed |= self.confirms.prune();
         if changed {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaintWhileHidden);

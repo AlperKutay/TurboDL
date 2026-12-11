@@ -22,6 +22,9 @@ libc = "0.2"
 [dev-dependencies]
 aes = "0.9"
 cbc = "0.2"
+# the "Download video" window run headless against AppCore and the fake yt-dlp
+# (tests/media_window.rs); the app's own build picks the features
+eframe = { version = "0.38", default-features = false, features = ["accesskit"] }
 reqwest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
