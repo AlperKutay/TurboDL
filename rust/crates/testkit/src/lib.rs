@@ -60,6 +60,8 @@ pub struct FileSpec {
     /// Serve at most `count` responses at once (the `bytes=0-0` probe is exempt); refuse the rest
     /// with the status (200 = the whole file).
     pub refuse_extra_connections: Option<(usize, u16)>,
+    /// More response headers (`Set-Cookie`, say), each added as it is.
+    pub headers: Vec<(String, String)>,
 }
 
 impl FileSpec {
@@ -81,6 +83,7 @@ impl FileSpec {
             redirect_to: None,
             omit_length: false,
             refuse_extra_connections: None,
+            headers: Vec::new(),
         }
     }
 }
@@ -491,6 +494,14 @@ async fn handle(
     }
     if let Some(v) = &spec.last_modified {
         set_header(&mut res, header::LAST_MODIFIED, v);
+    }
+    for (name, value) in &spec.headers {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::try_from(name.as_str()),
+            HeaderValue::from_str(value),
+        ) {
+            res.headers_mut().append(name, value);
+        }
     }
     if body_len == 0 {
         return res;
