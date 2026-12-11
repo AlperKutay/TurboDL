@@ -17,6 +17,9 @@ pub trait Crypt: Send + Sync {
     fn available(&self) -> bool;
     fn encrypt(&self, plain: &[u8]) -> io::Result<Vec<u8>>;
     fn decrypt(&self, sealed: &[u8]) -> io::Result<Vec<u8>>;
+    /// Destroys the key, so anything sealed before can never be read again (sign-out's backstop when a file
+    /// can't be deleted). A later `encrypt` starts with a new key. Nothing to do for a store without a key.
+    fn forget(&self) {}
 }
 
 fn is_instagram(domain: &str) -> bool {
@@ -103,10 +106,20 @@ impl InstagramSession {
         Ok(true)
     }
 
-    /// Forgets the session, in memory and on disk.
-    pub fn clear(&mut self) {
+    /// Forgets the session: memory, the file (and a half-written one), and the key, so a file that could not be
+    /// deleted is unreadable anyway. Only a file that is already gone is fine; any other failure is returned.
+    pub fn clear(&mut self) -> io::Result<()> {
         self.jar = Vec::new();
-        let _ = fs::remove_file(&self.file);
+        let file = remove_if_there(&self.file);
+        let tmp = remove_if_there(&self.tmp_file());
+        self.crypt.forget();
+        file.and(tmp)
+    }
+
+    fn tmp_file(&self) -> PathBuf {
+        let mut name = self.file.clone().into_os_string();
+        name.push(".tmp");
+        PathBuf::from(name)
     }
 
     fn save(&self) -> io::Result<()> {
@@ -118,9 +131,20 @@ impl InstagramSession {
         }
         let json = serde_json::to_vec(&self.jar).map_err(io::Error::other)?;
         let sealed = self.crypt.encrypt(&json)?;
-        let tmp = self.file.with_extension("bin.tmp");
-        fs::write(&tmp, sealed)?;
-        fs::rename(&tmp, &self.file)
+        let tmp = self.tmp_file();
+        let written = fs::write(&tmp, sealed).and_then(|()| fs::rename(&tmp, &self.file));
+        if written.is_err() {
+            // never leave a sealed session behind that sign-out would not know about
+            let _ = fs::remove_file(&tmp);
+        }
+        written
+    }
+}
+
+fn remove_if_there(path: &std::path::Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -291,19 +315,101 @@ mod tests {
         let (_d, file, mut s) = fixture(true);
         s.take(&[session_cookie()]).unwrap();
         assert!(file.exists());
-        s.clear();
+        s.clear().unwrap();
         assert!(!s.signed_in());
         assert!(!file.exists());
+    }
+
+    fn tmp_of(file: &std::path::Path) -> PathBuf {
+        PathBuf::from(format!("{}.tmp", file.display()))
+    }
+
+    /// Counts `forget` calls.
+    struct Counting(std::sync::atomic::AtomicUsize);
+    impl Counting {
+        fn forgotten(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    impl Crypt for Counting {
+        fn available(&self) -> bool {
+            true
+        }
+        fn encrypt(&self, plain: &[u8]) -> io::Result<Vec<u8>> {
+            Ok(plain.to_vec())
+        }
+        fn decrypt(&self, sealed: &[u8]) -> io::Result<Vec<u8>> {
+            Ok(sealed.to_vec())
+        }
+        fn forget(&self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn clear_without_a_file_is_fine_and_removes_a_leftover_tmp_file() {
+        let (_d, file, mut s) = fixture(true);
+        fs::write(tmp_of(&file), b"sealed leftovers").unwrap();
+        s.clear().unwrap();
+        assert!(!tmp_of(&file).exists());
+        s.clear().unwrap();
+    }
+
+    #[test]
+    fn clear_forgets_the_key() {
+        let (_d, file, _s) = fixture(true);
+        let crypt = Arc::new(Counting(0.into()));
+        let mut s = InstagramSession::new(file, crypt.clone());
+        s.take(&[session_cookie()]).unwrap();
+        s.clear().unwrap();
+        assert_eq!(crypt.forgotten(), 1);
+    }
+
+    #[test]
+    fn clear_reports_a_file_it_cannot_delete_but_still_forgets_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        // a non-empty directory where the file should be: removing it as a file fails
+        let stuck = dir.path().join("instagram-session.bin");
+        fs::create_dir(&stuck).unwrap();
+        fs::write(stuck.join("x"), b"x").unwrap();
+        let crypt = Arc::new(Counting(0.into()));
+        let mut s = InstagramSession::new(stuck, crypt.clone());
+        s.jar = vec![session_cookie()];
+        assert!(s.clear().is_err());
+        assert!(!s.signed_in());
+        assert_eq!(crypt.forgotten(), 1);
     }
 
     #[test]
     fn a_failed_write_keeps_the_session_in_memory_and_reports_it() {
         let dir = tempfile::tempdir().unwrap();
-        // the "file" is a directory: the rename fails
+        // the "file" is a non-empty directory: the rename fails
         let blocked = dir.path().join("blocked.bin");
         fs::create_dir(&blocked).unwrap();
-        let mut s = InstagramSession::new(blocked, Arc::new(Xor(true)));
+        fs::write(blocked.join("x"), b"x").unwrap();
+        let mut s = InstagramSession::new(blocked.clone(), Arc::new(Xor(true)));
         assert!(s.take(&[session_cookie()]).is_err());
         assert!(s.signed_in());
+        // the sealed temp file is not left behind
+        assert!(!tmp_of(&blocked).exists());
+    }
+
+    #[test]
+    fn sign_out_after_a_failed_write_leaves_neither_file() {
+        let (_d, file, _s) = fixture(true);
+        let mut s = InstagramSession::new(file.clone(), Arc::new(Xor(true)));
+        // a crash between write and rename would leave this behind
+        fs::write(tmp_of(&file), b"sealed").unwrap();
+        s.take(&[session_cookie()]).unwrap();
+        s.clear().unwrap();
+        assert!(!file.exists());
+        assert!(!tmp_of(&file).exists());
+    }
+
+    #[test]
+    fn debug_output_hides_cookie_values() {
+        let shown = format!("{:?}", session_cookie());
+        assert!(!shown.contains("secret-session-value"));
+        assert!(shown.contains("sessionid"));
     }
 }

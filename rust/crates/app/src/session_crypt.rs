@@ -21,7 +21,7 @@ const NONCE_LEN: usize = 12;
 
 fn seal(key: &[u8; KEY_LEN], plain: &[u8]) -> io::Result<Vec<u8>> {
     let cipher = Aes256Gcm::new_from_slice(key).map_err(io::Error::other)?;
-    let nonce = Nonce::generate();
+    let nonce = Nonce::try_generate().map_err(io::Error::other)?;
     let mut out = nonce.to_vec();
     out.extend(
         cipher
@@ -95,7 +95,9 @@ impl KeyringCrypt {
         Some(key)
     }
 
-    /// Removes the key from the keyring (a signed-out Rust app keeps none); a missing entry is fine.
+    /// Removes the key from the keyring and from memory; a missing entry is fine. Sign-out does this (through
+    /// `Crypt::forget`) so a session file that could not be deleted can never be read again; the next sign-in makes a
+    /// new key.
     pub fn forget_key(&self) {
         *self.key.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Ok(entry) = keyring::Entry::new(&self.service, &self.account) {
@@ -127,6 +129,10 @@ impl Crypt for KeyringCrypt {
             .key()
             .ok_or_else(|| io::Error::other("the system keyring is not available"))?;
         open(&key, sealed)
+    }
+
+    fn forget(&self) {
+        self.forget_key();
     }
 }
 
@@ -216,6 +222,13 @@ mod tests {
             );
             assert!(s.take(&[cookie]).unwrap());
             assert!(file.exists());
+            // control: with the key in place a new instance reads the session
+            let mut control = InstagramSession::new(
+                file.clone(),
+                Arc::new(KeyringCrypt::with_entry(KEYRING_SERVICE, &account)),
+            );
+            control.load();
+            assert!(control.signed_in());
             // the key goes missing: a new one is made, the old file no longer opens
             crypt.0.forget_key();
             let mut again = InstagramSession::new(
@@ -224,8 +237,34 @@ mod tests {
             );
             again.load();
             assert!(!again.signed_in());
-            // the entry the second instance recreated is removed by the guard below
-            let _guard = Cleanup(KeyringCrypt::with_entry(KEYRING_SERVICE, &account));
+            // `crypt`'s guard removes the entry `again` recreated
+        }
+
+        #[test]
+        fn sign_out_removes_the_key_from_the_credential_manager() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("instagram-session.bin");
+            let crypt = test_crypt();
+            let account = crypt.0.account.clone();
+            let mut s = InstagramSession::new(
+                file,
+                Arc::new(KeyringCrypt::with_entry(KEYRING_SERVICE, &account)),
+            );
+            s.take(&[BrowserCookie {
+                domain: ".instagram.com".into(),
+                host_only: false,
+                path: "/".into(),
+                secure: true,
+                expires: 0.0,
+                name: "sessionid".into(),
+                value: "v".into(),
+                http_only: None,
+                same_site: None,
+            }])
+            .unwrap();
+            s.clear().unwrap();
+            let entry = keyring::Entry::new(KEYRING_SERVICE, &account).unwrap();
+            assert!(matches!(entry.get_secret(), Err(keyring::Error::NoEntry)));
         }
     }
 }
