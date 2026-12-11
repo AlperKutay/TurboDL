@@ -137,13 +137,11 @@ impl Default for KeyringCrypt {
 }
 
 impl Crypt for KeyringCrypt {
-    /// Whether the keyring can be reached; writes nothing.
+    /// Whether this platform has a keyring store at all (`Entry::new` fails with no default store); touches no
+    /// credential. A store that fails later (locked, unreadable) shows up as errors from `encrypt`/`decrypt`.
     fn available(&self) -> bool {
         let _lock = store_lock();
-        let Ok(entry) = self.entry() else {
-            return false;
-        };
-        matches!(entry.get_secret(), Ok(_) | Err(keyring::Error::NoEntry))
+        self.entry().is_ok()
     }
 
     fn encrypt(&self, plain: &[u8]) -> io::Result<Vec<u8>> {
@@ -191,7 +189,7 @@ mod tests {
         assert!(open(&key, b"not ours, but long enough to have a nonce").is_err());
     }
 
-    /// Real Windows Credential Manager entries: three tests, one entry each, one at a time, always cleaned up.
+    /// Opt-in (`#[ignore]`, `TURBODL_REAL_STORE=1`): real Windows Credential Manager entries: three tests, one entry each, one at a time, always cleaned up.
     #[cfg(windows)]
     mod real_keyring {
         use super::*;
@@ -211,6 +209,11 @@ mod tests {
 
         impl TestEntry {
             fn new() -> Self {
+                assert_eq!(
+                    std::env::var("TURBODL_REAL_STORE").as_deref(),
+                    Ok("1"),
+                    "set TURBODL_REAL_STORE=1 to run tests against the real credential store"
+                );
                 let serial = REAL_STORE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
                 let account = format!("{SESSION_KEY_ACCOUNT}-test-{}", uuid::Uuid::new_v4());
                 assert_ne!(account, SESSION_KEY_ACCOUNT);
@@ -266,6 +269,7 @@ mod tests {
         }
 
         #[test]
+        #[ignore = "touches the real OS credential store; run with TURBODL_REAL_STORE=1 cargo test -- --ignored"]
         fn a_real_credential_manager_entry_keeps_a_session_across_instances() {
             let entry = TestEntry::new();
             let sealed = entry.crypt.encrypt(b"cookies").unwrap();
@@ -274,6 +278,7 @@ mod tests {
         }
 
         #[test]
+        #[ignore = "touches the real OS credential store; run with TURBODL_REAL_STORE=1 cargo test -- --ignored"]
         fn reading_never_creates_a_key() {
             let entry = TestEntry::new();
             assert!(entry.crypt.available());
@@ -292,6 +297,7 @@ mod tests {
         }
 
         #[test]
+        #[ignore = "touches the real OS credential store; run with TURBODL_REAL_STORE=1 cargo test -- --ignored"]
         fn a_lost_key_reads_the_session_as_signed_out_and_sign_out_removes_the_key() {
             let entry = TestEntry::new();
             let dir = tempfile::tempdir().unwrap();

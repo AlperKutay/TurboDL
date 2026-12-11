@@ -14,6 +14,8 @@ use crate::model::BrowserCookie;
 
 /// The system's secret store as the session needs it (Electron's `safeStorage` in the TS).
 pub trait Crypt: Send + Sync {
+    /// Whether there is a store at all. `false` means a memory-only session; a store that exists but fails (locked,
+    /// unreadable) is `true` and shows up as errors from `encrypt`/`decrypt`, which the session reports.
     fn available(&self) -> bool;
     fn encrypt(&self, plain: &[u8]) -> io::Result<Vec<u8>>;
     fn decrypt(&self, sealed: &[u8]) -> io::Result<Vec<u8>>;
@@ -418,29 +420,66 @@ mod tests {
     }
 
     #[test]
-    fn clear_reports_a_key_that_could_not_be_destroyed_after_the_file_error() {
-        struct StuckKey;
-        impl Crypt for StuckKey {
-            fn available(&self) -> bool {
-                true
-            }
-            fn encrypt(&self, plain: &[u8]) -> io::Result<Vec<u8>> {
-                Ok(plain.to_vec())
-            }
-            fn decrypt(&self, sealed: &[u8]) -> io::Result<Vec<u8>> {
-                Ok(sealed.to_vec())
-            }
-            fn forget(&self) -> io::Result<()> {
-                Err(io::Error::other("key delete failed"))
-            }
-        }
+    fn clear_reports_a_key_that_could_not_be_destroyed() {
         let (_d, file, _s) = fixture(true);
-        let mut s = InstagramSession::new(file, Arc::new(StuckKey));
+        let mut s = InstagramSession::new(file.clone(), Arc::new(StuckKey));
         s.take(&[session_cookie()]).unwrap();
         let err = s.clear().unwrap_err();
         assert_eq!(err.to_string(), "key delete failed");
         // the file is gone anyway
+        assert!(!file.exists());
         assert!(!s.signed_in());
+    }
+
+    #[test]
+    fn clear_reports_the_file_error_before_the_key_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // both deletes fail: the file cannot be removed, and neither can the key
+        let stuck = dir.path().join("instagram-session.bin");
+        fs::create_dir(&stuck).unwrap();
+        fs::write(stuck.join("x"), b"x").unwrap();
+        let mut s = InstagramSession::new(stuck, Arc::new(StuckKey));
+        let err = s.clear().unwrap_err();
+        assert_ne!(err.to_string(), "key delete failed");
+    }
+
+    /// A store that is there but fails: it can't encrypt and can't destroy its key.
+    struct StuckKey;
+    impl Crypt for StuckKey {
+        fn available(&self) -> bool {
+            true
+        }
+        fn encrypt(&self, plain: &[u8]) -> io::Result<Vec<u8>> {
+            Ok(plain.to_vec())
+        }
+        fn decrypt(&self, sealed: &[u8]) -> io::Result<Vec<u8>> {
+            Ok(sealed.to_vec())
+        }
+        fn forget(&self) -> io::Result<()> {
+            Err(io::Error::other("key delete failed"))
+        }
+    }
+
+    #[test]
+    fn a_store_that_is_there_but_fails_to_encrypt_is_reported_not_skipped() {
+        struct Failing;
+        impl Crypt for Failing {
+            fn available(&self) -> bool {
+                true
+            }
+            fn encrypt(&self, _: &[u8]) -> io::Result<Vec<u8>> {
+                Err(io::Error::other("keyring read failed"))
+            }
+            fn decrypt(&self, sealed: &[u8]) -> io::Result<Vec<u8>> {
+                Ok(sealed.to_vec())
+            }
+        }
+        let (_d, file, _s) = fixture(true);
+        let mut s = InstagramSession::new(file.clone(), Arc::new(Failing));
+        let err = s.take(&[session_cookie()]).unwrap_err();
+        assert_eq!(err.to_string(), "keyring read failed");
+        assert!(s.signed_in());
+        assert!(!file.exists());
     }
 
     #[test]
