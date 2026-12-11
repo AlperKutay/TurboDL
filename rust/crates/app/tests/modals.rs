@@ -1,18 +1,20 @@
 //! The dialogs' forms without a window: Add URL (`AddUrlModal.tsx` and `MainWindow.tsx`'s
 //! `HTTP_LINK`, `clipboardUrl` and paste handler), Delete (`DeleteModal.tsx`), Refresh link
 //! (`RefreshUrlModal.tsx`) and the confirmation window (`NewDownloadWindow.tsx`), plus the rule
-//! that a pending download gets one window however often its id is reported.
+//! that a pending confirmation (a download or a video page) gets one window however often its
+//! id is reported.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use turbodl_app::pending::{DownloadDecision, PendingDownload};
-use turbodl_app::ui::confirm_window::{ConfirmForm, ConfirmWindows};
+use turbodl_app::ui::confirm_window::{ConfirmForm, ConfirmWindows, Contents};
+use turbodl_app::ui::media_window;
 use turbodl_app::ui::modals::add_url::{self, AddUrlForm, clipboard_url, is_http_link};
 use turbodl_app::ui::modals::delete::DeleteForm;
 use turbodl_app::ui::modals::refresh_url::RefreshForm;
 use turbodl_core::manager::Mode;
-use turbodl_core::model::{CaptureSource, Category, DownloadKind, NewDownload};
+use turbodl_core::model::{CaptureSource, Category, DownloadKind, NewDownload, PendingMedia};
 
 #[test]
 fn http_link_is_the_ts_rule() {
@@ -95,6 +97,16 @@ fn a_pasted_link_is_submitted_straight_away_once() {
 
     let mut empty = AddUrlForm::new(String::new(), true);
     assert_eq!(empty.auto_submit(), None);
+}
+
+/// `AddUrlModal.tsx`'s help line, with "⌘V" written "Cmd+V" (the fonts have no ⌘).
+#[test]
+fn add_url_says_a_video_page_opens_the_quality_window() {
+    assert_eq!(
+        add_url::HELP,
+        "If you enter a video page (for example YouTube), the quality window opens. In the main \
+         window, Ctrl+V (Cmd+V on Mac) adds the copied link directly."
+    );
 }
 
 #[test]
@@ -248,6 +260,46 @@ fn a_pending_download_gets_one_window() {
     assert_eq!(windows.ids(), ["p2"]);
 }
 
+fn media(id: &str) -> PendingMedia {
+    PendingMedia {
+        pending_id: id.to_string(),
+        page_url: "https://video.example/w".into(),
+        title: String::new(),
+        items: Vec::new(),
+        headers: BTreeMap::new(),
+        default_dir: "C:/dl/Video".into(),
+        cookie_jar: Vec::new(),
+        use_login: false,
+    }
+}
+
+/// A video page gets its own kind of window, once, beside the downloads' (`windows.ts`: titled
+/// "Download video", 640×560).
+#[test]
+fn a_video_page_gets_one_download_video_window() {
+    let mut windows = ConfirmWindows::default();
+    assert!(windows.open(pending("p1", None, true)));
+    assert!(windows.open_media(media("m1")));
+    assert!(!windows.open_media(media("m1")), "reported again");
+    assert!(
+        !windows.open(pending("m1", None, true)),
+        "an id has one window"
+    );
+    assert_eq!(windows.ids(), ["p1", "m1"]);
+    let window = windows.get("m1").unwrap();
+    let window = window.lock().unwrap();
+    assert!(matches!(window.contents, Contents::Media(_)));
+    assert_eq!(
+        window.contents.title_and_size(),
+        ("Download video", [640.0, 560.0])
+    );
+    let download = windows.get("p1").unwrap();
+    assert_eq!(
+        download.lock().unwrap().contents.title_and_size(),
+        ("New download", [580.0, 420.0])
+    );
+}
+
 #[test]
 fn the_dialogs_text_has_its_glyphs_in_the_fonts() {
     let ctx = eframe::egui::Context::default();
@@ -262,6 +314,9 @@ fn the_dialogs_text_has_its_glyphs_in_the_fonts() {
         "https://…",
         "Browse…",
         "1 download(s) will be removed from the list.",
+        media_window::INSPECTING,
+        media_window::READING_QUALITIES,
+        &media_window::short_url(&format!("https://h/{}", "x".repeat(60))),
     ] {
         let missing: String = text
             .chars()

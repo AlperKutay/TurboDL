@@ -36,6 +36,7 @@ fn view(id: &str, patch: impl FnOnce(&mut DownloadView)) -> DownloadView {
             via_scheduler: false,
             created_at: 1,
             completed_at: None,
+            extra: Default::default(),
         },
         speed: 0.0,
         eta: None,

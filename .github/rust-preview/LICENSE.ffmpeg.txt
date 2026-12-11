@@ -1,0 +1,7 @@
+ffmpeg in this archive
+======================
+
+The ffmpeg next to turbodl-app is an unmodified FFmpeg build by BtbN (the "gpl" variant for linux64, ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz):
+https://github.com/BtbN/FFmpeg-Builds
+
+FFmpeg is free software. This build is licensed under the GNU General Public License; "./ffmpeg -L" prints the exact licence. The licence text comes with BtbN's archive at the address above, where the scripts the build is made with are too. FFmpeg's source code: https://ffmpeg.org/download.html. FFmpeg's licensing notes: https://ffmpeg.org/legal.html

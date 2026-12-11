@@ -5,6 +5,10 @@
 //! Download later / Cancel answer `AppCore` and close it. Closing the window cancels, as in TS
 //! (`onDialogClosed`).
 //!
+//! A video page waiting for its choice gets the other kind of confirmation window, "Download
+//! video" (`media_window.rs`), with the same machinery: one window per pending id, closing it
+//! cancels.
+//!
 //! The windows are egui deferred viewports: the main window declares them in each of its passes
 //! (it keeps running while hidden in the tray, see `MainWindow::logic`), and each one repaints on
 //! its own.
@@ -20,9 +24,10 @@ use eframe::egui::{
 use turbodl_core::filename::sanitize_filename;
 use turbodl_core::format::format_size;
 use turbodl_core::manager::Mode;
-use turbodl_core::model::{Category, NewDownload};
+use turbodl_core::model::{Category, DecisionMode, NewDownload, PendingMedia};
 
 use super::icons::{self, IconName};
+use super::media_window::{self, MediaAction, MediaWindow};
 use super::modals::{ButtonKind, button, error_text, input};
 use super::model::category_icon;
 use super::theme::{paint_gradient, palette_of};
@@ -291,18 +296,41 @@ fn body(ui: &mut egui::Ui, form: &mut ConfirmForm) -> Option<ConfirmAction> {
     browse.then_some(ConfirmAction::Browse)
 }
 
-/// One confirmation window: its form and whether it is done.
+/// What a confirmation window holds: a download's form, or a video page's window.
+pub enum Contents {
+    Download(Box<ConfirmForm>),
+    Media(Box<MediaWindow>),
+}
+
+impl Contents {
+    /// The OS window's title and size (`windows.ts` `openDialog`).
+    pub fn title_and_size(&self) -> (&'static str, [f32; 2]) {
+        match self {
+            Contents::Download(_) => (TITLE, SIZE),
+            Contents::Media(_) => (media_window::TITLE, media_window::SIZE),
+        }
+    }
+
+    fn picked(&mut self, folder: Option<PathBuf>) {
+        match self {
+            Contents::Download(form) => form.picked(folder),
+            Contents::Media(media) => media.form.picked(folder),
+        }
+    }
+}
+
+/// One confirmation window: what it shows and whether it is done.
 pub struct ConfirmWindow {
-    pub form: ConfirmForm,
+    pub contents: Contents,
     closed: bool,
     /// The folder picker's answer, while it is open.
     pick: Option<mpsc::Receiver<Option<PathBuf>>>,
 }
 
 impl ConfirmWindow {
-    fn new(pending: PendingDownload) -> Self {
+    fn new(contents: Contents) -> Self {
         Self {
-            form: ConfirmForm::new(pending),
+            contents,
             closed: false,
             pick: None,
         }
@@ -316,13 +344,30 @@ impl ConfirmWindow {
     pub fn is_closed(&self) -> bool {
         self.closed
     }
+
+    /// Takes the answers a video window waits for (closing it once its choice was taken);
+    /// `true` when one came.
+    fn poll(&mut self) -> bool {
+        let Contents::Media(media) = &mut self.contents else {
+            return false;
+        };
+        let polled = media.poll();
+        if polled.done {
+            self.close();
+        }
+        polled.changed
+    }
 }
 
 fn lock(window: &Mutex<ConfirmWindow>) -> MutexGuard<'_, ConfirmWindow> {
     window.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The open confirmation windows, oldest first: one per pending download.
+fn viewport_id(pending_id: &str) -> ViewportId {
+    ViewportId::from_hash_of(("turbodl-confirm", pending_id))
+}
+
+/// The open confirmation windows, oldest first: one per pending confirmation, of either kind.
 #[derive(Default)]
 pub struct ConfirmWindows {
     windows: Vec<(String, Arc<Mutex<ConfirmWindow>>)>,
@@ -333,12 +378,24 @@ impl ConfirmWindows {
     /// Opens a window for `pending` unless one is open for its id (the snapshot, `PendingOpened`
     /// and a `Resync` can all report the same id). `true` when it opened one.
     pub fn open(&mut self, pending: PendingDownload) -> bool {
-        if self.is_open(&pending.pending_id) {
+        let id = pending.pending_id.clone();
+        self.push(id, || {
+            Contents::Download(Box::new(ConfirmForm::new(pending)))
+        })
+    }
+
+    /// [`Self::open`] for a video page: the "Download video" window.
+    pub fn open_media(&mut self, pending: PendingMedia) -> bool {
+        let id = pending.pending_id.clone();
+        self.push(id, || Contents::Media(Box::new(MediaWindow::new(pending))))
+    }
+
+    fn push(&mut self, id: String, contents: impl FnOnce() -> Contents) -> bool {
+        if self.is_open(&id) {
             return false;
         }
-        let id = pending.pending_id.clone();
         self.windows
-            .push((id, Arc::new(Mutex::new(ConfirmWindow::new(pending)))));
+            .push((id, Arc::new(Mutex::new(ConfirmWindow::new(contents())))));
         true
     }
 
@@ -364,6 +421,22 @@ impl ConfirmWindows {
         self.windows.len() != before
     }
 
+    /// Runs the video windows' commands from the main window's logic: starts the probes they
+    /// asked for and takes the answers that came, repainting each window that got one. (The core
+    /// wakes only the main window when a command ends, and a deferred window runs only when it is
+    /// repainted.) A window whose choice was taken closes ([`Self::prune`] drops it).
+    pub fn poll(&self, ctx: &egui::Context, core: &Arc<AppCore>) {
+        for (id, window) in &self.windows {
+            let mut window = lock(window);
+            if let Contents::Media(media) = &mut window.contents {
+                media.start_probes(core);
+            }
+            if window.poll() {
+                ctx.request_repaint_of(viewport_id(id));
+            }
+        }
+    }
+
     /// Declares every open window for this pass of the main window.
     pub fn show(&mut self, ctx: &egui::Context, core: &Arc<AppCore>) {
         let icon = self
@@ -373,24 +446,28 @@ impl ConfirmWindows {
             })
             .clone();
         for (id, window) in &self.windows {
+            let (title, size) = lock(window).contents.title_and_size();
             let builder = ViewportBuilder::default()
-                .with_title(TITLE)
-                .with_inner_size(SIZE)
+                .with_title(title)
+                .with_inner_size(size)
                 .with_min_inner_size(MIN_SIZE)
                 .with_minimize_button(false)
                 .with_maximize_button(false)
                 .with_window_level(WindowLevel::AlwaysOnTop)
                 .with_icon(icon.clone());
             let (id, window, core) = (id.clone(), window.clone(), core.clone());
-            ctx.show_viewport_deferred(
-                ViewportId::from_hash_of(("turbodl-confirm", &id)),
-                builder,
-                move |ui, class| {
-                    run(ui, class, &id, &mut lock(&window), &core);
-                },
-            )
+            ctx.show_viewport_deferred(viewport_id(&id), builder, move |ui, class| {
+                run(ui, class, &id, &mut lock(&window), &core);
+            })
         }
     }
+}
+
+/// What a window's contents asked of the window.
+enum WindowAction {
+    Close,
+    /// Open the folder picker in this folder.
+    Browse(String),
 }
 
 /// One pass of a confirmation window.
@@ -399,12 +476,14 @@ fn run(
     _class: ViewportClass,
     pending_id: &str,
     window: &mut ConfirmWindow,
-    core: &AppCore,
+    core: &Arc<AppCore>,
 ) {
+    let ctx = ui.ctx().clone();
+    window.poll();
     if window.is_closed() {
+        ctx.request_repaint_of(ViewportId::ROOT);
         return;
     }
-    let ctx = ui.ctx().clone();
     if let Some(rx) = &window.pick {
         let answer = match rx.try_recv() {
             Ok(folder) => Some(folder),
@@ -413,46 +492,94 @@ fn run(
         };
         if let Some(folder) = answer {
             window.pick = None;
-            window.form.picked(folder);
+            window.contents.picked(folder);
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
         }
     }
-    let action = if ui.input(|i| i.viewport().close_requested()) {
-        Some(ConfirmAction::Cancel)
-    } else {
-        draw(ui, &mut window.form)
+    let close_requested = ui.input(|i| i.viewport().close_requested());
+    let action = match &mut window.contents {
+        Contents::Download(form) => run_download(ui, close_requested, pending_id, form, core),
+        Contents::Media(media) => run_media(ui, close_requested, pending_id, media, core),
     };
     match action {
-        Some(ConfirmAction::Now | ConfirmAction::Later) => {
-            let mode = if action == Some(ConfirmAction::Now) {
-                Mode::Now
-            } else {
-                Mode::Later
-            };
-            if let Some(decision) = window.form.decision(mode)
-                && window
-                    .form
-                    .finish(core.confirm_download(pending_id, decision))
-            {
-                window.close();
-            }
-        }
-        Some(ConfirmAction::Cancel) => {
-            core.cancel_pending(pending_id);
-            window.close();
-        }
-        Some(ConfirmAction::Browse) => {
-            if let Some(dir) = window.form.start_pick() {
-                // the picker has no parent window: an always-on-top window could hide it
-                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
-                window.pick = Some(pick_folder(&ctx, dir));
-            }
+        Some(WindowAction::Close) => window.close(),
+        Some(WindowAction::Browse(dir)) => {
+            // the picker has no parent window: an always-on-top window could hide it
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
+            window.pick = Some(pick_folder(&ctx, dir));
         }
         None => {}
     }
     if window.is_closed() {
         ctx.request_repaint_of(ViewportId::ROOT);
     }
+}
+
+/// One pass of a download's window: the core takes the choice at once.
+fn run_download(
+    ui: &mut egui::Ui,
+    close_requested: bool,
+    pending_id: &str,
+    form: &mut ConfirmForm,
+    core: &AppCore,
+) -> Option<WindowAction> {
+    let action = if close_requested {
+        Some(ConfirmAction::Cancel)
+    } else {
+        draw(ui, form)
+    };
+    match action? {
+        action @ (ConfirmAction::Now | ConfirmAction::Later) => {
+            let mode = if action == ConfirmAction::Now {
+                Mode::Now
+            } else {
+                Mode::Later
+            };
+            let decision = form.decision(mode)?;
+            form.finish(core.confirm_download(pending_id, decision))
+                .then_some(WindowAction::Close)
+        }
+        ConfirmAction::Cancel => {
+            core.cancel_pending(pending_id);
+            Some(WindowAction::Close)
+        }
+        ConfirmAction::Browse => form.start_pick().map(WindowAction::Browse),
+    }
+}
+
+/// One pass of a video page's window: probes and the choice go to the core through `spawn`; the
+/// window closes once the choice was taken ([`ConfirmWindow::poll`]).
+fn run_media(
+    ui: &mut egui::Ui,
+    close_requested: bool,
+    pending_id: &str,
+    media: &mut MediaWindow,
+    core: &Arc<AppCore>,
+) -> Option<WindowAction> {
+    let action = if close_requested {
+        Some(MediaAction::Cancel)
+    } else {
+        media_window::draw(ui, &mut media.form)
+    };
+    let result = match action {
+        Some(MediaAction::Now) => {
+            media.submit(core, DecisionMode::Now);
+            None
+        }
+        Some(MediaAction::Later) => {
+            media.submit(core, DecisionMode::Later);
+            None
+        }
+        Some(MediaAction::Cancel) => {
+            core.cancel_pending(pending_id);
+            Some(WindowAction::Close)
+        }
+        Some(MediaAction::Browse) => media.form.start_pick().map(WindowAction::Browse),
+        None => None,
+    };
+    // what a click asked for (Get qualities, a stream item)
+    media.start_probes(core);
+    result
 }
 
 /// The system's folder picker (TS `chooseFolder`), on a thread of its own so no window waits for

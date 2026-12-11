@@ -158,6 +158,22 @@ jobs:
         run: cargo test --release
       - name: Build
         run: cargo build --release -p turbodl-app
+      # ffmpeg goes next to the binary (a release build looks only there); ffmpeg-static comes with the pnpm install
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install ffmpeg
+        working-directory: .
+        run: pnpm install --frozen-lockfile
+      # Linux: BtbN's ffmpeg, which uses the system's glibc (ffmpeg-static's crashes there)
+      - name: Linux ffmpeg
+        if: runner.os == 'Linux'
+        working-directory: .
+        run: node apps/desktop/scripts/fetch-ffmpeg-linux.mjs
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -168,6 +184,10 @@ jobs:
           New-Item -ItemType Directory -Force $dir | Out-Null
           Copy-Item rust/target/release/turbodl-app.exe $dir
           Copy-Item .github/rust-preview/README.txt $dir
+          $ff = "apps/desktop/node_modules/ffmpeg-static"
+          Copy-Item "$ff/ffmpeg.exe" $dir
+          # ffmpeg-static only warns when it could not fetch these: the archive must not ship without them
+          Copy-Item "$ff/ffmpeg.exe.LICENSE", "$ff/ffmpeg.exe.README" $dir -ErrorAction Stop
           Compress-Archive -Path "$dir/*" -DestinationPath "rust-preview-out/TurboDL-rust-preview-$tag-windows-x64.zip"
       - name: Package (macOS)
         if: runner.os == 'macOS'
@@ -176,7 +196,14 @@ jobs:
           tag="${GITHUB_REF_NAME//\//-}"
           mkdir -p rust-preview-out/pkg
           cp rust/target/release/turbodl-app .github/rust-preview/README.txt rust-preview-out/pkg/
-          (cd rust-preview-out/pkg && zip -q "../TurboDL-rust-preview-$tag-macos-arm64.zip" turbodl-app README.txt)
+          ff=apps/desktop/node_modules/ffmpeg-static
+          cp "$ff/ffmpeg" rust-preview-out/pkg/
+          # ffmpeg-static only warns when it could not fetch these: the archive must not ship without them
+          cp "$ff/ffmpeg.LICENSE" "$ff/ffmpeg.README" rust-preview-out/pkg/
+          # ffmpeg-static fetches the build for the runner's CPU: it must be the Apple Silicon one
+          file rust-preview-out/pkg/ffmpeg | grep arm64
+          chmod +x rust-preview-out/pkg/ffmpeg
+          (cd rust-preview-out/pkg && zip -q "../TurboDL-rust-preview-$tag-macos-arm64.zip" *)
       - name: Package (Linux)
         if: runner.os == 'Linux'
         working-directory: .
@@ -184,7 +211,10 @@ jobs:
           tag="${GITHUB_REF_NAME//\//-}"
           mkdir -p rust-preview-out/pkg
           cp rust/target/release/turbodl-app .github/rust-preview/README.txt rust-preview-out/pkg/
-          tar -C rust-preview-out/pkg -czf "rust-preview-out/TurboDL-rust-preview-$tag-linux-x64.tar.gz" turbodl-app README.txt
+          cp apps/desktop/build/ffmpeg-linux/ffmpeg rust-preview-out/pkg/
+          # fetch-ffmpeg-linux.mjs keeps only bin/ffmpeg from BtbN's archive: a note points to its licence
+          cp .github/rust-preview/LICENSE.ffmpeg.txt rust-preview-out/pkg/
+          tar -C rust-preview-out/pkg -czf "rust-preview-out/TurboDL-rust-preview-$tag-linux-x64.tar.gz" turbodl-app ffmpeg README.txt LICENSE.ffmpeg.txt
       - uses: actions/upload-artifact@v4
         with:
           name: installer-rust-${{ matrix.label }}

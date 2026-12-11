@@ -121,10 +121,9 @@ pub enum AddUrlAction {
     Submit,
 }
 
-/// The help line under the field. TS's first sentence (a video page opens the quality window) is
-/// left out: there are no video downloads in this build. "⌘V" reads "Cmd+V": egui's fonts have no
-/// ⌘ glyph.
-pub const HELP: &str = "In the main window, Ctrl+V (Cmd+V on Mac) adds the copied link directly.";
+/// The help line under the field. "⌘V" reads "Cmd+V": egui's fonts have no ⌘ glyph.
+pub const HELP: &str = "If you enter a video page (for example YouTube), the quality window opens. \
+                        In the main window, Ctrl+V (Cmd+V on Mac) adds the copied link directly.";
 
 pub fn show(ctx: &egui::Context, form: &mut AddUrlForm) -> Shown<AddUrlAction> {
     super::show(

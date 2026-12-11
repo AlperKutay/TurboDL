@@ -16,14 +16,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared, join_all};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tokio::sync::broadcast;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::consts::TEMP_SUFFIX;
 use crate::engine::task::TaskHandle;
 use crate::filename::unique_name;
-use crate::model::{DownloadRecord, DownloadStatus, NewDownload, StateFile};
+use crate::media::stream_task::stream_temp_files;
+use crate::model::{
+    DownloadKind, DownloadRecord, DownloadStatus, NewDownload, StateFile, YtdlpOptions,
+};
 use crate::settings::Settings;
 use crate::store::JsonStore;
 
@@ -102,14 +105,17 @@ pub enum ManagerEvent {
     Idle,
 }
 
-/// The completed file, or the temp file of an unfinished download.
+/// The completed file, or the temp files of an unfinished download (none for yt-dlp's, which
+/// keeps its own part files).
 pub fn default_files_of(record: &DownloadRecord) -> Vec<PathBuf> {
     let dir = Path::new(&record.dir);
     if record.status == DownloadStatus::Completed {
-        vec![dir.join(&record.filename)]
-    } else {
-        // stream and yt-dlp downloads get their own temp files with the video engine
-        vec![dir.join(format!("{}{TEMP_SUFFIX}", record.filename))]
+        return vec![dir.join(&record.filename)];
+    }
+    match record.kind {
+        DownloadKind::Http => vec![dir.join(format!("{}{TEMP_SUFFIX}", record.filename))],
+        DownloadKind::Stream => stream_temp_files(record),
+        DownloadKind::Ytdlp => Vec::new(),
     }
 }
 
@@ -190,16 +196,14 @@ fn load_records(file: &Path) -> (Vec<DownloadRecord>, io::Result<()>) {
     let saved = if skipped { backup(file) } else { Ok(()) };
     (records, saved)
 }
-
-/// `ytdlp` without the stored browser cookies.
-fn public_ytdlp(ytdlp: &Value) -> Value {
-    let mut out = Map::new();
-    for key in ["formatSelector", "audioOnly"] {
-        if let Some(value) = ytdlp.get(key) {
-            out.insert(key.to_string(), value.clone());
-        }
+/// `ytdlp` without the stored browser cookies (and without fields only a newer build knows).
+fn public_ytdlp(ytdlp: &YtdlpOptions) -> YtdlpOptions {
+    YtdlpOptions {
+        format_selector: ytdlp.format_selector.clone(),
+        audio_only: ytdlp.audio_only,
+        cookies: None,
+        extra: serde_json::Map::new(),
     }
-    Value::Object(out)
 }
 
 /// Resolves once a run ended and `on_task_done` handled it.
@@ -249,6 +253,7 @@ impl State {
         record.headers = BTreeMap::new();
         record.ytdlp = record.ytdlp.as_ref().map(public_ytdlp);
         record.stream = None;
+        record.extra = serde_json::Map::new();
         DownloadView {
             record,
             speed: run.map_or(0.0, |r| r.task.speed()),
@@ -543,6 +548,7 @@ impl DownloadManager {
             via_scheduler: false,
             created_at: now_ms(),
             completed_at: None,
+            extra: serde_json::Map::new(),
         };
         st.records.push(record);
         st.dirty.insert(id.clone());

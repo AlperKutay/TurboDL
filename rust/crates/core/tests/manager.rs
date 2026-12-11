@@ -2,8 +2,7 @@
 //!
 //! Skipped until the scheduler slice: "keeps 'later' downloads scheduled until the scheduler
 //! activates them" (only its first half, `later_downloads_stay_scheduled`, is here) and "puts
-//! scheduler work back to 'scheduled' at the stop time". Skipped until the stream slice: "deletes a
-//! stream download's track files" (`defaultFilesOf` for stream records).
+//! scheduler work back to 'scheduled' at the stop time".
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -267,6 +266,7 @@ fn record(id: &str, status: DownloadStatus) -> DownloadRecord {
         via_scheduler: false,
         created_at: 1,
         completed_at: None,
+        extra: Default::default(),
     }
 }
 
@@ -380,14 +380,28 @@ async fn emits_views_without_cookies_with_live_speed() {
 async fn views_drop_stream_details_and_ytdlp_cookies() {
     let s = setup(0);
     let mut new = input("v.mp4");
-    new.ytdlp =
-        Some(json!({"formatSelector": "b", "audioOnly": false, "cookies": [{"name": "x"}]}));
-    new.stream = Some(json!({"output": "mp4", "tracks": []}));
+    new.ytdlp = Some(
+        serde_json::from_value(json!({
+            "formatSelector": "b", "audioOnly": false, "future": 1,
+            "cookies": [{
+                "domain": ".x.com", "hostOnly": false, "path": "/", "secure": true,
+                "expires": 0.5, "name": "x", "value": "y"
+            }]
+        }))
+        .unwrap(),
+    );
+    new.stream = Some(
+        serde_json::from_value(json!({
+            "origin": {"type": "hls", "url": "u", "variant": null},
+            "output": "mp4", "tracks": []
+        }))
+        .unwrap(),
+    );
     let rec = s.manager.add(new, Mode::Now);
     let view = s.manager.list().remove(0);
     assert_eq!(
-        view.record.ytdlp,
-        Some(json!({"formatSelector": "b", "audioOnly": false}))
+        serde_json::to_value(&view.record.ytdlp).unwrap(),
+        json!({"formatSelector": "b", "audioOnly": false})
     );
     assert_eq!(view.record.stream, None);
     assert_eq!(view.speed, 0.0);
@@ -398,7 +412,7 @@ async fn views_drop_stream_details_and_ytdlp_cookies() {
     assert_eq!(value["eta"], serde_json::Value::Null);
     // the stored record keeps them
     let stored = s.manager.get(&rec.id).unwrap();
-    assert!(stored.ytdlp.unwrap().get("cookies").is_some());
+    assert!(stored.ytdlp.unwrap().cookies.is_some());
     assert!(stored.stream.is_some());
 }
 
@@ -502,10 +516,26 @@ fn default_files_of_is_the_temp_file_until_completed() {
     rec.dir = "/d".into();
     let temp = PathBuf::from("/d").join(format!("K.mp4{TEMP_SUFFIX}"));
     assert_eq!(default_files_of(&rec), std::slice::from_ref(&temp));
+    // yt-dlp keeps its own part files, as in the TS
     rec.kind = DownloadKind::Ytdlp;
-    assert_eq!(default_files_of(&rec), [temp]);
+    assert!(default_files_of(&rec).is_empty());
     rec.status = DownloadStatus::Completed;
     assert_eq!(default_files_of(&rec), [PathBuf::from("/d").join("K.mp4")]);
+}
+
+#[test]
+fn deletes_a_stream_downloads_track_files() {
+    let rec: DownloadRecord = serde_json::from_value(json!({
+        "id": "s", "kind": "stream", "url": "https://v.example/w", "filename": "K.mp4", "dir": "/d",
+        "category": "video", "size": null, "received": 0, "status": "paused", "headers": { "Cookie": "x" },
+        "resumable": true, "segments": [], "viaScheduler": false, "createdAt": 0,
+        "stream": { "origin": { "type": "ytdlp", "pageUrl": "https://v.example/w", "formatSelector": "b", "cookies": [] },
+                    "output": "mp4", "tracks": [{ "id": "v", "role": "video", "ext": "mp4", "done": false }] }
+    }))
+    .unwrap();
+    let files = default_files_of(&rec);
+    assert!(files.contains(&PathBuf::from("/d").join("K.mp4.turbodl-t0.turbodl")));
+    assert!(files.contains(&PathBuf::from("/d").join("K.mp4.turbodl-mux")));
 }
 
 #[tokio::test]
@@ -547,6 +577,29 @@ async fn loads_state_record_by_record_and_backs_up_a_file_with_bad_records() {
     assert_eq!(list[0].record.id, "good");
     let bak = s.dir.path().join("state.json.bak");
     assert_eq!(fs::read_to_string(bak).unwrap(), text);
+}
+
+#[tokio::test]
+async fn loads_an_electron_ytdlp_record_with_fractional_sizes_and_keeps_unknown_fields() {
+    let mut rec = serde_json::to_value(record("yt", DownloadStatus::Paused)).unwrap();
+    rec["kind"] = json!("ytdlp");
+    rec["size"] = json!(123456789.5);
+    rec["received"] = json!(1000.25);
+    rec["ytdlp"] = json!({"formatSelector": "b", "audioOnly": false});
+    rec["futureField"] = json!("kept");
+    let text = serde_json::to_string(&json!({"version": 1, "downloads": [rec]})).unwrap();
+    let s = setup_with(2, Some(text.as_bytes()));
+    let list = s.manager.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].record.size, Some(123456789));
+    assert_eq!(list[0].record.received, 1000);
+    assert!(!s.dir.path().join("state.json.bak").exists());
+    // the next save writes integers and keeps the unknown field
+    s.manager.add(input("b"), Mode::Later);
+    let saved: serde_json::Value = serde_json::to_value(s.saved().downloads.remove(0)).unwrap();
+    assert_eq!(saved["size"], json!(123456789));
+    assert_eq!(saved["received"], json!(1000));
+    assert_eq!(saved["futureField"], json!("kept"));
 }
 
 #[tokio::test]

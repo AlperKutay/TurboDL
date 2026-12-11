@@ -11,7 +11,7 @@ serde_json.workspace = true
 regex.workspace = true
 url.workspace = true
 percent-encoding.workspace = true
-tokio = { workspace = true, features = ["macros", "sync", "net"] }
+tokio = { workspace = true, features = ["macros", "sync", "net", "fs", "io-util", "process"] }
 tokio-util.workspace = true
 reqwest.workspace = true
 futures-util.workspace = true
@@ -19,6 +19,17 @@ bytes = "1"
 axum = { version = "0.8", default-features = false, features = ["tokio"] }
 async-trait = "0.1"
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+roxmltree = "0.21"
+aes = "0.9"
+cbc = "0.2"
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 sha2 = "0.10"

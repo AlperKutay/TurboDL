@@ -25,7 +25,7 @@ fn record_round_trips_electron_json() {
             {"start": 2097152, "end": 3145727, "received": 0}
         ],
         "ytdlp": {"formatSelector": "best", "audioOnly": false},
-        "stream": {"origin": {"type": "hls", "url": "u", "variant": null}, "future": {"a": [1, 2]}},
+        "stream": {"origin": {"type": "hls", "url": "u", "variant": null}, "output": "mp4", "tracks": [], "future": {"a": [1, 2]}},
         "viaScheduler": false,
         "createdAt": 1760000000000i64,
         "completedAt": 1760000005000i64
