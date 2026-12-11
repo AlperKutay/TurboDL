@@ -10,6 +10,10 @@ use turbodl_core::model::{Category, DownloadKind, DownloadStatus, Segment};
 
 use crate::core::BridgeStatus;
 
+/// How a captured media item reads in the video window ("HLS stream", ...): core's text, so the
+/// UI modules don't reach into the media engine.
+pub use turbodl_core::media::describe_media;
+
 /// The sidebar's status filters (TS `Filter` with `kind: "status"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusFilter {

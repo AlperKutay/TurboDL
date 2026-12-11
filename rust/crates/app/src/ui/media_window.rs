@@ -16,7 +16,6 @@ use eframe::egui::{
     Stroke, vec2,
 };
 use turbodl_core::format::format_size;
-use turbodl_core::media::describe_media;
 use turbodl_core::model::{
     DecisionMode, FormatsResult, MediaChoice, MediaDecision, MediaFormatOption, MediaItem,
     MediaKind, PendingMedia,
@@ -25,6 +24,7 @@ use url::Url;
 
 use super::icons::{self, IconName};
 use super::modals::{ButtonKind, button, error_text, input};
+use super::model::describe_media;
 use super::theme::{paint_gradient, palette_of};
 use crate::core::{AppCore, Reply};
 
