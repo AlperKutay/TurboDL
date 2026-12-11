@@ -307,3 +307,73 @@ fn browse_asks_one_folder_at_a_time() {
     assert_eq!(form.dir, PathBuf::from("E:/clips").to_string_lossy());
     assert!(!form.is_picking());
 }
+
+/// The window drawn at its size (640×560): a quality never wraps inside its box
+/// (`.choices.compact` wraps whole boxes to the next row), and every box stays inside the window.
+#[test]
+fn qualities_wrap_as_whole_boxes() {
+    use eframe::egui::{self, Pos2, RawInput, Rect, Vec2, pos2};
+    use turbodl_app::ui::{icons, media_window, theme};
+
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    icons::install(&ctx);
+    ctx.enable_accesskit();
+    let labels = [
+        "1080p60 · 5.0 Mbps",
+        "720p · 2.8 Mbps",
+        "480p · 1.2 Mbps",
+        "360p · 0.8 Mbps",
+        "Audio only (MP3)",
+    ];
+    let mut form = MediaForm::new(pending("Page", vec![hls()]));
+    form.stream_answer(
+        0,
+        FormatsResult::Ok {
+            title: "Page".into(),
+            options: labels
+                .iter()
+                .map(|label| MediaFormatOption {
+                    label: label.to_string(),
+                    ..option(label)
+                })
+                .collect(),
+            used_login: false,
+        },
+    );
+    let mut output = None;
+    for _ in 0..3 {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 560.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            media_window::draw(ui, &mut form);
+        });
+        out.textures_delta.clear();
+        output = Some(out);
+    }
+    let update = output.unwrap().platform_output.accesskit_update.unwrap();
+    let rect_of = |label: &str| {
+        let b = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("no {label}"));
+        Rect::from_min_max(
+            pos2(b.x0 as f32, b.y0 as f32),
+            pos2(b.x1 as f32, b.y1 as f32),
+        )
+    };
+    let height = rect_of(labels[0]).height();
+    for label in labels {
+        let rect = rect_of(label);
+        assert!(
+            (rect.height() - height).abs() < 0.5,
+            "{label} is {} high, the first {height}",
+            rect.height()
+        );
+        assert!(rect.max.x <= 620.5, "{label} ends at {}", rect.max.x);
+    }
+}

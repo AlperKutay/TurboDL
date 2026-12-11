@@ -479,6 +479,7 @@ fn choice(ui: &mut egui::Ui, checked: bool, main: &str, row: Option<(&str, &str,
             let mut clicked = false;
             match row {
                 None => {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     clicked |= ui
                         .radio(checked, RichText::new(main).strong().color(p.text))
                         .clicked();
@@ -512,6 +513,10 @@ fn choice(ui: &mut egui::Ui, checked: bool, main: &str, row: Option<(&str, &str,
     shown.inner || area.clicked()
 }
 
+/// What a `.compact .choice` adds to its text and radio button: the padding (10 a side) and the
+/// border (1 a side).
+const COMPACT_EXTRA: f32 = 22.0;
+
 /// The `.choices.compact` qualities, wrapping; the one clicked.
 fn quality_list(
     ui: &mut egui::Ui,
@@ -522,6 +527,22 @@ fn quality_list(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for option in options {
+            // a box that doesn't fit what is left of the row starts the next one (egui only
+            // wraps widgets, and would wrap the text inside the box instead)
+            let text = ui
+                .painter()
+                .layout_no_wrap(
+                    option.label.clone(),
+                    egui::TextStyle::Body.resolve(ui.style()),
+                    egui::Color32::WHITE,
+                )
+                .size()
+                .x;
+            let spacing = ui.spacing();
+            let width = text + spacing.icon_width + spacing.icon_spacing + COMPACT_EXTRA;
+            if ui.available_size_before_wrap().x < width {
+                ui.end_row();
+            }
             if choice(ui, checked(&option.id), &option.label, None) {
                 picked = Some(option.clone());
             }
