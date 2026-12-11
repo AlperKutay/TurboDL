@@ -158,7 +158,7 @@ jobs:
         run: cargo test --release
       - name: Build
         run: cargo build --release -p turbodl-app
-      # ffmpeg goes next to the binary (the app looks there first); ffmpeg-static comes with the pnpm install
+      # ffmpeg goes next to the binary (a release build looks only there); ffmpeg-static comes with the pnpm install
       - uses: pnpm/action-setup@v4
         with:
           version: 11.1.3
