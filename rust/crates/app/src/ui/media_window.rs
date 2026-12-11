@@ -22,6 +22,7 @@ use turbodl_core::model::{
 };
 use url::Url;
 
+use super::confirm_window::StateIds;
 use super::fonts;
 use super::icons::{self, IconName};
 use super::modals::{ButtonKind, button, error_text, input};
@@ -117,6 +118,8 @@ pub struct MediaForm {
     busy: bool,
     pub error: Option<String>,
     picking: bool,
+    /// The widget state this form leaves in egui's memory.
+    pub(crate) owned: StateIds,
 }
 
 impl MediaForm {
@@ -133,6 +136,7 @@ impl MediaForm {
             busy: false,
             error: None,
             picking: false,
+            owned: StateIds::default(),
         };
         if form.pending.items.is_empty() {
             form.load_formats();
@@ -569,7 +573,9 @@ pub fn draw(ui: &mut egui::Ui, form: &mut MediaForm) -> Option<MediaAction> {
     if ui.input(|i| i.key_pressed(Key::Escape)) {
         action = Some(MediaAction::Cancel);
     }
-    let footer = egui::Panel::bottom(("media-actions", form.pending_id().to_string()))
+    let footer_salt = ("media-actions", form.pending_id().to_string());
+    form.owned.record(ui.scope_id().with(&footer_salt));
+    let footer = egui::Panel::bottom(footer_salt)
         .resizable(false)
         .show_separator_line(false)
         .frame(Frame::new().fill(p.panel).inner_margin(Margin {
@@ -603,11 +609,12 @@ pub fn draw(ui: &mut egui::Ui, form: &mut MediaForm) -> Option<MediaAction> {
         }))
         .show(ui, |ui| {
             let id = form.pending_id().to_string();
-            egui::ScrollArea::vertical()
+            let scroll = egui::ScrollArea::vertical()
                 .id_salt(("media-body", &id))
                 .auto_shrink([false, false])
-                .show(ui, |ui| ui.push_id(id, |ui| body(ui, form)).inner)
-                .inner
+                .show(ui, |ui| ui.push_id(id, |ui| body(ui, form)).inner);
+            form.owned.record(scroll.id);
+            scroll.inner
         })
         .inner;
     action.or(footer).or(body)
@@ -657,13 +664,14 @@ fn body(ui: &mut egui::Ui, form: &mut MediaForm) -> Option<MediaAction> {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             browse = button(ui, "Browse…", ButtonKind::Plain, !form.is_picking());
-            input(
+            let dir = input(
                 ui,
                 &mut form.dir,
                 "",
                 ui.available_width(),
                 "Save to folder",
             );
+            form.owned.record(dir.id);
         });
     });
     ui.add_space(12.0);

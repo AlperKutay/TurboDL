@@ -5,7 +5,7 @@
 //! Clicking a notification (TS: reveal the file) is not part of this slice: on Windows it needs a
 //! registered activator, so a click does nothing.
 
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use tokio::task::JoinHandle;
 
@@ -37,14 +37,24 @@ pub fn register_app_id(key: &str) -> std::io::Result<()> {
     key.set_value("DisplayName", &APP_NAME)
 }
 
+/// Runs `register` the first time only (per `once`); a failure is reported and not retried.
+pub fn register_once(once: &Once, register: impl FnOnce() -> std::io::Result<()>) {
+    once.call_once(|| {
+        if let Err(err) = register() {
+            eprintln!("Cannot register the notification identity: {err}");
+        }
+    });
+}
+
 /// The desktop's notifications, through `notify-rust`.
 pub struct SystemNotifier;
 
 impl Notifier for SystemNotifier {
     fn notify(&self, title: &str, body: &str) {
         #[cfg(windows)]
-        if let Err(err) = register_app_id(APP_ID_KEY) {
-            eprintln!("Cannot register the notification identity: {err}");
+        {
+            static REGISTERED: Once = Once::new();
+            register_once(&REGISTERED, || register_app_id(APP_ID_KEY));
         }
         let mut note = notify_rust::Notification::new();
         note.summary(title).body(body);

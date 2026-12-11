@@ -594,7 +594,7 @@ impl MainWindow {
             }
         }
         self.confirms.poll(ctx, &self.core);
-        changed |= self.confirms.prune();
+        changed |= self.confirms.prune(ctx);
         if changed {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint_of(ViewportId::ROOT);
