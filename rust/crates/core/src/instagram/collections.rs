@@ -2,7 +2,6 @@
 //! `collections_cache`.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use tokio::time::Instant;
 
@@ -35,20 +34,21 @@ impl Default for CollectionsOptions {
 }
 
 /// ms a look at the page, or a scroll, may take
-const LOOK: u64 = 2000;
+pub const LOOK: u64 = 2000;
 /// looks without a new collection, after a scroll, before the list counts as complete
-const QUIET_LOOKS: u32 = 4;
+pub const QUIET_LOOKS: u32 = 4;
 
 /// The account's collections, read from its desktop saved page (Instagram's REST list isn't open to web clients),
-/// scrolled once per new batch while more are listed. `None` when the page listed nothing in time; the page is
-/// closed afterwards (also when this is dropped midway).
+/// scrolled once per new batch while more are listed. `None` when the page listed nothing in time; the reason when
+/// no page could be opened (no browser, say). The page is closed afterwards, without waiting for the teardown (also
+/// when this is dropped midway).
 pub async fn load_collections(
     page: Arc<dyn PageDriver>,
     username: &str,
     o: &CollectionsOptions,
-) -> Option<Vec<SavedCollection>> {
+) -> Result<Option<Vec<SavedCollection>>, String> {
     let deadline = after(o.timeout);
-    let closing = Closing::new(page.clone());
+    let _closing = Closing::new(page.clone());
     let failed = start_load(
         page.clone(),
         format!("{}/{}/saved/", o.site, encode_uri_component(username)),
@@ -60,7 +60,7 @@ pub async fn load_collections(
     let mut quiet = 0;
     while Instant::now() < deadline {
         sleep(o.poll).await;
-        if failed.load(Ordering::SeqCst) || on_sign_in_page(&page.final_url()) {
+        if failed.get().is_some() || on_sign_in_page(&page.final_url()) {
             break;
         }
         let documents = within(page.documents(), Some(deadline.min(after(LOOK))), None).await;
@@ -85,6 +85,10 @@ pub async fn load_collections(
             }
         }
     }
-    closing.close().await;
-    (!list.is_empty()).then_some(list)
+    if list.is_empty()
+        && let Some(message) = failed.get()
+    {
+        return Err(message.clone());
+    }
+    Ok((!list.is_empty()).then_some(list))
 }

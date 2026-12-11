@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use turbodl_core::instagram::backup::SourceError;
 use turbodl_core::instagram::driver::Answer;
 use turbodl_core::instagram::fake_page::{FakePage, FakeScript};
 use turbodl_core::instagram::reading::Report;
@@ -73,6 +74,13 @@ fn failure<T>(result: Result<T, SavedError>) -> Option<SavedErrorKind> {
     result.err().map(|e| e.kind)
 }
 
+/// The push-back a load's error is, if it is one.
+fn load_failure(result: Result<(), SourceError>) -> Option<SavedErrorKind> {
+    result
+        .err()
+        .and_then(|e| e.downcast_ref::<SavedError>().map(|s| s.kind))
+}
+
 fn codes(page: &turbodl_core::instagram::saved::SavedPage) -> Vec<&str> {
     page.posts
         .iter()
@@ -133,7 +141,7 @@ async fn doesnt_take_a_rest_shaped_answer_from_another_address_for_the_tagged_po
             ..options()
         },
     );
-    assert_eq!(failure(f.load().await), Some(BadAnswer));
+    assert_eq!(load_failure(f.load().await), Some(BadAnswer));
     let documents: Vec<Vec<String>> = reports
         .lock()
         .unwrap()
@@ -179,9 +187,12 @@ async fn a_failed_load_may_be_tried_again() {
         },
     );
     let (a, b) = tokio::join!(f.load(), f.load());
-    assert_eq!([failure(a), failure(b)], [Some(BadAnswer), Some(BadAnswer)]);
+    assert_eq!(
+        [load_failure(a), load_failure(b)],
+        [Some(BadAnswer), Some(BadAnswer)]
+    );
     assert_eq!(page.record().loads.len(), 1);
-    assert_eq!(failure(f.load().await), Some(BadAnswer));
+    assert_eq!(load_failure(f.load().await), Some(BadAnswer));
     assert_eq!(page.record().loads.len(), 2);
 }
 
@@ -223,7 +234,7 @@ async fn answers_signed_out_for_instagrams_sign_in_page() {
             ..options()
         },
     );
-    assert_eq!(failure(f.load().await), Some(SignedOut));
+    assert_eq!(load_failure(f.load().await), Some(SignedOut));
     assert!(reports.lock().unwrap().is_empty());
 }
 
@@ -241,7 +252,7 @@ async fn reports_a_page_that_shows_only_the_profile_as_everyone_sees_it_as_any_p
             ..options()
         },
     );
-    assert_eq!(failure(f.load().await), Some(BadAnswer));
+    assert_eq!(load_failure(f.load().await), Some(BadAnswer));
     let documents: Vec<Vec<String>> = reports
         .lock()
         .unwrap()
@@ -263,7 +274,7 @@ async fn reports_what_the_page_held_and_says_it_cant_read_it_when_nothing_readab
             ..options()
         },
     );
-    assert_eq!(failure(f.load().await), Some(BadAnswer));
+    assert_eq!(load_failure(f.load().await), Some(BadAnswer));
     assert_eq!(
         *reports.lock().unwrap(),
         [(
@@ -350,4 +361,26 @@ async fn works_as_a_tagged_source() {
     assert_eq!(source.page(None, None).await.unwrap().posts.len(), 2);
     source.close();
     assert!(page.record().closed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn says_why_when_the_page_cant_be_opened() {
+    let (reports, report) = reporting();
+    let page = FakePage::new(FakeScript {
+        steps: vec![vec![]],
+        load_error: Some("No Chrome or Edge was found.".into()),
+        ..FakeScript::default()
+    });
+    let f = feed(
+        &page,
+        TaggedFeedOptions {
+            report: Some(report),
+            ..options()
+        },
+    );
+    let err = f.load().await.unwrap_err();
+    assert!(err.downcast_ref::<SavedError>().is_none());
+    assert_eq!(err.to_string(), "No Chrome or Edge was found.");
+    // nothing to dump: no page ever opened
+    assert!(reports.lock().unwrap().is_empty());
 }

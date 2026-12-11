@@ -1,6 +1,6 @@
 //! A profile page read page by page, signed in or as signed-out visitors see it (TS `profile-feed.ts`).
 
-use std::sync::atomic::Ordering;
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use futures_util::FutureExt;
@@ -59,7 +59,8 @@ impl SignedOutState {
     }
 
     /// The look under way, or one through `driver`'s scripts begun now. It runs on its own task to its end, also
-    /// when every read waiting for it is called off; once it ends, the next stale id begins another.
+    /// when every read waiting for it is called off; once it ends, the next stale id begins another. Whoever saw it
+    /// end calls [`Self::done`].
     fn rescan(&'static self, driver: Arc<dyn ProfileDriver>) -> Rescan {
         let mut slot = self.slot();
         if let Some(running) = slot.as_ref() {
@@ -78,6 +79,17 @@ impl SignedOutState {
         .shared();
         *slot = Some(running.clone());
         running
+    }
+}
+
+impl SignedOutState {
+    /// `look` has ended: it is no longer the one under way. The look's task clears it itself as it ends; this
+    /// covers a task that never ran (dropped with its runtime), whose look would otherwise stay "under way".
+    fn done(&self, look: &Rescan) {
+        let mut slot = self.slot();
+        if slot.as_ref().is_some_and(|running| running.ptr_eq(look)) {
+            *slot = None;
+        }
     }
 }
 
@@ -157,7 +169,40 @@ struct Inner {
 /// Instagram's own signed-out query. Keeps nothing per caller, so the grid and a backup page through it alike.
 pub struct ProfileFeed {
     inner: Arc<Inner>,
-    loading: LoadOnce<Result<InstagramProfile, SavedError>>,
+    loading: LoadOnce<Result<InstagramProfile, LoadError>>,
+}
+
+/// Why a first load failed: Instagram's answer (signed out, nothing readable), or no page at all (no browser, say),
+/// with the reason for the user. Cloned for every caller of a shared load; given out as a [`SourceError`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LoadError {
+    Saved(SavedError),
+    Failed(String),
+}
+
+impl LoadError {
+    /// A `SavedError` boxed as it is (so `failed_page`/`push_back` find it), a reason as its text.
+    pub(crate) fn into_source(self) -> SourceError {
+        match self {
+            Self::Saved(e) => Box::new(e),
+            Self::Failed(message) => message.into(),
+        }
+    }
+}
+
+impl From<SavedError> for LoadError {
+    fn from(e: SavedError) -> Self {
+        Self::Saved(e)
+    }
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Saved(e) => e.fmt(f),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
 }
 
 impl ProfileFeed {
@@ -198,10 +243,14 @@ impl ProfileFeed {
     }
 
     /// Loads the profile page once and waits for the profile and its first posts. Everyone asking meanwhile gets
-    /// the same outcome; a failed load may be tried again.
-    pub async fn profile(&self) -> Result<InstagramProfile, SavedError> {
+    /// the same outcome; a failed load may be tried again. Fails with a [`SavedError`] (boxed as it is: signed
+    /// out, nothing readable), or with the reason in words when no page could be opened (no browser, say).
+    pub async fn profile(&self) -> Result<InstagramProfile, SourceError> {
         let inner = self.inner.clone();
-        self.loading.get(move || inner.load().boxed()).await
+        self.loading
+            .get(move || inner.load().boxed())
+            .await
+            .map_err(LoadError::into_source)
     }
 
     /// No cursor: the posts the page loaded; otherwise the page after it. Fails with a [`SavedError`] (boxed as
@@ -300,7 +349,7 @@ impl Inner {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    async fn load(self: Arc<Self>) -> Result<InstagramProfile, SavedError> {
+    async fn load(self: Arc<Self>) -> Result<InstagramProfile, LoadError> {
         let o = &self.o;
         let driver = &self.driver;
         let deadline = after(o.first_load);
@@ -312,11 +361,11 @@ impl Inner {
         let mut last_look = false;
         while !last_look {
             last_look = Instant::now() >= deadline;
-            if failed.load(Ordering::SeqCst) {
-                break;
+            if let Some(message) = failed.get() {
+                return Err(LoadError::Failed(message.clone()));
             }
             if on_sign_in_page(&driver.final_url()) {
-                return Err(SavedError::new(SavedErrorKind::SignedOut));
+                return Err(SavedError::new(SavedErrorKind::SignedOut).into());
             }
             let mut documents = within(driver.documents(), Some(after(LOOK)), None)
                 .await
@@ -389,13 +438,13 @@ impl Inner {
                 return Ok(open.profile);
             }
             if signed_out_profile_view(&documents, &self.username) {
-                return Err(SavedError::new(SavedErrorKind::SignedOut));
+                return Err(SavedError::new(SavedErrorKind::SignedOut).into());
             }
             if !last_look {
                 sleep(o.poll).await;
             }
         }
-        Err(bad_answer())
+        Err(bad_answer().into())
     }
 
     /// One of Instagram's signed-out queries, its answer read by `read`. An unknown id, or an answer without what
@@ -444,7 +493,9 @@ impl Inner {
                     mine.get_or_insert_with(|| self.o.signed_out.rescan(self.driver.clone()))
                         .clone()
                 };
-                within(rescan, None, cancel).await;
+                if within(rescan.clone(), None, cancel).await.is_some() {
+                    self.o.signed_out.done(&rescan);
+                }
             }
         }
     }
@@ -496,6 +547,81 @@ pub fn on_sign_in_page(address: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A state of its own, as in the integration tests.
+    fn own_state() -> &'static SignedOutState {
+        let ids: &'static OperationIds = Box::leak(Box::new(OperationIds::new()));
+        Box::leak(Box::new(SignedOutState::new(ids)))
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_look_whose_task_never_ran_doesnt_hold_the_slot() {
+        use super::super::fake_page::{FakePage, FakeScript};
+        const LOGGED_OUT: &str = include_str!(
+            "../../../../../packages/shared/src/instagram/fixtures/instagram-profile-loggedout.json"
+        );
+        const STALE: &str = r#"{"errors":[{"message":"A server error missing_required_variable_value occured."}],"data":null}"#;
+        let state = own_state();
+        let defines = format!(
+            "__d(\"{SIGNED_OUT_POSTS_QUERY}_instagramRelayOperation\",[],(function(t,n,r,o,a,i){{a.exports=\"111\"}}),null);"
+        );
+        // a profile seen signed out whose query id is always stale
+        let stale_page = || {
+            FakePage::new(FakeScript {
+                steps: vec![serde_json::from_str(LOGGED_OUT).unwrap()],
+                queries: vec![Ok(Some(Answer {
+                    status: 200,
+                    text: STALE.into(),
+                }))],
+                ..FakeScript::default()
+            })
+        };
+        let feed = |page: &FakePage| {
+            ProfileFeed::new(
+                Arc::new(page.clone()),
+                "sample.user",
+                ProfileFeedOptions {
+                    poll: 5,
+                    op_wait: 10,
+                    signed_out: state,
+                    ..ProfileFeedOptions::default()
+                },
+            )
+        };
+        // the runtime goes away before the look's task ever runs
+        let never = FakePage::new(FakeScript::default());
+        runtime().block_on(async {
+            // nobody waits for it here: the look is left to its task, which never runs
+            drop(state.rescan(Arc::new(never.clone())));
+        });
+        runtime().block_on(async {
+            // the first feed to meet a stale id waits for that look (over at once) and sees it end
+            let a = stale_page();
+            let fa = feed(&a);
+            fa.profile().await.unwrap();
+            state.ids.note(&defines);
+            let err = fa.page(Some("c1"), None).await.unwrap_err();
+            assert_eq!(err.to_string(), STALE_SIGNED_OUT);
+            assert_eq!(a.record().rescans, 0);
+            // so the next one looks for itself
+            let b = stale_page();
+            let fb = feed(&b);
+            fb.profile().await.unwrap();
+            state.ids.note(&defines);
+            let err = fb.page(Some("c1"), None).await.unwrap_err();
+            assert_eq!(err.to_string(), STALE_SIGNED_OUT);
+            assert_eq!(b.record().rescans, 1);
+        });
+        assert_eq!(never.record().rescans, 0);
+        assert!(state.slot().is_none());
+    }
 
     #[test]
     fn a_page_goes_on_only_with_more_and_a_cursor() {

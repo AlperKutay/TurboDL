@@ -1,7 +1,6 @@
 //! Reads a post's, story's or highlight's items from its page in a hidden browser tab (TS `finder.ts`).
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -31,6 +30,8 @@ pub enum FindOutcome {
     /// Read signed out, the post exists but Instagram shows it only to signed-in visitors.
     SignInOnly,
     Nothing,
+    /// No page could be opened (no browser, say): the reason, for the user.
+    Failed(String),
 }
 
 /// Opens a hidden page for each look (the app's browser pages, or a stand-in in tests).
@@ -66,7 +67,7 @@ impl Default for FinderOptions {
 const SITE: &str = "https://www.instagram.com";
 
 /// ms one look at the page may take
-const LOOK: u64 = 3000;
+pub const LOOK: u64 = 3000;
 
 /// The page a link's items are read from; profiles and saved pages are read elsewhere.
 pub fn page_for(link: &InstagramLink, site: &str) -> Option<String> {
@@ -114,10 +115,9 @@ impl InstagramFinder {
         }
         let deadline = after(self.o.timeout);
         let page = (self.page)();
-        let closing = Closing::new(page.clone());
-        let outcome = self.look(&page, link, url, deadline, cancel).await;
-        closing.close().await;
-        outcome
+        // closed once the look ends, without waiting for the teardown
+        let _closing = Closing::new(page.clone());
+        self.look(&page, link, url, deadline, cancel).await
     }
 
     async fn look(
@@ -131,8 +131,8 @@ impl InstagramFinder {
         let failed = start_load(page.clone(), url.clone()).await;
         let mut documents: Vec<String> = Vec::new();
         loop {
-            if failed.load(Ordering::SeqCst) {
-                return FindOutcome::Nothing;
+            if let Some(message) = failed.get() {
+                return FindOutcome::Failed(message.clone());
             }
             if let Some(landing) = sign_in_landing(&page.final_url()) {
                 return landing;

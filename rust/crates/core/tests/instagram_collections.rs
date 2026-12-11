@@ -52,7 +52,9 @@ async fn load(
     page: &FakePage,
     o: CollectionsOptions,
 ) -> Option<Vec<turbodl_core::instagram::saved::SavedCollection>> {
-    load_collections(Arc::new(page.clone()), "sample.user", &o).await
+    load_collections(Arc::new(page.clone()), "sample.user", &o)
+        .await
+        .unwrap()
 }
 
 #[tokio::test(start_paused = true)]
@@ -72,14 +74,14 @@ async fn scrolls_once_per_new_batch_until_the_page_says_there_are_no_more() {
         record.loads,
         ["https://www.instagram.com/sample.user/saved/"]
     );
-    assert!(record.closed);
+    assert!(page.wait_closed().await);
 }
 
 #[tokio::test(start_paused = true)]
 async fn answers_none_when_the_page_lists_nothing_in_time() {
     let page = scrolled(vec![vec![]]);
     assert_eq!(load(&page, options(100, 10)).await, None);
-    assert!(page.record().closed);
+    assert!(page.wait_closed().await);
 }
 
 #[tokio::test(start_paused = true)]
@@ -111,7 +113,7 @@ async fn stops_at_instagrams_sign_in_page_and_keeps_what_was_listed() {
     assert_eq!(load(&page, options(60_000, 10)).await, None);
     assert!(started.elapsed() < Duration::from_millis(2000));
     assert_eq!(page.record().looks, 0);
-    assert!(page.record().closed);
+    assert!(page.wait_closed().await);
 }
 
 #[tokio::test(start_paused = true)]
@@ -126,4 +128,39 @@ async fn loads_from_the_stand_in_site_when_given_one() {
         page.record().loads,
         ["http://127.0.0.1:4567/sample.user/saved/"]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn says_why_when_the_page_cant_be_opened() {
+    let page = FakePage::new(FakeScript {
+        steps: vec![vec![]],
+        load_error: Some("No Chrome or Edge was found.".into()),
+        ..FakeScript::default()
+    });
+    let started = Instant::now();
+    let o = options(60_000, 10);
+    assert_eq!(
+        load_collections(Arc::new(page.clone()), "sample.user", &o).await,
+        Err("No Chrome or Edge was found.".to_string())
+    );
+    assert!(started.elapsed() < Duration::from_millis(2000));
+    assert!(page.wait_closed().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn answers_without_waiting_for_the_page_to_close() {
+    let page = FakePage::new(FakeScript {
+        steps: vec![vec![COLLECTIONS_1.into(), COLLECTIONS_2.into()]],
+        close_blocks: true,
+        ..FakeScript::default()
+    });
+    let o = options(2000, 10);
+    let listed = tokio::time::timeout(
+        Duration::from_secs(5),
+        load_collections(Arc::new(page.clone()), "sample.user", &o),
+    )
+    .await;
+    assert!(matches!(listed, Ok(Ok(Some(_)))));
+    page.release_close();
+    assert!(page.wait_closed().await);
 }

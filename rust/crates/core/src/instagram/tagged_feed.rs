@@ -1,6 +1,5 @@
 //! The posts a profile is tagged in, page by page, from its signed-in Tagged tab (TS `tagged-feed.ts`).
 
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
@@ -8,10 +7,11 @@ use futures_util::FutureExt;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::backup::SourceError;
 use super::driver::TaggedDriver;
 use super::options::encode_uri_component;
 use super::profile::ProfilePosts;
-use super::profile_feed::{LOOK, on_sign_in_page, resend_paging, to_page};
+use super::profile_feed::{LOOK, LoadError, on_sign_in_page, resend_paging, to_page};
 use super::reading::{LoadOnce, Report, after, sleep, start_load, within};
 use super::saved::{SavedError, SavedErrorKind, SavedPage};
 use super::tagged::{tagged_answer, tagged_posts};
@@ -19,9 +19,10 @@ use super::tagged::{tagged_answer, tagged_posts};
 /// A profile's tagged posts as the service needs them (`TaggedFeed` over a hidden page, or a demo).
 #[async_trait]
 pub trait TaggedSource: Send + Sync {
-    /// Loads `/<username>/tagged/` once; fails with signedOut on the sign-in page, badAnswer when nothing
-    /// readable came.
-    async fn load(&self) -> Result<(), SavedError>;
+    /// Loads `/<username>/tagged/` once; fails with a [`SavedError`] (boxed as it is): signedOut on the sign-in
+    /// page, badAnswer when nothing readable came; or with the reason in words when no page could be opened (no
+    /// browser, say).
+    async fn load(&self) -> Result<(), SourceError>;
     /// No cursor: the posts the page loaded.
     async fn page(
         &self,
@@ -69,7 +70,7 @@ struct Inner {
 /// signed-out view of the tab. Keeps nothing per caller.
 pub struct TaggedFeed {
     inner: Arc<Inner>,
-    loading: LoadOnce<Result<(), SavedError>>,
+    loading: LoadOnce<Result<(), LoadError>>,
 }
 
 impl TaggedFeed {
@@ -96,9 +97,12 @@ impl TaggedFeed {
 
 #[async_trait]
 impl TaggedSource for TaggedFeed {
-    async fn load(&self) -> Result<(), SavedError> {
+    async fn load(&self) -> Result<(), SourceError> {
         let inner = self.inner.clone();
-        self.loading.get(move || inner.read().boxed()).await
+        self.loading
+            .get(move || inner.read().boxed())
+            .await
+            .map_err(LoadError::into_source)
     }
 
     async fn page(
@@ -129,7 +133,7 @@ impl Inner {
         self.first.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    async fn read(self: Arc<Self>) -> Result<(), SavedError> {
+    async fn read(self: Arc<Self>) -> Result<(), LoadError> {
         let o = &self.o;
         let driver = &self.driver;
         let url = format!(
@@ -141,10 +145,14 @@ impl Inner {
         let failed = start_load(driver.clone(), url.clone()).await;
         let mut documents: Vec<String> = Vec::new();
         let mut last_look = false;
-        while !last_look && !failed.load(Ordering::SeqCst) {
+        while !last_look {
+            if let Some(message) = failed.get() {
+                // no page ever opened: nothing to report
+                return Err(LoadError::Failed(message.clone()));
+            }
             last_look = Instant::now() >= deadline;
             if on_sign_in_page(&driver.final_url()) {
-                return Err(SavedError::new(SavedErrorKind::SignedOut));
+                return Err(SavedError::new(SavedErrorKind::SignedOut).into());
             }
             if let Some(seen) = within(driver.documents(), Some(after(LOOK)), None).await {
                 documents = seen;
@@ -161,6 +169,6 @@ impl Inner {
         if let Some(report) = &o.report {
             report(&url, &documents);
         }
-        Err(SavedError::new(SavedErrorKind::BadAnswer))
+        Err(SavedError::new(SavedErrorKind::BadAnswer).into())
     }
 }

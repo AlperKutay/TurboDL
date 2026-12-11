@@ -6,14 +6,16 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 use turbodl_core::instagram::backup::{PageSource, SourceError};
-use turbodl_core::instagram::collections::{CollectionsOptions, load_collections};
+use turbodl_core::instagram::collections::{self, CollectionsOptions, load_collections};
 use turbodl_core::instagram::driver::{PageDriver, PageFactory, ProfileDriver, TaggedDriver};
 use turbodl_core::instagram::fake_page::{FakePage, FakePages, FakeScript};
-use turbodl_core::instagram::finder::{FinderOptions, InstagramFinder};
+use turbodl_core::instagram::finder::{self, FinderOptions, InstagramFinder};
 use turbodl_core::instagram::links::InstagramLink;
 use turbodl_core::instagram::posts_request::{posts_request, tagged_request};
 use turbodl_core::instagram::profile::SIGNED_OUT_POSTS_QUERY;
-use turbodl_core::instagram::profile_feed::{ProfileFeed, ProfileFeedOptions, SignedOutState};
+use turbodl_core::instagram::profile_feed::{
+    self, ProfileFeed, ProfileFeedOptions, SignedOutState,
+};
 use turbodl_core::instagram::saved::SavedPage;
 use turbodl_core::instagram::signed_out::OperationIds;
 use turbodl_core::instagram::tagged_feed::{TaggedFeed, TaggedFeedOptions, TaggedSource};
@@ -88,7 +90,7 @@ async fn every_reader_takes_a_factorys_page_and_its_futures_are_send() {
         timeout: 20,
         ..CollectionsOptions::default()
     };
-    assert_eq!(send(load_collections(saved, "someone", &o)).await, None);
+    assert_eq!(send(load_collections(saved, "someone", &o)).await, Ok(None));
 
     let driver: Arc<dyn ProfileDriver> = Arc::from(factory.open(&[], posts_request));
     let feed = ProfileFeed::new(
@@ -156,4 +158,41 @@ async fn a_signed_out_feed_pages_on_as_a_page_source_and_stops_when_called_off()
     let err = source.page(Some("c1".into()), &cancel).await.unwrap_err();
     assert_eq!(err.to_string(), "Cancelled.");
     assert!(page.record().queries.is_empty());
+}
+
+/// The waits are map 4.2's (the Electron app's), whatever the tests pass.
+#[test]
+fn the_readers_wait_as_the_electron_app_does() {
+    let f = FinderOptions::default();
+    assert_eq!((f.poll, f.timeout, finder::LOOK), (500, 12_000, 3000));
+    assert!(f.signed_in);
+    let c = CollectionsOptions::default();
+    assert_eq!(
+        (
+            c.poll,
+            c.timeout,
+            c.max_scrolls,
+            collections::QUIET_LOOKS,
+            collections::LOOK
+        ),
+        (500, 20_000, 10, 4, 2000)
+    );
+    let p = ProfileFeedOptions::default();
+    assert_eq!(
+        (
+            p.poll,
+            p.first_load,
+            p.tray_wait,
+            p.op_wait,
+            p.request_wait,
+            profile_feed::LOOK
+        ),
+        (500, 15_000, 2000, 3000, 6000, 3000)
+    );
+    assert!(!p.signed_in);
+    let t = TaggedFeedOptions::default();
+    assert_eq!((t.poll, t.first_load, t.request_wait), (500, 15_000, 6000));
+    for site in [&f.site, &c.site, &p.site, &t.site] {
+        assert_eq!(site, "https://www.instagram.com");
+    }
 }

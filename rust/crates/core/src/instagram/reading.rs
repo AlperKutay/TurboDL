@@ -5,8 +5,7 @@
 //! Time is Tokio's, so tests run on a paused clock.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::FutureExt;
@@ -63,8 +62,12 @@ pub fn after(ms: u64) -> Instant {
     Instant::now() + Duration::from_millis(ms)
 }
 
+/// Why a page couldn't be opened, once its load has failed (no browser, it didn't start, no page): set at most once,
+/// with the driver's message for the user.
+pub type LoadFailure = Arc<OnceLock<String>>;
+
 /// Starts loading `url` in `page` and doesn't wait for it (a load may never end: the readers look at the page while
-/// it loads). The flag turns true once the load has failed (no page could be opened).
+/// it loads). The answer holds the load's message once it has failed.
 ///
 /// The load runs on a runtime task of its own, never on the reader's thread nor a blocking one (on Linux the browser
 /// it starts dies with the thread that started it). The reader yields once so the load begins before its first look,
@@ -72,20 +75,21 @@ pub fn after(ms: u64) -> Instant {
 pub async fn start_load<D: PageDriver + ?Sized + 'static>(
     page: Arc<D>,
     url: String,
-) -> Arc<AtomicBool> {
-    let failed = Arc::new(AtomicBool::new(false));
-    let flag = failed.clone();
+) -> LoadFailure {
+    let failed = LoadFailure::default();
+    let failure = failed.clone();
     tokio::spawn(async move {
-        if page.load(&url).await.is_err() {
-            flag.store(true, Ordering::SeqCst);
+        if let Err(message) = page.load(&url).await {
+            let _ = failure.set(message);
         }
     });
     tokio::task::yield_now().await;
     failed
 }
 
-/// Closes a page however the reading ends: `close` when it ends, or on drop when the reading is dropped midway. A
-/// page's close may block (a browser killed, its profile removed), so it runs on a blocking thread.
+/// Closes a page when dropped, however the reading ends (done, or dropped midway). A page's close may block (a
+/// browser killed, its profile removed): inside a runtime it goes to a blocking thread and nobody waits for it, so
+/// an outcome or a cancel is never held up by the teardown; outside one it closes here.
 pub struct Closing {
     page: Option<Arc<dyn PageDriver>>,
 }
@@ -93,20 +97,6 @@ pub struct Closing {
 impl Closing {
     pub fn new(page: Arc<dyn PageDriver>) -> Self {
         Self { page: Some(page) }
-    }
-
-    /// Closes the page; done once it is closed.
-    pub async fn close(mut self) {
-        if let Some(page) = self.page.take() {
-            let closing = page.clone();
-            if tokio::task::spawn_blocking(move || closing.close())
-                .await
-                .is_err()
-            {
-                // the runtime is going away: close it here
-                page.close();
-            }
-        }
     }
 }
 
@@ -207,15 +197,15 @@ mod tests {
             None
         );
         assert_eq!(started.elapsed(), Duration::from_millis(20));
-        let ran = AtomicBool::new(false);
-        let work = async { ran.store(true, Ordering::SeqCst) };
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let work = async { ran.store(true, std::sync::atomic::Ordering::SeqCst) };
         assert_eq!(within(work, None, Some(&cancel)).await, None);
-        assert!(!ran.load(Ordering::SeqCst));
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test(start_paused = true)]
     async fn shares_one_load_and_tries_a_failed_one_again() {
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let once: LoadOnce<Result<usize, String>> = LoadOnce::default();
         let runs = Arc::new(AtomicUsize::new(0));
         let start = |fail: bool| {

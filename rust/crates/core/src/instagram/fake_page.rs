@@ -2,7 +2,8 @@
 //! the TS tests' `FakePage`/`FakeProfilePage`/`FakeTaggedPage`). Nothing here starts a browser.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
@@ -29,6 +30,8 @@ pub struct FakeScript {
     pub load_hangs: bool,
     /// The documents follow the scrolls instead of the looks (a page that lists more as it is scrolled).
     pub steps_by_scroll: bool,
+    /// `close` blocks its thread until `release_close` (a browser slow to go away).
+    pub close_blocks: bool,
     /// The answers to `resend` in turn; the last stays (`Ok(None)` when empty).
     pub resends: Vec<Result<Option<Answer>, SavedError>>,
     /// The answers to `signed_out_query` in turn; the last stays (`Ok(None)` when empty).
@@ -82,6 +85,8 @@ fn next<T: Clone>(queue: &mut VecDeque<T>) -> Option<T> {
 #[derive(Clone)]
 pub struct FakePage {
     state: Arc<Mutex<State>>,
+    /// Set once a blocking close may go on.
+    released: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl FakePage {
@@ -95,7 +100,28 @@ impl FakePage {
                 queries,
                 record: FakeRecord::default(),
             })),
+            released: Arc::default(),
         }
+    }
+
+    /// Lets a blocking `close` go on.
+    pub fn release_close(&self) {
+        let (released, wake) = &*self.released;
+        *released.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        wake.notify_all();
+    }
+
+    /// Whether the page gets closed within 10 s of real time: readers close it on another thread without waiting.
+    pub async fn wait_closed(&self) -> bool {
+        let waited = std::time::Instant::now();
+        while !self.record().closed {
+            if waited.elapsed() > Duration::from_secs(10) {
+                return false;
+            }
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -154,6 +180,13 @@ impl PageDriver for FakePage {
     }
 
     fn close(&self) {
+        if self.state().script.close_blocks {
+            let (released, wake) = &*self.released;
+            let mut go = released.lock().unwrap_or_else(|e| e.into_inner());
+            while !*go {
+                go = wake.wait(go).unwrap_or_else(|e| e.into_inner());
+            }
+        }
         self.state().record.closed = true;
     }
 }
@@ -345,6 +378,21 @@ mod tests {
                 .is_err()
         );
         assert_eq!(page.record().loads, ["https://www.instagram.com/a/"]);
+    }
+
+    #[tokio::test]
+    async fn a_blocking_close_waits_for_its_release() {
+        let page = FakePage::new(FakeScript {
+            close_blocks: true,
+            ..FakeScript::default()
+        });
+        let closing = page.clone();
+        let thread = std::thread::spawn(move || closing.close());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!page.record().closed);
+        page.release_close();
+        thread.join().unwrap();
+        assert!(page.wait_closed().await);
     }
 
     #[tokio::test]

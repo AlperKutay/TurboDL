@@ -137,10 +137,6 @@ fn feed(page: &FakePage, w: Waits) -> ProfileFeed {
     feed_on(Arc::new(page.clone()), state(), w)
 }
 
-fn failure<T>(result: Result<T, SavedError>) -> Option<SavedErrorKind> {
-    result.err().map(|e| e.kind)
-}
-
 /// The push-back a page's error is, if it is one.
 fn kind_of<T>(result: Result<T, SourceError>) -> Option<SavedErrorKind> {
     result
@@ -218,14 +214,14 @@ async fn answers_signed_out_for_instagrams_sign_in_page_and_for_the_page_everyon
         Some("https://www.instagram.com/accounts/login/?next=x"),
     );
     assert_eq!(
-        failure(feed(&login, WAITS).profile().await),
+        kind_of(feed(&login, WAITS).profile().await),
         Some(SignedOut)
     );
     let everyone =
         serde_json::json!({ "data": { "xig_user_by_igid_v2": { "username": "sample.user" } } })
             .to_string();
     let page = profile_page(vec![vec![everyone]], vec![], None);
-    assert_eq!(failure(feed(&page, WAITS).profile().await), Some(SignedOut));
+    assert_eq!(kind_of(feed(&page, WAITS).profile().await), Some(SignedOut));
 }
 
 #[tokio::test(start_paused = true)]
@@ -237,19 +233,29 @@ async fn gives_up_when_the_page_never_shows_the_profile() {
             ..WAITS
         },
     );
-    assert_eq!(failure(f.profile().await), Some(BadAnswer));
+    assert_eq!(kind_of(f.profile().await), Some(BadAnswer));
 }
 
 #[tokio::test(start_paused = true)]
-async fn gives_up_at_once_when_the_page_cant_be_opened() {
+async fn says_why_at_once_when_the_page_cant_be_opened() {
     let page = FakePage::new(FakeScript {
         steps: vec![vec![]],
-        load_error: Some("no browser".into()),
+        load_error: Some("No Chrome or Edge was found.".into()),
         ..FakeScript::default()
     });
+    let f = feed(&page, WAITS);
     let started = Instant::now();
-    assert_eq!(failure(feed(&page, WAITS).profile().await), Some(BadAnswer));
+    assert_eq!(
+        message_of(f.profile().await),
+        "No Chrome or Edge was found."
+    );
     assert!(started.elapsed() < Duration::from_millis(100));
+    // a failed load may be tried again, and says why again
+    assert_eq!(
+        message_of(f.profile().await),
+        "No Chrome or Edge was found."
+    );
+    assert_eq!(page.record().loads.len(), 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -961,19 +967,15 @@ async fn signed_out_stops_a_called_off_read_nothing_is_sent_and_no_retry_follows
     let stop = CancellationToken::new();
     let (read, ()) = tokio::join!(g.page(Some("c1"), Some(&stop)), async {
         until(|| during.rec().rescans == 1).await;
-        stop.cancel();
+        // the query went out with the read's own token: calling it off there calls off the read (a child token,
+        // or another, wouldn't reach `stop`)
+        let sent = during.rec().cancels[0].clone().expect("a token");
+        assert!(!sent.is_cancelled());
+        sent.cancel();
+        assert!(stop.is_cancelled());
     });
     assert_eq!(message_of(read), "Cancelled.");
-    {
-        let r = during.rec();
-        assert_eq!(r.queries.len(), 1);
-        // the query went out with the read's own token
-        assert!(
-            r.cancels[0]
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
-        );
-    }
+    assert_eq!(during.rec().queries.len(), 1);
     release.notify_one();
 }
 
@@ -1009,6 +1011,37 @@ async fn signed_out_a_called_off_read_leaves_the_look_through_the_scripts_runnin
         Some("c2")
     );
     assert_eq!(page.rec().rescans, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn signed_out_a_look_through_the_scripts_that_fails_ends_and_the_next_feed_looks_again() {
+    let s = state();
+    s.ids.note(&defines(SIGNED_OUT_POSTS_QUERY, "111"));
+    let broken = SignedOutPage::new(
+        vec![logged_out()],
+        s,
+        stale_but_222,
+        Arc::new(|| async { panic!("the look through the scripts broke") }.boxed()),
+    );
+    let f = on(&broken, s, WAITS);
+    f.profile().await.unwrap();
+    assert_eq!(message_of(f.page(Some("c1"), None).await), STALE_SIGNED_OUT);
+    assert_eq!(broken.rec().rescans, 1);
+    // the failed look is over: another feed that meets a stale id looks again
+    s.ids.note(&defines(SIGNED_OUT_POSTS_QUERY, "111"));
+    let next = SignedOutPage::new(
+        vec![logged_out()],
+        s,
+        stale_but_222,
+        rescan_noting(s.ids, defines(SIGNED_OUT_POSTS_QUERY, "222")),
+    );
+    let g = on(&next, s, WAITS);
+    g.profile().await.unwrap();
+    assert_eq!(
+        g.page(Some("c1"), None).await.unwrap().next.as_deref(),
+        Some("c2")
+    );
+    assert_eq!(next.rec().rescans, 1);
 }
 
 #[tokio::test(start_paused = true)]

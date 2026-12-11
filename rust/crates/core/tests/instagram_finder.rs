@@ -173,13 +173,19 @@ async fn answers_sign_in_for_instagrams_sign_in_and_check_pages() {
     ));
 }
 
-#[tokio::test(start_paused = true)]
-async fn answers_nothing_when_the_page_shows_nothing_in_time_and_reports_what_it_saw() {
+/// A report hook that keeps the addresses it got.
+fn reporting() -> (Arc<Mutex<Vec<String>>>, Report) {
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let report: Report = {
         let seen = seen.clone();
         Arc::new(move |url: &str, _documents: &[String]| seen.lock().unwrap().push(url.into()))
     };
+    (seen, report)
+}
+
+#[tokio::test(start_paused = true)]
+async fn answers_nothing_when_the_page_shows_nothing_in_time_and_reports_what_it_saw() {
+    let (seen, report) = reporting();
     let outcome = finder(&page(one(r#"{"unrelated":true}"#)), Some(report))
         .find(&post(), None)
         .await;
@@ -311,21 +317,24 @@ async fn gives_up_in_time_even_when_the_page_never_finishes_loading() {
         FindOutcome::Nothing
     );
     assert!(started.elapsed() < Duration::from_millis(2000));
-    assert!(page.record().closed);
+    assert!(page.wait_closed().await);
 }
 
 #[tokio::test(start_paused = true)]
-async fn answers_nothing_when_the_window_cant_be_made() {
+async fn says_why_when_the_window_cant_be_made() {
+    let (seen, report) = reporting();
     let page = FakePage::new(FakeScript {
         steps: vec![vec![]],
         load_error: Some("no window".into()),
         ..FakeScript::default()
     });
     assert_eq!(
-        finder(&page, None).find(&post(), None).await,
-        FindOutcome::Nothing
+        finder(&page, Some(report)).find(&post(), None).await,
+        FindOutcome::Failed("no window".into())
     );
-    assert!(page.record().closed);
+    // nothing to dump: no page ever opened
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(page.wait_closed().await);
 }
 
 #[tokio::test(start_paused = true)]
@@ -353,7 +362,22 @@ async fn stops_and_closes_the_page_when_the_search_is_called_off() {
         FindOutcome::Nothing
     );
     assert!(started.elapsed() < Duration::from_millis(2000));
-    assert!(page.record().closed);
+    assert!(page.wait_closed().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn answers_without_waiting_for_the_page_to_close() {
+    let page = FakePage::new(FakeScript {
+        steps: vec![vec![CAROUSEL.to_string()]],
+        close_blocks: true,
+        ..FakeScript::default()
+    });
+    let search = finder(&page, None);
+    let link = post();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), search.find(&link, None)).await;
+    assert!(matches!(outcome, Ok(FindOutcome::Items { .. })));
+    page.release_close();
+    assert!(page.wait_closed().await);
 }
 
 #[tokio::test(start_paused = true)]
@@ -362,10 +386,8 @@ async fn closes_the_page_afterwards_found_or_not() {
     finder(&found, None).find(&post(), None).await;
     let missing = page(vec![vec![]]);
     finder(&missing, None).find(&post(), None).await;
-    assert_eq!(
-        [found.record().closed, missing.record().closed],
-        [true, true]
-    );
+    assert!(found.wait_closed().await);
+    assert!(missing.wait_closed().await);
 }
 
 #[tokio::test(start_paused = true)]
@@ -379,13 +401,8 @@ async fn closes_the_page_when_the_search_is_dropped() {
             .await
             .is_err()
     );
-    // the drop guard closes it on a blocking thread: real time, with room for a busy machine
-    let waited = std::time::Instant::now();
-    while !page.record().closed && waited.elapsed() < Duration::from_secs(10) {
-        tokio::task::yield_now().await;
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(page.record().closed);
+    // the drop guard closes it on a blocking thread
+    assert!(page.wait_closed().await);
 }
 
 #[test]
