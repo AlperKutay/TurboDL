@@ -1,7 +1,8 @@
-//! `AppCore`: the controller behind the window (port of the download half of
+//! `AppCore`: the controller behind the window (port of the download and video halves of
 //! `apps/desktop/src/main/controller.ts` and the `ipc.ts` handlers the main window uses). It owns
-//! the data-folder lock, the settings, the download manager, the extension bridge and the
-//! downloads waiting for confirmation. The UI talks to nothing else.
+//! the data-folder lock, the settings, the download manager, the extension bridge, the video
+//! tools and the confirmations waiting in a window (downloads and video pages). The UI talks to
+//! nothing else.
 //!
 //! # Threads
 //!
@@ -9,12 +10,14 @@
 //! called from the UI thread, which has no runtime:
 //!
 //! - Quick commands (`snapshot`, `pause`, `resume`, `start_all`, `stop_all`, `refresh_url`,
-//!   `get_pending`, `confirm_download`, `cancel_pending`, `is_known_url`) are plain methods: they
-//!   take a lock, change memory and schedule their saves on the runtime. Callable from any thread.
-//! - Commands that wait on the network, the disk or the bridge (`add_url`, `remove`,
-//!   `update_settings`, `open_file`, `show_in_folder`, `shutdown`) are `async fn`s. The UI runs
-//!   them with [`AppCore::spawn`], which returns at once with a [`Reply`] it can poll each frame
-//!   (`try_take`) or drop (fire and forget).
+//!   `get_pending`, `get_pending_media`, `confirm_download`, `cancel_pending`, `is_known_url`,
+//!   `handle_media_request`) are plain methods: they take a lock, change memory and schedule their
+//!   saves on the runtime. Callable from any thread.
+//! - Commands that wait on the network, the disk, yt-dlp or the bridge (`add_url`, `remove`,
+//!   `update_settings`, `open_file`, `show_in_folder`, `probe_media_formats`, `probe_stream`,
+//!   `confirm_media`, `shutdown`) are `async fn`s. The UI runs them with [`AppCore::spawn`], which
+//!   returns at once with a [`Reply`] it can poll each frame (`try_take`) or drop (fire and
+//!   forget).
 //! - What changes on its own (download progress, completions, the bridge, settings, a new
 //!   confirmation) arrives as [`CoreEvent`]s from [`AppCore::subscribe`]. The waker set with
 //!   [`AppCore::set_waker`] runs after every event and every finished spawned command, so the UI
@@ -36,13 +39,16 @@
 //! [`AppCore::shutdown`] first lets the commands the UI started with [`AppCore::spawn`] finish
 //! (for at most [`StartOptions::quit_wait`]), so a delete clicked just before the window closed
 //! still drops the download and its files before state.json is written: abandoned half-way, the
-//! download would come back at the next start or its file would stay behind. Link checks are
-//! called off at once instead (they answer `TurboDL is quitting.`): nothing of theirs is saved.
+//! download would come back at the next start or its file would stay behind. Link checks and a
+//! video page's probes (the tools download, yt-dlp, a playlist) are called off at once instead
+//! (they answer `TurboDL is quitting.`, yt-dlp's tree is killed): nothing of theirs is saved. The
+//! weekly yt-dlp update started with the app is called off too.
 //! New `spawn`s from then on never run. A settings change still running then (e.g. stuck in a
 //! bridge rebind) holds the quit no longer than `quit_wait` either. After that, commands do
 //! nothing: `add_url` and extension requests answer `TurboDL is quitting.`, settings are neither
 //! changed nor saved, the bridge never binds again.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::future::Future;
@@ -59,21 +65,35 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use turbodl_core::bridge::BridgeServer;
-use turbodl_core::categories::categorize;
+use turbodl_core::categories::{categorize, extension_from_mime, get_extension};
 use turbodl_core::clipboard::clipboard_link;
-use turbodl_core::engine::http::HttpClient;
-use turbodl_core::engine::probe::probe;
+use turbodl_core::engine::http::{EngineError, Headers, HttpClient};
+use turbodl_core::engine::probe::{ProbeResult, probe};
 use turbodl_core::filename::sanitize_filename;
 use turbodl_core::manager::{DownloadManager, DownloadView, ManagerEvent, ManagerOptions, Mode};
+use turbodl_core::media::cookies::{cookies_from_header, with_cookie_file};
+use turbodl_core::media::new_download::{
+    PageDownloadInput, StreamDownloadInput, StreamKind as NewStreamKind, page_download,
+    stream_download,
+};
+use turbodl_core::media::resolve::{StreamKind, stream_options};
+use turbodl_core::media::tools::{ToolManager, ToolOptions, ToolPaths};
+use turbodl_core::media::ytdlp::{
+    DEFAULT_FORMAT, format_options_from_info, login_hint, needs_login,
+};
+use turbodl_core::media::ytdlp_process::{MediaInfoOptions, YtdlpCommand, fetch_media_info};
 use turbodl_core::model::{
-    BridgeConfig, CaptureSource, Category, DownloadKind, DownloadRecord, DownloadRequest,
-    DownloadResponse, DownloadStatus, NewDownload, StateFile,
+    BridgeConfig, CaptureSource, Category, DecisionMode, DownloadKind, DownloadRecord,
+    DownloadRequest, DownloadResponse, DownloadStatus, FormatsResult, MediaChoice, MediaDecision,
+    MediaKind, MediaRequest, NewDownload, PendingMedia, StateFile, YtdlpOptions,
 };
 use turbodl_core::settings::{Settings, merge_settings};
 use turbodl_core::store::JsonStore;
 
 use crate::autostart::LaunchAtLogin;
-use crate::controller::{BridgeAdapter, build_headers, category_dir, is_instagram_page};
+use crate::controller::{
+    BridgeAdapter, build_headers, category_dir, is_instagram_page, item_headers, without_cookie,
+};
 use crate::paths;
 use crate::pending::{DownloadDecision, PendingDownload, PendingList};
 use crate::settings_io::{SettingsFile, SharedSettings};
@@ -86,6 +106,14 @@ const INVALID_URL: &str = "Enter a valid http(s) address.";
 pub(crate) const QUITTING: &str = "TurboDL is quitting.";
 const NO_LONGER_EXISTS: &str = "This download no longer exists.";
 const CANNOT_REFRESH: &str = "This download's link cannot be changed right now.";
+const REQUEST_GONE: &str = "This request no longer exists.";
+const NOT_A_STREAM: &str = "This item is not a stream.";
+const MEDIA_NOT_FOUND: &str = "The selected media was not found.";
+const WEB_PAGE: &str = "This address returns a web page instead of a file.";
+/// Slice 1's answer for Instagram addresses (TurboDL's Instagram picker is not in this build).
+const INSTAGRAM_NOT_SUPPORTED: &str = "Instagram is not supported in this build yet.";
+/// TS `updateIfStale`'s default: yt-dlp is updated when it is older than a week.
+const TOOLS_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Where the app keeps its files and where downloads go by default.
 #[derive(Debug, Clone)]
@@ -151,6 +179,10 @@ pub struct StartOptions {
     /// Turns launch at login on and off when the setting changes; `None` touches nothing (the
     /// default, so tests and `TURBODL_USER_DATA` runs never change the system's login items).
     pub launch_at_login: Option<Arc<dyn LaunchAtLogin>>,
+    /// Test seam (TS `ytdlpCommand`): runs a stand-in instead of the downloaded yt-dlp.
+    pub ytdlp_command: Option<YtdlpCommand>,
+    /// The ffmpeg that joins tracks; `None`: the one next to the executable, if any.
+    pub ffmpeg_path: Option<PathBuf>,
 }
 
 impl Default for StartOptions {
@@ -162,6 +194,8 @@ impl Default for StartOptions {
             save_debounce: Duration::from_millis(250),
             quit_wait: Duration::from_secs(5),
             launch_at_login: None,
+            ytdlp_command: None,
+            ffmpeg_path: None,
         }
     }
 }
@@ -293,6 +327,11 @@ pub struct AppCore {
     settings_file: SettingsFile,
     manager: Arc<DownloadManager>,
     client: HttpClient,
+    /// yt-dlp and Deno in `<data dir>/tools`, shared with the download tasks.
+    tools: ToolManager,
+    ytdlp_command: Option<YtdlpCommand>,
+    /// The weekly yt-dlp update started with the app.
+    tool_update: Mutex<Option<JoinHandle<()>>>,
     pending: PendingList,
     opener: Arc<dyn Opener>,
     /// The running bridge; its lock also orders rebinds.
@@ -371,6 +410,12 @@ impl AppCore {
         );
         let settings: SharedSettings = Arc::new(Mutex::new(settings_file.load()));
         let client = HttpClient::new();
+        let ffmpeg_path = options.ffmpeg_path.clone().or_else(paths::ffmpeg_path);
+        let tools = ToolManager::new(
+            paths.data_dir.join("tools"),
+            client.clone(),
+            ToolOptions::for_host(ffmpeg_path.clone()),
+        );
         let store = Arc::new(JsonStore::<StateFile>::new(
             paths.data_dir.join("state.json"),
             options.save_debounce,
@@ -385,8 +430,9 @@ impl AppCore {
                 let tasks = tasks::TaskFactory::new(
                     settings.clone(),
                     client.clone(),
-                    paths.data_dir.join("tools"),
-                    paths::ffmpeg_path(),
+                    tools.clone(),
+                    ffmpeg_path,
+                    options.ytdlp_command.clone(),
                 );
                 Arc::new(move |record| tasks.create(record))
             },
@@ -402,6 +448,9 @@ impl AppCore {
             settings_file,
             manager,
             client,
+            tools,
+            ytdlp_command: options.ytdlp_command,
+            tool_update: Mutex::new(None),
             pending: PendingList::default(),
             opener: options.opener,
             bridge: tokio::sync::Mutex::new(None),
@@ -427,6 +476,17 @@ impl AppCore {
             Arc::downgrade(&core),
             manager_events,
         )));
+        // TS `init`: in the background, and called off when the app quits
+        *lock(&core.tool_update) = Some({
+            let tools = core.tools.clone();
+            let quitting = core.quitting.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = tools.update_if_stale(TOOLS_MAX_AGE) => {}
+                    () = quitting.cancelled() => {}
+                }
+            })
+        });
         {
             let mut slot = core.bridge.lock().await;
             core.bind_bridge(&mut slot, port).await;
@@ -530,15 +590,16 @@ impl AppCore {
         }
     }
 
-    /// TS `handleDownloadRequest`, without Instagram and video pages: probes the link, then asks
-    /// for confirmation (always for manual and clipboard links, else when
-    /// `confirmBeforeDownload`) or starts the download.
+    /// TS `handleDownloadRequest`, without Instagram: probes the link, then asks for confirmation
+    /// (always for manual and clipboard links, else when `confirmBeforeDownload`) or starts the
+    /// download. A link that turns out to be a web page opens the video window, unless it came
+    /// from an intercepted download or the clipboard (then the browser keeps it).
     pub async fn handle_download_request(&self, req: DownloadRequest) -> DownloadResponse {
         if self.quitting.is_cancelled() {
             return DownloadResponse::rejected(QUITTING);
         }
         if is_instagram_page(&req.url) {
-            return DownloadResponse::rejected("Instagram is not supported in this build yet.");
+            return DownloadResponse::rejected(INSTAGRAM_NOT_SUPPORTED);
         }
         let headers = build_headers(
             req.cookies.as_deref(),
@@ -558,11 +619,26 @@ impl AppCore {
             Err(err) => return DownloadResponse::rejected(err.describe()),
         };
         if info.mime.as_deref() == Some("text/html") {
-            // TS opens the video window for a page that didn't come from a download or the
-            // clipboard; this build has no video downloads, so every source gets the refusal
-            return DownloadResponse::rejected(
-                "This address returns a web page instead of a file.",
-            );
+            // Chrome got a file but a plain GET gets a page (POST-only or one-time link): leave
+            // it to Chrome
+            if matches!(
+                req.source,
+                CaptureSource::Intercept | CaptureSource::Clipboard
+            ) {
+                return DownloadResponse::rejected(WEB_PAGE);
+            }
+            return match self.handle_media_request(MediaRequest {
+                page_url: req.url,
+                title: String::new(),
+                items: Vec::new(),
+                cookies: req.cookies,
+                cookie_jar: req.cookie_jar,
+                referrer: req.referrer,
+                user_agent: req.user_agent,
+            }) {
+                Ok(()) => DownloadResponse::accepted(),
+                Err(reason) => DownloadResponse::rejected(reason),
+            };
         }
         let name = req
             .filename
@@ -756,8 +832,285 @@ impl AppCore {
         Ok(())
     }
 
+    /// TS `cancelPending`: the window closed without a choice, whatever its kind.
     pub fn cancel_pending(&self, pending_id: &str) {
         self.pending.take(pending_id);
+    }
+
+    /// The video page confirmation `pending_id`; `None` when it is gone or of another kind.
+    pub fn get_pending_media(&self, pending_id: &str) -> Option<PendingMedia> {
+        self.pending.get_media(pending_id)
+    }
+
+    /// TS `handleMediaRequest`: a video page, and the media the extension saw on it, waits for
+    /// the user's choice in the video window. Instagram addresses are refused (not in this
+    /// build).
+    pub fn handle_media_request(&self, req: MediaRequest) -> Result<(), String> {
+        if self.quitting.is_cancelled() {
+            return Err(QUITTING.to_string());
+        }
+        if is_instagram_page(&req.page_url) {
+            return Err(INSTAGRAM_NOT_SUPPORTED.to_string());
+        }
+        let headers = build_headers(
+            req.cookies.as_deref(),
+            req.referrer.as_deref().or(Some(&req.page_url)),
+            req.user_agent.as_deref(),
+        );
+        let default_dir = category_dir(&self.settings().base_dir, Category::Video);
+        let pending_id = self.pending.open_media(PendingMedia {
+            pending_id: String::new(),
+            page_url: req.page_url,
+            title: req.title,
+            items: req.items,
+            headers,
+            default_dir,
+            cookie_jar: req.cookie_jar.unwrap_or_default(),
+            use_login: false,
+        });
+        self.emit(CoreEvent::PendingOpened(pending_id));
+        Ok(())
+    }
+
+    /// TS `probeMediaFormats`: the page's title and qualities from yt-dlp (downloaded first if
+    /// needed). yt-dlp gets the browser session only when it answered that the site wants a
+    /// signed-in user, through a temporary cookie file deleted afterwards; the confirmation then
+    /// keeps `use_login`, so the download gets the session too.
+    pub async fn probe_media_formats(&self, pending_id: &str) -> FormatsResult {
+        let Some(p) = self.pending.get_media(pending_id) else {
+            return formats_error(REQUEST_GONE);
+        };
+        let paths = tokio::select! {
+            biased;
+            () = self.quitting.cancelled() => return formats_error(QUITTING),
+            paths = self.tools.ensure() => paths,
+        };
+        let paths = match paths {
+            Ok(paths) => paths,
+            Err(err) => return formats_error(err),
+        };
+        let headers = without_cookie(&p.headers);
+        let (info, use_login) = match self.media_info(&paths, &p.page_url, &headers, None).await {
+            Ok(info) => (info, false),
+            Err(EngineError::Aborted) => return formats_error(QUITTING),
+            Err(err) => {
+                let reason = err.describe();
+                if !needs_login(&reason) {
+                    return formats_error(reason);
+                }
+                if p.cookie_jar.is_empty() {
+                    return formats_error(login_hint(&reason, false));
+                }
+                // the site wants a signed-in user: only now hand yt-dlp the browser session
+                let retried = with_cookie_file(Some(&p.cookie_jar), |file| {
+                    self.media_info(&paths, &p.page_url, &headers, file)
+                })
+                .await;
+                match retried {
+                    Ok(Ok(info)) => (info, true),
+                    Ok(Err(EngineError::Aborted)) => return formats_error(QUITTING),
+                    Ok(Err(err)) => {
+                        let again = err.describe();
+                        return formats_error(if needs_login(&again) {
+                            login_hint(&again, true)
+                        } else {
+                            again
+                        });
+                    }
+                    Err(err) => return formats_error(err.to_string()),
+                }
+            }
+        };
+        let (title, options) = format_options_from_info(&info);
+        self.pending.update_media(pending_id, |m| {
+            m.title = title.clone();
+            m.use_login = use_login;
+        });
+        FormatsResult::Ok {
+            title,
+            options,
+            used_login: use_login,
+        }
+    }
+
+    /// `yt-dlp -J` for `url`; called off when the quit begins (`EngineError::Aborted`).
+    async fn media_info(
+        &self,
+        paths: &ToolPaths,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        cookie_file: Option<PathBuf>,
+    ) -> Result<Value, EngineError> {
+        let options = MediaInfoOptions {
+            command: self.ytdlp_command.clone(),
+            cookie_file,
+            ..MediaInfoOptions::default()
+        };
+        fetch_media_info(paths, url, headers, &options, &self.quitting).await
+    }
+
+    /// TS `probeStream`: the qualities of a captured HLS/DASH item, read by TurboDL itself (no
+    /// yt-dlp), with the item's own cookies.
+    pub async fn probe_stream(&self, pending_id: &str, index: usize) -> FormatsResult {
+        let Some(p) = self.pending.get_media(pending_id) else {
+            return formats_error(REQUEST_GONE);
+        };
+        let Some(media) = p.items.get(index) else {
+            return formats_error(NOT_A_STREAM);
+        };
+        let kind = match media.kind {
+            MediaKind::File => return formats_error(NOT_A_STREAM),
+            MediaKind::Hls => StreamKind::Hls,
+            MediaKind::Dash => StreamKind::Dash,
+        };
+        let headers: Headers = item_headers(&p.headers, media.cookies.as_deref())
+            .into_iter()
+            .collect();
+        let read = tokio::select! {
+            biased;
+            () = self.quitting.cancelled() => return formats_error(QUITTING),
+            read = stream_options(&self.client, kind, &media.url, &headers) => read,
+        };
+        match read {
+            Ok(options) => FormatsResult::Ok {
+                title: if p.title.is_empty() {
+                    "video".to_string()
+                } else {
+                    p.title
+                },
+                options,
+                used_login: false,
+            },
+            Err(err) => formats_error(err.describe()),
+        }
+    }
+
+    /// TS `confirmMedia`: adds the chosen download. A page's quality is fetched by TurboDL's own
+    /// engine from yt-dlp's addresses (with the browser session only if yt-dlp needed it); a
+    /// captured file is probed and named after the page; a captured stream with a quality is read
+    /// by TurboDL, without one it goes to yt-dlp. A failure leaves the confirmation open.
+    pub async fn confirm_media(
+        &self,
+        pending_id: &str,
+        choice: MediaChoice,
+        decision: MediaDecision,
+    ) -> Result<(), String> {
+        if self.is_closed() {
+            return Err(REQUEST_GONE.to_string());
+        }
+        let p = self
+            .pending
+            .get_media(pending_id)
+            .ok_or_else(|| REQUEST_GONE.to_string())?;
+        let dir = match decision.dir.trim() {
+            "" => p.default_dir.clone(),
+            dir => dir.to_string(),
+        };
+        let base = sanitize_filename(if p.title.is_empty() {
+            "video"
+        } else {
+            &p.title
+        });
+        let item = match choice {
+            MediaChoice::Format { option } => page_download(PageDownloadInput {
+                page_url: p.page_url.clone(),
+                title: p.title.clone(),
+                option,
+                dir,
+                headers: without_cookie(&p.headers),
+                cookies: p.use_login.then(|| p.cookie_jar.clone()),
+            }),
+            MediaChoice::Item { index, option } => {
+                let media = p
+                    .items
+                    .get(index)
+                    .ok_or_else(|| MEDIA_NOT_FOUND.to_string())?;
+                let headers = item_headers(&p.headers, media.cookies.as_deref());
+                match (media.kind, option) {
+                    (MediaKind::File, _) => {
+                        let info = self.probe_file(&media.url, &headers).await?;
+                        let filename = format!("{base}.{}", media_file_extension(&info));
+                        NewDownload {
+                            kind: DownloadKind::Http,
+                            url: media.url.clone(),
+                            page_url: Some(p.page_url.clone()),
+                            category: categorize(&filename, None),
+                            filename,
+                            dir,
+                            size: info.size,
+                            resumable: info.resumable,
+                            headers,
+                            ytdlp: None,
+                            stream: None,
+                        }
+                    }
+                    (kind, Some(option)) => stream_download(StreamDownloadInput {
+                        url: media.url.clone(),
+                        page_url: p.page_url.clone(),
+                        kind: if kind == MediaKind::Hls {
+                            NewStreamKind::Hls
+                        } else {
+                            NewStreamKind::Dash
+                        },
+                        title: p.title.clone(),
+                        option,
+                        dir,
+                        headers,
+                    }),
+                    (_, None) => {
+                        let cookies = cookies_from_header(media.cookies.as_deref(), &media.url);
+                        NewDownload {
+                            kind: DownloadKind::Ytdlp,
+                            url: media.url.clone(),
+                            page_url: Some(p.page_url.clone()),
+                            filename: format!("{base}.mp4"),
+                            dir,
+                            category: Category::Video,
+                            size: None,
+                            resumable: false,
+                            headers: without_cookie(&headers),
+                            ytdlp: Some(YtdlpOptions {
+                                format_selector: DEFAULT_FORMAT.to_string(),
+                                audio_only: false,
+                                cookies: (!cookies.is_empty()).then_some(cookies),
+                                extra: Default::default(),
+                            }),
+                            stream: None,
+                        }
+                    }
+                }
+            }
+        };
+        if self.quitting.is_cancelled() {
+            return Err(QUITTING.to_string());
+        }
+        // taken only now: a failure above leaves the window's confirmation in place, and of two
+        // confirms at once only the first adds the download
+        self.pending
+            .take_media(pending_id)
+            .ok_or_else(|| REQUEST_GONE.to_string())?;
+        let _rt = self.handle.enter();
+        self.manager.add(item, decision_mode(decision.mode));
+        Ok(())
+    }
+
+    /// Probes a captured media file; called off when the quit begins.
+    async fn probe_file(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<ProbeResult, String> {
+        let headers: Headers = headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        tokio::select! {
+            biased;
+            () = self.quitting.cancelled() => Err(QUITTING.to_string()),
+            checked = probe(&self.client, url, &headers, PROBE_TIMEOUT) => {
+                checked.map_err(|err| err.describe())
+            }
+        }
     }
 
     /// TS `noteOwnClipboardText`: text TurboDL puts on the clipboard itself ("Copy link") must
@@ -984,6 +1337,34 @@ impl Drop for AppCore {
         if let Some(forwarder) = lock(&self.forwarder).take() {
             forwarder.abort();
         }
+        if let Some(update) = lock(&self.tool_update).take() {
+            update.abort();
+        }
+    }
+}
+
+fn formats_error(error: impl Into<String>) -> FormatsResult {
+    FormatsResult::Err {
+        error: error.into(),
+    }
+}
+
+fn decision_mode(mode: DecisionMode) -> Mode {
+    match mode {
+        DecisionMode::Now => Mode::Now,
+        DecisionMode::Later => Mode::Later,
+    }
+}
+
+/// A captured file's extension: the server's name for it, else its type, else `mp4`.
+fn media_file_extension(info: &ProbeResult) -> String {
+    let named = get_extension(info.filename.as_deref().unwrap_or(""));
+    if !named.is_empty() {
+        return named;
+    }
+    match extension_from_mime(info.mime.as_deref()) {
+        "" => "mp4".to_string(),
+        ext => ext.to_string(),
     }
 }
 

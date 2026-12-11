@@ -7,41 +7,37 @@ use turbodl_core::engine::http::HttpClient;
 use turbodl_core::engine::task::{HttpDownloadTask, HttpTaskOptions, TaskHandle};
 use turbodl_core::media::resolve::{Resolver, ResolverDeps, create_resolver};
 use turbodl_core::media::stream_task::{StreamTask, StreamTaskOptions};
-use turbodl_core::media::tools::{StatusFn, ToolManager, ToolOptions};
+use turbodl_core::media::tools::{StatusFn, ToolManager};
+use turbodl_core::media::ytdlp_process::YtdlpCommand;
 use turbodl_core::media::ytdlp_task::{YtdlpTask, YtdlpTaskOptions};
 use turbodl_core::model::{DownloadKind, DownloadRecord};
 
 use crate::settings_io::SharedSettings;
 
-/// What the bridge answers for video requests until the media window exists.
-pub const VIDEO_NOT_SUPPORTED: &str = "Video downloads are not supported in this build yet.";
-
 /// Builds the task of a record: the segmented HTTP engine for `http`, yt-dlp's downloader for
 /// `ytdlp`, TurboDL's own video engine for `stream` (with yt-dlp as its fallback). Made once per
-/// app, so every task shares one tools manager (one yt-dlp download at a time) and one resolver.
+/// app, so every task shares the app's tools manager (one yt-dlp download at a time) and one
+/// resolver.
 #[derive(Clone)]
 pub struct TaskFactory {
     settings: SharedSettings,
     client: HttpClient,
     tools: ToolManager,
     ffmpeg_path: Option<PathBuf>,
+    ytdlp_command: Option<YtdlpCommand>,
     resolver: Resolver,
 }
 
 impl TaskFactory {
-    /// `tools_dir`: where yt-dlp and Deno are kept (`<data dir>/tools`); `ffmpeg_path`: the
-    /// ffmpeg found next to the executable, if any.
+    /// `tools`: the app's yt-dlp and Deno (`<data dir>/tools`); `ffmpeg_path`: the ffmpeg to join
+    /// tracks with, if any; `ytdlp_command`: a stand-in for yt-dlp (tests).
     pub fn new(
         settings: SharedSettings,
         client: HttpClient,
-        tools_dir: PathBuf,
+        tools: ToolManager,
         ffmpeg_path: Option<PathBuf>,
+        ytdlp_command: Option<YtdlpCommand>,
     ) -> Self {
-        let tools = ToolManager::new(
-            tools_dir,
-            client.clone(),
-            ToolOptions::for_host(ffmpeg_path.clone()),
-        );
         let resolver = create_resolver(ResolverDeps {
             client: client.clone(),
             tools: {
@@ -51,13 +47,14 @@ impl TaskFactory {
                     Box::pin(async move { tools.ensure().await })
                 })
             },
-            command: None,
+            command: ytdlp_command.clone(),
         });
         Self {
             settings,
             client,
             tools,
             ffmpeg_path,
+            ytdlp_command,
             resolver,
         }
     }
@@ -80,7 +77,7 @@ impl TaskFactory {
                 Box::pin(async move { tools.ensure_with_status(Some(on_status)).await })
             }),
             connections: self.max_connections(),
-            command: None,
+            command: self.ytdlp_command.clone(),
         }
     }
 

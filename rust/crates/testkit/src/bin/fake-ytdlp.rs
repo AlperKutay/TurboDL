@@ -6,7 +6,8 @@
 //!
 //! Arguments before the real ones that start with `--fake-` control the fake (tests pass them
 //! as the command's leading arguments): `--fake-pids=<file>` is where `tree` writes
-//! "<own pid> <grandchild pid>". `--fake-sleeper` alone makes it sleep (the grandchild).
+//! "<own pid> <grandchild pid>"; `--fake-log=<file>` gets one line per run, its yt-dlp
+//! arguments as a JSON array. `--fake-sleeper` alone makes it sleep (the grandchild).
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -28,10 +29,29 @@ fn main() {
         .iter()
         .find_map(|a| a.strip_prefix("--fake-pids="))
         .map(str::to_string);
+    let log_file = all
+        .iter()
+        .find_map(|a| a.strip_prefix("--fake-log="))
+        .map(str::to_string);
     let args: Vec<String> = all
         .into_iter()
         .filter(|a| !a.starts_with("--fake-"))
         .collect();
+    if let Some(file) = &log_file {
+        let line = format!(
+            "[{}]\n",
+            args.iter()
+                .map(|a| json_string(a))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+            .and_then(|mut f| f.write_all(line.as_bytes()))
+            .expect("log the run");
+    }
     let url = args.last().cloned().unwrap_or_default();
     let (host, path) = split_url(&url);
     let mode = path

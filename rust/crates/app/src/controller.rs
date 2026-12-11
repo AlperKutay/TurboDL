@@ -1,5 +1,6 @@
 //! The extension bridge's handlers: a thin adapter over `AppCore`, plus the helpers that turn an
-//! extension request into a download (port of the request half of `controller.ts`).
+//! extension request into a download or a video page (port of the request half of
+//! `controller.ts`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -13,7 +14,6 @@ use turbodl_core::model::{
 };
 
 use crate::core::{AppCore, QUITTING};
-use crate::tasks::VIDEO_NOT_SUPPORTED;
 
 /// What the bridge calls. Holds the core weakly: the core owns the bridge.
 pub struct BridgeAdapter {
@@ -62,6 +62,26 @@ pub fn build_headers(
     headers
 }
 
+/// The headers without the page's cookies (TS `withoutCookie`).
+pub fn without_cookie(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut copy = headers.clone();
+    copy.remove("Cookie");
+    copy
+}
+
+/// A captured item's headers: the page's referrer and agent, and the cookies sent with that item
+/// (TS `itemHeaders`).
+pub fn item_headers(
+    page_headers: &BTreeMap<String, String>,
+    cookies: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut headers = without_cookie(page_headers);
+    if let Some(cookies) = cookies.filter(|c| !c.is_empty()) {
+        headers.insert("Cookie".to_string(), cookies.to_string());
+    }
+    headers
+}
+
 /// `<base dir>/<category label>`.
 pub fn category_dir(base_dir: &str, category: Category) -> String {
     Path::new(base_dir)
@@ -99,8 +119,11 @@ impl BridgeHandlers for BridgeAdapter {
         }
     }
 
-    async fn on_media(&self, _req: MediaRequest) -> Result<(), String> {
-        Err(VIDEO_NOT_SUPPORTED.to_string())
+    async fn on_media(&self, req: MediaRequest) -> Result<(), String> {
+        match self.core.upgrade() {
+            Some(core) => core.handle_media_request(req),
+            None => Err(QUITTING.to_string()),
+        }
     }
 }
 
@@ -117,6 +140,18 @@ mod tests {
             "https://scontent.cdninstagram.com/x.jpg"
         ));
         assert!(!is_instagram_page("not a url"));
+    }
+
+    #[test]
+    fn an_items_headers_take_its_own_cookies_instead_of_the_pages() {
+        let page = build_headers(Some("page=1"), Some("https://r/"), Some("UA"));
+        assert!(!without_cookie(&page).contains_key("Cookie"));
+        assert_eq!(without_cookie(&page)["Referer"], "https://r/");
+        let item = item_headers(&page, Some("item=2"));
+        assert_eq!(item["Cookie"], "item=2");
+        assert_eq!(item["User-Agent"], "UA");
+        assert!(!item_headers(&page, None).contains_key("Cookie"));
+        assert!(!item_headers(&page, Some("")).contains_key("Cookie"));
     }
 
     #[test]

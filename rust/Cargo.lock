@@ -4454,6 +4454,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "turbodl-app",
  "turbodl-core",
  "windows-sys 0.61.2",
 ]

@@ -29,3 +29,5 @@ tokio = { workspace = true, features = ["macros"] }
 tokio-util.workspace = true
 # the tests of the fake yt-dlp drive core's media code (core's own tests use this crate's server)
 turbodl-core.workspace = true
+# the AppCore cases that run the fake yt-dlp and ffmpeg (tests/app_media.rs)
+turbodl-app = { path = "../app" }

@@ -16,18 +16,14 @@
 //! "does not watch the clipboard when switched off") are translated too, at `handle_clipboard_text`
 //! level; the polling itself is `tests/clipboard_watch.rs`.
 //!
-//! Skipped (not in this slice: media/yt-dlp, Instagram, extension install, Telegram, scheduler,
-//! CLI, jobs API): "opens the media dialog for a manually added web page", "turns a detected media
-//! file into an http download named after the page title", "sends an HLS item to yt-dlp when no
-//! quality of it could be read", "turns a chosen page quality into a stream download TurboDL
-//! fetches itself, without cookies", "lists qualities without the browser session when the video
-//! does not need it", "uses the browser session only when the video asks for a login, and keeps it
-//! for the download", "explains what to do when a video needs a login and no browser session came
-//! with it", "says so when even the browser session cannot open the video", "does not use the
-//! browser session for other failures", "keeps the browser cookies of a right-clicked link that
-//! turns out to be a page", "copies the extension to Documents", every case of `describe("own
-//! video engine")`, `describe("Instagram links")`, `describe("Instagram Saved")`,
-//! `describe("Instagram profiles")` (with "profile lists"), `describe("Instagram highlights")`,
+//! The video page cases (the media dialog, the login retry, `describe("own video engine")`) are
+//! `tests/media.rs` and, those that run the fake yt-dlp or ffmpeg,
+//! `crates/testkit/tests/app_media.rs`.
+//!
+//! Skipped (not in this slice: Instagram, extension install, Telegram, scheduler, CLI, jobs API):
+//! "copies the extension to Documents", `describe("Instagram links")`,
+//! `describe("Instagram Saved")`, `describe("Instagram profiles")` (with "profile lists"),
+//! `describe("Instagram highlights")`,
 //! `describe("Instagram signed out, and a folder per account")` and `describe("Telegram")`.
 
 use std::io::{Read, Write};
@@ -199,6 +195,7 @@ impl Start {
                 save_debounce: self.save_debounce,
                 quit_wait: self.quit_wait,
                 launch_at_login: self.launch_at_login,
+                ..StartOptions::default()
             },
         )
         .await

@@ -450,8 +450,10 @@ async fn rejects_instagram_html_and_probe_errors() {
         reason(serde_json::json!({"url": "https://www.instagram.com/p/abc/"})).await,
         "Instagram is not supported in this build yet."
     );
+    // an intercepted download that is a page stays with the browser (a manual link opens the
+    // video window instead: tests/media.rs)
     assert_eq!(
-        reason(serde_json::json!({"url": server.url("/page"), "source": "manual"})).await,
+        reason(serde_json::json!({"url": server.url("/page"), "source": "intercept"})).await,
         "This address returns a web page instead of a file."
     );
     assert_eq!(
