@@ -7,13 +7,14 @@ use std::error::Error;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::FutureExt;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use turbodl_core::engine::http::Headers;
 use turbodl_core::instagram::backup::{
@@ -26,7 +27,7 @@ use turbodl_core::instagram::backups::{
 };
 use turbodl_core::instagram::ledger::{BackupLedger, LedgerStore, PerKind};
 use turbodl_core::instagram::media::{InstagramItem, InstagramMediaKind};
-use turbodl_core::instagram::pacer::{PaceClock, SLOW_DOWN};
+use turbodl_core::instagram::pacer::{PaceClock, SLOW_DOWN, SystemClock};
 use turbodl_core::instagram::saved::{SavedError, SavedErrorKind, SavedPage, SavedPost};
 
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -167,7 +168,11 @@ struct FakePages {
     push_back: Option<(usize, SavedErrorKind)>,
     /// The page (by number) that fails with an error that is no push-back.
     broken: Option<usize>,
+    /// The page (by number) whose read panics.
+    panics: Option<usize>,
     asked: Arc<Mutex<Vec<Option<String>>>>,
+    /// When each page was asked for.
+    asked_at: Arc<Mutex<Vec<Instant>>>,
     log: Arc<Mutex<Vec<String>>>,
 }
 
@@ -179,6 +184,7 @@ impl PageSource for FakePages {
         _cancel: &CancellationToken,
     ) -> Result<SavedPage, BoxError> {
         self.asked.lock().unwrap().push(cursor.clone());
+        self.asked_at.lock().unwrap().push(Instant::now());
         self.log
             .lock()
             .unwrap()
@@ -191,6 +197,9 @@ impl PageSource for FakePages {
         }
         if self.broken == Some(k) {
             return Err("A page that couldn't be read.".into());
+        }
+        if self.panics == Some(k) {
+            panic!("A page source's own trouble.");
         }
         Ok(SavedPage {
             posts: self.pages[k].clone(),
@@ -219,7 +228,7 @@ impl MediaFetch for FakeFetch {
         url: &str,
         file: &Path,
         _headers: &Headers,
-        _progress: &(dyn Fn(f64) + Send + Sync),
+        progress: &(dyn Fn(f64) + Send + Sync),
         cancel: &CancellationToken,
     ) -> Result<(), BoxError> {
         self.fetched.lock().unwrap().push(url.to_string());
@@ -234,21 +243,23 @@ impl MediaFetch for FakeFetch {
         if self.failing.iter().any(|f| f == url) {
             return Err("boom".into());
         }
+        progress(0.5);
         fs::write(file, "x").unwrap();
         Ok(())
     }
 }
 
-/// The run's time: every wait recorded and over at once.
+/// The run's time: every wait recorded and over at once; each look at the clock finds it 100 ms later.
 #[derive(Default)]
 struct RecordingClock {
     waits: Mutex<Vec<u64>>,
+    ticks: AtomicU64,
 }
 
 #[async_trait]
 impl PaceClock for RecordingClock {
     fn now(&self) -> u64 {
-        0
+        self.ticks.fetch_add(100, Ordering::SeqCst) + 100
     }
 
     async fn wait(&self, ms: u64, _cancel: Option<&CancellationToken>) {
@@ -364,6 +375,9 @@ struct Setup {
     read: Option<ReadFn>,
     kinds: Option<Vec<InstagramMediaKind>>,
     end_note: Option<&'static str>,
+    panics: Option<usize>,
+    /// Tokio's clock instead of the recording one: the gaps take their time (tests pause it).
+    real_clock: bool,
 }
 
 impl Default for Setup {
@@ -385,6 +399,8 @@ impl Default for Setup {
             read: None,
             kinds: None,
             end_note: None,
+            panics: None,
+            real_clock: false,
         }
     }
 }
@@ -392,6 +408,7 @@ impl Default for Setup {
 struct Rig {
     run: Arc<BackupRun>,
     asked: Arc<Mutex<Vec<Option<String>>>>,
+    asked_at: Arc<Mutex<Vec<Instant>>>,
     reads: Arc<Mutex<Vec<String>>>,
     fetched: Arc<Mutex<Vec<String>>>,
     clock: Arc<RecordingClock>,
@@ -457,6 +474,7 @@ fn setup(root: &Path, o: Setup) -> Rig {
     }
     let log = Arc::new(Mutex::new(vec![]));
     let asked = Arc::new(Mutex::new(vec![]));
+    let asked_at = Arc::new(Mutex::new(vec![]));
     let reads = Arc::new(Mutex::new(vec![]));
     let fetched = Arc::new(Mutex::new(vec![]));
     let cleaned = Arc::new(Mutex::new(vec![]));
@@ -490,7 +508,9 @@ fn setup(root: &Path, o: Setup) -> Rig {
             pages: o.pages,
             push_back: o.push_back,
             broken: o.broken,
+            panics: o.panics,
             asked: asked.clone(),
+            asked_at: asked_at.clone(),
             log: log.clone(),
         }),
         fetch: Arc::new(FakeFetch {
@@ -504,7 +524,11 @@ fn setup(root: &Path, o: Setup) -> Rig {
             log,
         }),
         ledgers: ledgers.clone(),
-        clock: clock.clone(),
+        clock: if o.real_clock {
+            Arc::new(SystemClock::new())
+        } else {
+            clock.clone()
+        },
         random: Some(random),
         headers: Headers::from([(
             "Referer".to_string(),
@@ -534,6 +558,7 @@ fn setup(root: &Path, o: Setup) -> Rig {
     Rig {
         run,
         asked,
+        asked_at,
         reads,
         fetched,
         clock,
@@ -904,6 +929,82 @@ async fn waits_between_posts_it_fetched_and_before_each_next_page_never_after_po
     s.run.start().await;
     // post 1 fetched → 1.5–3 s (2.25 s at 0.5); post 2 done; page 2 → 2 s; post 3 fetched → 2.25 s
     assert_eq!(s.waits(), [2250, 2000, 2250]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn takes_its_time_on_the_clock_between_posts_and_pages() {
+    let root = temp();
+    let s = setup(
+        root.path(),
+        Setup {
+            real_clock: true,
+            ..Setup::default()
+        },
+    );
+    s.run.start().await;
+    let at = s.asked_at.lock().unwrap().clone();
+    // posts 1 and 2 fetched (2.25 s after each), then 2 s before page 2
+    assert_eq!(at[1] - at[0], Duration::from_millis(2250 + 2250 + 2000));
+    assert_counts(&s.run.view(), BackupState::Finished, 3, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stops_at_once_during_a_gap() {
+    let root = temp();
+    let s = setup(
+        root.path(),
+        Setup {
+            real_clock: true,
+            ..Setup::default()
+        },
+    );
+    let running = tokio::spawn({
+        let run = s.run.clone();
+        async move { run.start().await }
+    });
+    // post 1 is fetched at once; the run waits 2.25 s before post 2
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(s.fetched(), [url("11.jpg"), url("12.mp4")]);
+    let stopped_at = Instant::now();
+    s.run.stop().await;
+    assert_eq!(stopped_at.elapsed(), Duration::ZERO);
+    running.await.unwrap();
+    assert_eq!(s.run.view().state, BackupState::Stopped);
+    assert_eq!(s.fetched(), [url("11.jpg"), url("12.mp4")]);
+    assert!(s.ledger().unfinished);
+}
+
+#[tokio::test]
+async fn reports_the_progress_and_cover_of_the_item_in_flight_and_clears_them_at_the_end() {
+    let root = temp();
+    let s = setup(root.path(), Setup::default());
+    s.run.start().await;
+    let views = s.views();
+    assert!(views.iter().any(|v| v.state == BackupState::Running
+        && v.progress == 0.5
+        && v.cover.as_deref() == Some("https://cdn.example/1-cover.jpg")));
+    let last = views.last().unwrap();
+    assert_eq!(last.state, BackupState::Finished);
+    assert_eq!(last.progress, 0.0);
+    assert_eq!(last.cover, None);
+}
+
+#[tokio::test]
+async fn ends_a_run_that_panicked_as_failed_and_can_start_again() {
+    let root = temp();
+    let s = setup(
+        root.path(),
+        Setup {
+            panics: Some(1),
+            ..Setup::default()
+        },
+    );
+    s.run.start().await;
+    let view = s.run.view();
+    assert_eq!(view.state, BackupState::Failed);
+    assert_eq!(view.error.as_deref(), Some("Unknown error."));
+    assert!(!s.run.is_running());
+    assert_eq!(s.ledger().saved, strings(&["11", "12", "2"]));
 }
 
 // ---- BackupRun over a profile seen signed out ----
@@ -2256,7 +2357,9 @@ impl Slot {
             pages: pages(),
             push_back: None,
             broken: None,
+            panics: None,
             asked: Arc::default(),
+            asked_at: Arc::default(),
             log: self.log.clone(),
         })
     }
