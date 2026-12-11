@@ -97,6 +97,16 @@ fn a_pasted_link_is_submitted_straight_away_once() {
     assert_eq!(empty.auto_submit(), None);
 }
 
+/// `AddUrlModal.tsx`'s help line, with "⌘V" written "Cmd+V" (the fonts have no ⌘).
+#[test]
+fn add_url_says_a_video_page_opens_the_quality_window() {
+    assert_eq!(
+        add_url::HELP,
+        "If you enter a video page (for example YouTube), the quality window opens. In the main \
+         window, Ctrl+V (Cmd+V on Mac) adds the copied link directly."
+    );
+}
+
 #[test]
 fn delete_says_how_many_and_asks_once() {
     let mut form = DeleteForm::new(vec!["a".into(), "b".into()], false);
