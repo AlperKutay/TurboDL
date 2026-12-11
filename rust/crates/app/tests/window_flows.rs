@@ -3,8 +3,10 @@
 //! (the test thread has none, like the UI thread). Covers Add URL (clipboard pre-fill and paste),
 //! the confirmation window opening once per pending download, the Delete dialog closing and
 //! clearing the selection, a selection that a filter hides but keeps (`MainWindow.tsx`), and
-//! Settings saving its draft (`SettingsModal.tsx`), and closing to the tray, the tray's commands
-//! and a hidden start (`windows.ts`, `tray.ts`).
+//! Settings saving its draft (`SettingsModal.tsx`), closing to the tray, the tray's commands
+//! and a hidden start (`windows.ts`, `tray.ts`), and the scheduler: its dialog
+//! (`SchedulerModal.tsx`), the countdown (`CountdownOverlay.tsx`) and the after-all quit, with a
+//! fake clock and a power runner that only records.
 //!
 //! A plain `egui::Context` embeds deferred viewports, so the confirmation window shows inside the
 //! main one here, titled as its OS window would be.
@@ -12,6 +14,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Local, TimeZone};
 use eframe::App;
 use eframe::egui::{
     self, Event, FullOutput, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2,
@@ -20,8 +23,10 @@ use eframe::egui::{
 };
 use serde_json::json;
 use turbodl_app::core::{AppCore, AppPaths, NoOpener, StartOptions};
-use turbodl_app::ui::{ClipboardReader, MainWindow, WindowCommand};
+use turbodl_app::power::{PowerAction, RecordingPowerRunner};
+use turbodl_app::ui::{ClipboardReader, MainWindow, WindowCommand, countdown};
 use turbodl_core::model::DownloadStatus;
+use turbodl_core::settings::AfterAll;
 use turbodl_testkit::{FileSpec, TestServer};
 
 struct Shell {
@@ -34,6 +39,7 @@ struct Shell {
     ctx: egui::Context,
     time: f64,
     clipboard: Arc<Mutex<Option<String>>>,
+    scheduled: Option<Scheduled>,
 }
 
 impl Shell {
@@ -43,6 +49,12 @@ impl Shell {
 
     /// `hidden`: started with `--hidden`; `tray`: a tray icon came up (a stand-in for it).
     fn start_with(hidden: bool, tray: bool) -> Shell {
+        Shell::start_scheduled(hidden, tray, None)
+    }
+
+    /// With `scheduler` in settings.json, its clock at 01:59 in `clock` (checked every 30 ms) and
+    /// a countdown of `countdown` seconds whose power actions `power` records.
+    fn start_scheduled(hidden: bool, tray: bool, scheduler: Option<Scheduled>) -> Shell {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -50,7 +62,21 @@ impl Shell {
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("user");
         std::fs::create_dir_all(&data).unwrap();
-        let settings = json!({ "baseDir": root.path().join("dl").to_string_lossy() });
+        let mut settings = json!({ "baseDir": root.path().join("dl").to_string_lossy() });
+        let mut options = StartOptions {
+            port: Some(0),
+            save_debounce: Duration::from_millis(50),
+            opener: Arc::new(NoOpener),
+            ..StartOptions::default()
+        };
+        if let Some(s) = &scheduler {
+            settings["scheduler"] = s.settings.clone();
+            let clock = s.clock.clone();
+            options.scheduler_clock = Some(Arc::new(move || *clock.lock().unwrap()));
+            options.scheduler_interval = Duration::from_millis(30);
+            options.countdown_seconds = Some(s.countdown);
+            options.power = s.power.clone();
+        }
         std::fs::write(data.join("settings.json"), settings.to_string()).unwrap();
         let server = rt.block_on(async {
             let server = TestServer::start().await;
@@ -74,12 +100,7 @@ impl Shell {
                     data_dir: data,
                     downloads_dir: root.path().join("Downloads"),
                 },
-                StartOptions {
-                    port: Some(0),
-                    save_debounce: Duration::from_millis(50),
-                    opener: Arc::new(NoOpener),
-                    ..StartOptions::default()
-                },
+                options,
             ))
             .unwrap();
         let ctx = egui::Context::default();
@@ -104,6 +125,7 @@ impl Shell {
             ctx,
             time: 0.0,
             clipboard,
+            scheduled: scheduler,
         }
     }
 
@@ -244,10 +266,35 @@ impl Drop for Shell {
     }
 }
 
+/// The scheduler of a [`Shell::start_scheduled`] core.
+struct Scheduled {
+    settings: serde_json::Value,
+    clock: Arc<Mutex<DateTime<Local>>>,
+    countdown: u32,
+    power: Arc<RecordingPowerRunner>,
+}
+
+impl Scheduled {
+    /// On at 02:00 with `after_all`; the clock at 01:59.
+    fn new(after_all: &str, countdown: u32) -> Scheduled {
+        Scheduled {
+            settings: json!({ "enabled": true, "startTime": "02:00", "afterAll": after_all }),
+            clock: Arc::new(Mutex::new(at(1, 59))),
+            countdown,
+            power: Arc::new(RecordingPowerRunner::default()),
+        }
+    }
+}
+
+fn at(h: u32, m: u32) -> DateTime<Local> {
+    Local.with_ymd_and_hms(2026, 10, 12, h, m, 0).unwrap()
+}
+
 struct Node {
     rect: Rect,
     disabled: bool,
     value: Option<String>,
+    toggled: Option<bool>,
 }
 
 /// The accessibility nodes labelled (or with the value) `text`, top to bottom.
@@ -268,6 +315,7 @@ fn nodes(output: &FullOutput, text: &str) -> Vec<Node> {
                 ),
                 disabled: node.is_disabled(),
                 value: node.value().map(str::to_string),
+                toggled: node.toggled().map(|t| t == egui::accesskit::Toggled::True),
             })
         })
         .collect();
@@ -752,4 +800,163 @@ fn a_hidden_start_needs_a_tray() {
         !commands.contains(&ViewportCommand::Visible(false)),
         "{commands:?}"
     );
+}
+
+const ENABLE: &str = "Enable the scheduler";
+
+/// `SchedulerModal.tsx` from the toolbar: its fields follow "Enable", Save sends them and
+/// closes, a time that is not one holds Save, and the toolbar's Scheduler button is lit while the
+/// scheduler is on (`Toolbar.tsx` `active={schedulerOn}`).
+#[test]
+fn the_scheduler_dialog_saves_and_lights_the_toolbar_button() {
+    let mut s = Shell::start();
+    let out = s.frame(vec![]);
+    assert_eq!(top(&out, "Scheduler").toggled, Some(false));
+    s.click(top(&out, "Scheduler").rect.center());
+    let out = s.frame(vec![]);
+    assert!(has(
+        &out,
+        "The scheduler starts downloads queued with “Download later” every day at the time you set."
+    ));
+    assert_eq!(field_value(&out, "Start time").as_deref(), Some("02:00"));
+    assert!(
+        input(&out, "Start time").disabled,
+        "off: the fields are disabled"
+    );
+    assert!(top(&out, "Do nothing").disabled);
+
+    // Cancel drops the draft
+    s.click(top(&out, ENABLE).rect.center());
+    let out = s.frame(vec![]);
+    s.click(bottom(&out, "Cancel").rect.center());
+    let out = s.frame(vec![]);
+    assert!(!has(&out, ENABLE), "closed");
+    assert!(!s.core.snapshot().settings.scheduler.enabled);
+
+    s.click(top(&out, "Scheduler").rect.center());
+    let out = s.frame(vec![]);
+    s.click(top(&out, ENABLE).rect.center());
+    let out = s.frame(vec![]);
+    assert!(!input(&out, "Start time").disabled);
+    // "Stop time" is a checkbox over its own field, off
+    let stop = nodes(&out, "Stop time");
+    assert!(stop.iter().any(|n| !n.disabled && n.toggled == Some(false)));
+    assert!(input(&out, "Stop time").disabled);
+    assert_eq!(field_value(&out, "Stop time").as_deref(), Some("07:00"));
+
+    // a time that isn't one holds Save
+    s.click(input(&out, "Start time").rect.center());
+    s.key(Key::End);
+    s.frame(vec![Event::Text("9".into())]);
+    let out = s.frame(vec![]);
+    assert_eq!(field_value(&out, "Start time").as_deref(), Some("02:009"));
+    assert!(bottom(&out, "Save").disabled);
+    s.key(Key::Backspace);
+    let out = s.frame(vec![]);
+    assert!(!bottom(&out, "Save").disabled);
+
+    // after all: Quit TurboDL
+    s.click(top(&out, "Do nothing").rect.center());
+    let out = s.frame(vec![]);
+    s.click(top(&out, "Quit TurboDL").rect.center());
+    let out = s.frame(vec![]);
+    assert!(has(&out, ENABLE), "the list's click keeps the dialog");
+    assert_eq!(
+        top(&out, "Quit TurboDL").value.as_deref(),
+        Some("Quit TurboDL")
+    );
+    s.click(bottom(&out, "Save").rect.center());
+    s.until("saved and closed", |out, core| {
+        core.snapshot().settings.scheduler.enabled && !has(out, ENABLE)
+    });
+    let saved = s.core.snapshot().settings.scheduler;
+    assert_eq!(saved.after_all, AfterAll::Quit);
+    assert_eq!(saved.start_time, "02:00");
+    assert_eq!(saved.stop_time, None);
+    let out = s.until("the button lit", |out, _| {
+        top(out, "Scheduler").toggled == Some(true)
+    });
+    assert!(!has(&out, ENABLE));
+}
+
+/// The input named `name` (not its label).
+fn input(output: &FullOutput, name: &str) -> Node {
+    nodes(output, name)
+        .into_iter()
+        .find(|n| n.value.as_deref().is_some_and(|v| v != name))
+        .unwrap_or_else(|| panic!("no input {name:?}"))
+}
+
+/// Logic-only passes (a window hidden in the tray) until `done` accepts the commands of one.
+fn logic_until(s: &mut Shell, what: &str, mut done: impl FnMut(&[ViewportCommand]) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let commands = s.logic_only(ViewportInfo::default());
+        if done(&commands) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "no pass with {what} within 10 s");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A node whose text (a label's is its value) starts with `prefix`.
+fn has_prefix(output: &FullOutput, prefix: &str) -> bool {
+    output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .is_some_and(|u| {
+            u.nodes
+                .iter()
+                .any(|(_, n)| n.value().is_some_and(|l| l.starts_with(prefix)))
+        })
+}
+
+/// `CountdownOverlay.tsx`: when a scheduled cycle ends, the window comes out of the tray
+/// (`showMain`) with the countdown over it; Cancel ends it and nothing runs.
+#[test]
+fn the_countdown_comes_out_of_the_tray_and_cancel_ends_it() {
+    let scheduled = Scheduled::new("sleep", 60);
+    let mut s = Shell::start_scheduled(false, true, Some(scheduled));
+    s.frame(vec![]);
+    s.add_later("/files/a.zip");
+    *s.scheduled.as_ref().unwrap().clock.lock().unwrap() = at(2, 1);
+    logic_until(&mut s, "the window shown", |commands| {
+        commands.contains(&ViewportCommand::Visible(true))
+            && commands.contains(&ViewportCommand::Focus)
+    });
+    let out = s.until("the overlay", |out, _| has(out, countdown::TITLE));
+    assert!(has_prefix(&out, "The computer will go to sleep in "));
+    // no way out but Cancel
+    s.key(Key::Escape);
+    let out = s.frame(vec![]);
+    assert!(has(&out, countdown::TITLE), "Escape leaves it");
+    s.click(bottom(&out, "Cancel").rect.center());
+    let out = s.until("the countdown gone", |out, core| {
+        core.snapshot().countdown.is_none() && !has(out, countdown::TITLE)
+    });
+    assert!(!has_prefix(&out, "The computer will go to sleep in "));
+    let power = s.scheduled.as_ref().unwrap().power.clone();
+    assert_eq!(power.actions(), Vec::<PowerAction>::new());
+}
+
+/// After-all "Quit TurboDL" quits as the tray's Quit does: the window closes for good (`main`
+/// then shuts the core down), from the tray too.
+#[test]
+fn the_after_all_quit_closes_the_window_like_the_trays_quit() {
+    let mut s = Shell::start_scheduled(false, true, Some(Scheduled::new("quit", 1)));
+    s.frame(vec![]);
+    s.add_later("/files/a.zip");
+    *s.scheduled.as_ref().unwrap().clock.lock().unwrap() = at(2, 1);
+    logic_until(&mut s, "the close", |commands| {
+        commands.contains(&ViewportCommand::Close)
+    });
+    // the close that follows is not turned into a hide
+    let commands = root_commands(&s.frame_with(vec![], true));
+    assert!(
+        !commands.contains(&ViewportCommand::CancelClose),
+        "{commands:?}"
+    );
+    assert!(s.scheduled.as_ref().unwrap().power.actions().is_empty());
 }

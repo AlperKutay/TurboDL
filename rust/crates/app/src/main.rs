@@ -3,6 +3,11 @@
 //! until Ctrl-C (the integration tests use it). Quitting (the tray's Quit, or closing the window
 //! when it doesn't go to the tray) shuts the core down, which writes state.json, then exits 0.
 //!
+//! The scheduler's after-all sleep and shutdown run through [`SystemPowerRunner`], which only
+//! this file can build: tests (and the library they link) can't reach it. Debug builds,
+//! `--headless` runs and runs with `TURBODL_USER_DATA` (the test runs) get a stand-in that only
+//! says what it would have done. The after-all quit quits as the tray's Quit does.
+//!
 //! Release builds have no console, so what stops the app is also said in a message box, except
 //! in `--headless` runs. A bridge that can't bind doesn't stop the app: the window's banner says
 //! why.
@@ -10,6 +15,7 @@
 // a window app: no console window next to it on Windows (debug builds keep theirs for the logs)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -17,6 +23,7 @@ use eframe::egui;
 use turbodl_app::autostart::{Autostart, LaunchAtLogin};
 use turbodl_app::core::{AppCore, AppPaths, StartError, StartOptions};
 use turbodl_app::instance::{self, ShowServer};
+use turbodl_app::power::{Platform, PowerAction, PowerCommand, PowerRunner, power_command};
 use turbodl_app::ui::{self, WindowCommand, WindowRemote, tray::Tray};
 use turbodl_app::{clipboard, notify};
 
@@ -82,6 +89,7 @@ fn main() {
     let options = StartOptions {
         port: args.port,
         launch_at_login: system_launch_at_login(),
+        power: power_runner(args.headless),
         ..StartOptions::default()
     };
     let paths = AppPaths::from_env();
@@ -108,10 +116,18 @@ fn main() {
 
     let mut window_error = None;
     if args.headless {
+        let quit_request = core.quit_request();
         runtime.block_on(async {
-            if let Err(err) = tokio::signal::ctrl_c().await {
-                eprintln!("Cannot listen for Ctrl-C: {err}");
-                std::future::pending::<()>().await;
+            let ctrl_c = async {
+                if let Err(err) = tokio::signal::ctrl_c().await {
+                    eprintln!("Cannot listen for Ctrl-C: {err}");
+                    std::future::pending::<()>().await;
+                }
+            };
+            // or the scheduler's after-all quit
+            tokio::select! {
+                () = ctrl_c => {}
+                () = quit_request => {}
             }
         });
     } else {
@@ -219,6 +235,51 @@ fn system_launch_at_login() -> Option<Arc<dyn LaunchAtLogin>> {
             eprintln!("Could not set up launch at login: {err}");
             None
         }
+    }
+}
+
+/// Puts the machine to sleep or shuts it down with the platform's command (`power_command`),
+/// detached and without a window.
+struct SystemPowerRunner(());
+
+impl PowerRunner for SystemPowerRunner {
+    fn run(&self, action: PowerAction) {
+        let PowerCommand { program, args } = power_command(action, Platform::current());
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        }
+        // a command that can't start is ignored, like the TS runner
+        let _ = command.spawn();
+    }
+}
+
+/// Says what it would have done instead of doing it (debug builds and test runs).
+struct DryPowerRunner;
+
+impl PowerRunner for DryPowerRunner {
+    fn run(&self, action: PowerAction) {
+        eprintln!("Scheduler: not running {action:?} in a debug build or a test run");
+    }
+}
+
+/// The real power runner for the installed app only: never in a debug build, a `--headless`
+/// run or a run with its own data folder (`TURBODL_USER_DATA`: tests and dev runs).
+fn power_runner(headless: bool) -> Arc<dyn PowerRunner> {
+    let test_run = std::env::var_os("TURBODL_USER_DATA").is_some_and(|dir| !dir.is_empty());
+    if cfg!(debug_assertions) || headless || test_run {
+        Arc::new(DryPowerRunner)
+    } else {
+        Arc::new(SystemPowerRunner(()))
     }
 }
 

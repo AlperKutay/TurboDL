@@ -174,7 +174,7 @@ fn disabled_toolbar_buttons_report_nothing() {
         let mut h = Harness::new();
         let got = Cell::new(None);
         let mut draw = |ui: &mut egui::Ui| {
-            if let Some(action) = toolbar::show(ui, has_selection) {
+            if let Some(action) = toolbar::show(ui, has_selection, false) {
                 got.set(Some(action));
             }
         };
@@ -340,7 +340,7 @@ fn the_details_panel_shows_all_its_lines() {
     let shown = Cell::new(false);
     // as the window lays it out: the panel at the bottom of the central panel, the table above
     let mut draw = |ui: &mut egui::Ui| {
-        egui::Panel::top("toolbar").show(ui, |ui| toolbar::show(ui, false));
+        egui::Panel::top("toolbar").show(ui, |ui| toolbar::show(ui, false, false));
         egui::Panel::bottom("status_bar").show(ui, |ui| ui.label("Idle"));
         egui::Panel::left("sidebar")
             .exact_size(210.0)

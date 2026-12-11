@@ -14,7 +14,9 @@ use eframe::egui::{self, Align, Layout, RichText, ScrollArea, vec2};
 use serde_json::{Map, Value};
 use turbodl_core::settings::Settings;
 
-use super::modals::{self, ButtonKind, Shown, button, input, text_area};
+use super::modals::{
+    self, ButtonKind, Shown, button, check, field_label, input, text_area, two_columns,
+};
 use super::theme::palette_of;
 
 pub const TITLE: &str = "Settings";
@@ -272,45 +274,11 @@ fn heading(ui: &mut egui::Ui, text: &str) {
     ui.add_space(10.0);
 }
 
-/// `.field > span`: 12px, `--muted`, 5 above the input.
-fn field_label(ui: &mut egui::Ui, text: &str) {
-    let p = palette_of(ui);
-    ui.label(RichText::new(text).size(12.0).color(p.muted));
-    ui.add_space(5.0);
-}
-
 /// A `.field` with an input `width` wide, 12 below.
 fn text_field(ui: &mut egui::Ui, label: &str, value: &mut String, width: f32) {
     field_label(ui, label);
     input(ui, value, "", width, label);
     ui.add_space(12.0);
-}
-
-/// `.field-grid`: two equal columns 14 apart.
-fn two_columns(
-    ui: &mut egui::Ui,
-    left: impl FnOnce(&mut egui::Ui, f32),
-    right: impl FnOnce(&mut egui::Ui, f32),
-) {
-    let gap = 14.0;
-    let width = (ui.available_width() - gap) / 2.0;
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
-            left(ui, width)
-        });
-        ui.add_space(gap);
-        ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
-            right(ui, width)
-        });
-    });
-}
-
-/// `.check`: a checkbox with its label, 10 below.
-fn check(ui: &mut egui::Ui, value: &mut bool, label: &str) {
-    let p = palette_of(ui);
-    ui.checkbox(value, RichText::new(label).color(p.text));
-    ui.add_space(10.0);
 }
 
 fn body(ui: &mut egui::Ui, form: &mut SettingsForm) -> Option<SettingsAction> {

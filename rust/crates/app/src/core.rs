@@ -1,8 +1,8 @@
 //! `AppCore`: the controller behind the window (port of the download and video halves of
 //! `apps/desktop/src/main/controller.ts` and the `ipc.ts` handlers the main window uses). It owns
 //! the data-folder lock, the settings, the download manager, the extension bridge, the video
-//! tools and the confirmations waiting in a window (downloads and video pages). The UI talks to
-//! nothing else.
+//! tools, the confirmations waiting in a window (downloads and video pages) and the scheduler. The
+//! UI talks to nothing else.
 //!
 //! # Threads
 //!
@@ -11,8 +11,8 @@
 //!
 //! - Quick commands (`snapshot`, `pause`, `resume`, `start_all`, `stop_all`, `refresh_url`,
 //!   `get_pending`, `get_pending_media`, `confirm_download`, `cancel_pending`, `is_known_url`,
-//!   `handle_media_request`) are plain methods: they take a lock, change memory and schedule their
-//!   saves on the runtime. Callable from any thread.
+//!   `handle_media_request`, `cancel_countdown`) are plain methods: they take a lock, change
+//!   memory and schedule their saves on the runtime. Callable from any thread.
 //! - Commands that wait on the network, the disk, yt-dlp or the bridge (`add_url`, `remove`,
 //!   `update_settings`, `open_file`, `show_in_folder`, `probe_media_formats`, `probe_stream`,
 //!   `confirm_media`, `shutdown`) are `async fn`s. The UI runs them with [`AppCore::spawn`], which
@@ -83,10 +83,12 @@ use turbodl_core::media::ytdlp::{
 };
 use turbodl_core::media::ytdlp_process::{MediaInfoOptions, YtdlpCommand, fetch_media_info};
 use turbodl_core::model::{
-    BridgeConfig, CaptureSource, Category, DecisionMode, DownloadKind, DownloadRecord,
-    DownloadRequest, DownloadResponse, DownloadStatus, FormatsResult, MediaChoice, MediaDecision,
-    MediaKind, MediaRequest, NewDownload, PendingMedia, StateFile, YtdlpOptions,
+    AfterAllAction, BridgeConfig, CaptureSource, Category, CountdownState, DecisionMode,
+    DownloadKind, DownloadRecord, DownloadRequest, DownloadResponse, DownloadStatus, FormatsResult,
+    MediaChoice, MediaDecision, MediaKind, MediaRequest, NewDownload, PendingMedia, StateFile,
+    YtdlpOptions,
 };
+use turbodl_core::scheduler::{self, Clock, Scheduler, SchedulerOptions};
 use turbodl_core::settings::{Settings, merge_settings};
 use turbodl_core::store::JsonStore;
 
@@ -96,6 +98,7 @@ use crate::controller::{
 };
 use crate::paths;
 use crate::pending::{DownloadDecision, PendingDownload, PendingList};
+use crate::power::{PowerAction, PowerRunner, RecordingPowerRunner};
 use crate::settings_io::{SettingsFile, SharedSettings};
 use crate::tasks;
 
@@ -183,6 +186,15 @@ pub struct StartOptions {
     pub ytdlp_command: Option<YtdlpCommand>,
     /// The ffmpeg that joins tracks; `None`: the one next to the executable, if any.
     pub ffmpeg_path: Option<PathBuf>,
+    /// Carries out the scheduler's after-all sleep and shutdown. The default only records them:
+    /// the machine is never put to sleep or shut down unless `main` passes its real runner.
+    pub power: Arc<dyn PowerRunner>,
+    /// The scheduler's wall clock; the system's when `None`.
+    pub scheduler_clock: Option<Clock>,
+    /// How often the scheduler checks the clock.
+    pub scheduler_interval: Duration,
+    /// The after-all countdown's length in seconds; 60 when `None`.
+    pub countdown_seconds: Option<u32>,
 }
 
 impl Default for StartOptions {
@@ -196,6 +208,10 @@ impl Default for StartOptions {
             launch_at_login: None,
             ytdlp_command: None,
             ffmpeg_path: None,
+            power: Arc::new(RecordingPowerRunner::default()),
+            scheduler_clock: None,
+            scheduler_interval: scheduler::TICK_INTERVAL,
+            countdown_seconds: None,
         }
     }
 }
@@ -242,6 +258,8 @@ pub struct Snapshot {
     pub version: String,
     /// Downloads waiting for confirmation, oldest first: each needs its window.
     pub pending: Vec<String>,
+    /// The scheduler's after-all countdown, while it runs.
+    pub countdown: Option<CountdownState>,
 }
 
 /// What changed (TS `AppEvent`, this slice's part, plus `openPending`).
@@ -255,6 +273,9 @@ pub enum CoreEvent {
     /// A download waits for confirmation: open its window (`get_pending` has it).
     PendingOpened(String),
     Completed(Box<DownloadView>),
+    /// The after-all countdown went on a second, began (`Some`), or ended or was cancelled
+    /// (`None`).
+    Countdown(Option<CountdownState>),
     /// Events were missed: this state replaces what the UI holds.
     Resync(Box<Snapshot>),
 }
@@ -347,6 +368,12 @@ pub struct AppCore {
     commands: TaskTracker,
     quit_wait: Duration,
     launch_at_login: Option<Arc<dyn LaunchAtLogin>>,
+    /// Starts the "Download later" downloads by the clock and runs the after-all action.
+    scheduler: Scheduler,
+    scheduler_interval: Duration,
+    power: Arc<dyn PowerRunner>,
+    /// Cancelled when the after-all action is to quit the app (see [`AppCore::quit_request`]).
+    quit_request: CancellationToken,
     events: broadcast::Sender<CoreEvent>,
     waker: Mutex<Option<Waker>>,
     /// The text TurboDL last put on the clipboard itself, until something else is copied.
@@ -441,7 +468,16 @@ impl AppCore {
         manager.init().map_err(StartError::State)?;
         let port = options.port.unwrap_or(lock(&settings).bridge_port);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let scheduler_clock = options.scheduler_clock;
+        let countdown_seconds = options.countdown_seconds;
         let core = Arc::new_cyclic(|me| AppCore {
+            scheduler: new_scheduler(
+                me.clone(),
+                &manager,
+                &settings,
+                scheduler_clock,
+                countdown_seconds,
+            ),
             handle: Handle::current(),
             version: options.version,
             settings,
@@ -465,6 +501,9 @@ impl AppCore {
             commands: TaskTracker::new(),
             quit_wait: options.quit_wait,
             launch_at_login: options.launch_at_login,
+            scheduler_interval: options.scheduler_interval,
+            power: options.power,
+            quit_request: CancellationToken::new(),
             events,
             waker: Mutex::new(None),
             own_clipboard_text: Mutex::new(None),
@@ -476,6 +515,11 @@ impl AppCore {
             Arc::downgrade(&core),
             manager_events,
         )));
+        // TS `init` starts it always and its ticks skip while it is off; here it runs only
+        // while it is on (`update_settings` turns it on and off)
+        if lock(&core.settings).scheduler.enabled {
+            core.scheduler.start_every(core.scheduler_interval);
+        }
         // TS `init`: in the background, and called off when the app quits
         *lock(&core.tool_update) = Some({
             let tools = core.tools.clone();
@@ -510,6 +554,7 @@ impl AppCore {
             bridge: lock(&self.bridge_status).clone(),
             version: self.version.clone(),
             pending: self.pending.ids(),
+            countdown: self.scheduler.countdown(),
         }
     }
 
@@ -783,6 +828,9 @@ impl AppCore {
         }
         if previous.launch_at_login != next.launch_at_login {
             self.apply_launch_at_login(next.launch_at_login).await;
+        }
+        if previous.scheduler != next.scheduler {
+            self.restart_scheduler(next.scheduler.enabled);
         }
         self.manager.poke();
         self.emit(CoreEvent::Settings(next.clone()));
@@ -1117,6 +1165,48 @@ impl AppCore {
         }
     }
 
+    /// TS `cancelCountdown`: the countdown overlay's Cancel. The after-all action doesn't run.
+    pub fn cancel_countdown(&self) {
+        self.scheduler.cancel_countdown();
+    }
+
+    /// True once the scheduler's after-all action asked the app to quit.
+    pub fn quit_requested(&self) -> bool {
+        self.quit_request.is_cancelled()
+    }
+
+    /// Completes when the scheduler's after-all action asks the app to quit (TS `ui.quit()`):
+    /// the window then quits as through the tray's Quit, a `--headless` run as on Ctrl-C. The
+    /// waker runs too, so a window hidden in the tray sees it.
+    pub fn quit_request(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.quit_request.clone().cancelled_owned()
+    }
+
+    /// Starts the scheduler again with its new settings, or stops it when it is off. Never once
+    /// the quit began.
+    fn restart_scheduler(&self, enabled: bool) {
+        if enabled && !self.quitting.is_cancelled() {
+            self.scheduler.start_every(self.scheduler_interval);
+        } else {
+            self.scheduler.stop();
+        }
+    }
+
+    /// The after-all action, once its countdown ended: sleep and shutdown go to the power runner,
+    /// quit to [`AppCore::quit_request`].
+    fn run_after_all(&self, action: AfterAllAction) {
+        if self.quitting.is_cancelled() {
+            return;
+        }
+        match PowerAction::from_after_all(action) {
+            Some(power) => self.power.run(power),
+            None => {
+                self.quit_request.cancel();
+                self.wake();
+            }
+        }
+    }
+
     /// TS `noteOwnClipboardText`: text TurboDL puts on the clipboard itself ("Copy link") must
     /// not come back as a new download.
     pub fn note_own_clipboard_text(&self, text: &str) {
@@ -1218,6 +1308,8 @@ impl AppCore {
             return Ok(());
         }
         self.quitting.cancel();
+        // no after-all action while the app quits
+        self.scheduler.stop();
         let _ = tokio::time::timeout(self.quit_wait, self.commands.wait()).await;
         self.closed.store(true, Ordering::SeqCst);
         // a settings change in flight finishes (and saves) before the flush below, unless it is
@@ -1228,6 +1320,8 @@ impl AppCore {
         let _no_more_changes = tokio::time::timeout_at(deadline, self.updating.lock())
             .await
             .ok();
+        // a settings change may have turned it on again meanwhile
+        self.scheduler.stop();
         let state = self.manager.shutdown().await;
         let settings = self.settings_file.flush();
         // a free lock is taken even past the deadline (the lock is polled first); a rebind
@@ -1310,6 +1404,16 @@ impl AppCore {
         }
     }
 
+    /// Nothing runs or waits in the queue (when the manager says `Idle`).
+    fn manager_is_idle(&self) -> bool {
+        !self.manager.list().iter().any(|d| {
+            matches!(
+                d.record.status,
+                DownloadStatus::Queued | DownloadStatus::Downloading
+            )
+        })
+    }
+
     /// The view the manager would show for a record that just completed.
     fn completed_view(&self, record: DownloadRecord) -> DownloadView {
         if let Some(view) = self
@@ -1382,6 +1486,35 @@ fn completed_file(record: &DownloadRecord) -> Option<PathBuf> {
     file.exists().then_some(file)
 }
 
+/// The scheduler of `core`: drives the manager, reads the scheduler settings as they are, tells
+/// the UI about the countdown and runs the after-all action through the core.
+fn new_scheduler(
+    core: Weak<AppCore>,
+    manager: &Arc<DownloadManager>,
+    settings: &SharedSettings,
+    now: Option<Clock>,
+    countdown_seconds: Option<u32>,
+) -> Scheduler {
+    let settings = settings.clone();
+    let on_countdown = core.clone();
+    Scheduler::new(SchedulerOptions {
+        target: manager.clone(),
+        settings: Arc::new(move || lock(&settings).scheduler.clone()),
+        run_action: Arc::new(move |action| {
+            if let Some(core) = core.upgrade() {
+                core.run_after_all(action);
+            }
+        }),
+        on_countdown: Arc::new(move |state| {
+            if let Some(core) = on_countdown.upgrade() {
+                core.emit(CoreEvent::Countdown(state));
+            }
+        }),
+        now,
+        countdown_seconds,
+    })
+}
+
 /// Turns the manager's events into the UI's. Holds the core weakly so it never keeps it alive.
 async fn forward_events(core: Weak<AppCore>, mut events: broadcast::Receiver<ManagerEvent>) {
     loop {
@@ -1395,10 +1528,19 @@ async fn forward_events(core: Weak<AppCore>, mut events: broadcast::Receiver<Man
             Ok(ManagerEvent::Completed(record)) => {
                 CoreEvent::Completed(Box::new(core.completed_view(*record)))
             }
-            Ok(ManagerEvent::Idle) => continue,
+            Ok(ManagerEvent::Idle) => {
+                // here, not in the manager's own callback: the scheduler calls back into the
+                // manager, which then holds no lock
+                core.scheduler.on_idle();
+                continue;
+            }
             // manager events were missed: listen from now on, then send the whole state
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 events = events.resubscribe();
+                // an Idle may be among them
+                if core.manager_is_idle() {
+                    core.scheduler.on_idle();
+                }
                 core.resync_event()
             }
             Err(broadcast::error::RecvError::Closed) => break,

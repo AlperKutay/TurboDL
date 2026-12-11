@@ -236,12 +236,13 @@ impl Scheduler {
 
     /// Call whenever the download manager becomes idle. Needs a tokio runtime.
     pub fn on_idle(&self) {
-        {
-            let mut st = self.inner.lock();
-            if !st.cycle_active || self.inner.opts.target.scheduler_work_remaining() {
-                return;
-            }
-            st.cycle_active = false;
+        // the target is asked without the state's lock held: it takes its own
+        if !self.inner.lock().cycle_active || self.inner.opts.target.scheduler_work_remaining() {
+            return;
+        }
+        if !std::mem::replace(&mut self.inner.lock().cycle_active, false) {
+            // another call ended the cycle meanwhile
+            return;
         }
         self.inner.opts.target.clear_scheduler_flags();
         if let Some(action) = (self.inner.opts.settings)().after_all.action() {

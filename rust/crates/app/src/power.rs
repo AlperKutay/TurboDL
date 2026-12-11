@@ -1,11 +1,10 @@
 //! Putting the machine to sleep or shutting it down (the scheduler's after-all actions).
 //! Port of `apps/desktop/src/main/power.ts`.
 //!
-//! The command runs through a `PowerRunner`. Tests and dev runs use `RecordingPowerRunner`:
-//! nothing outside `SystemPowerRunner` ever touches the machine, and no test constructs that
-//! with a real action.
+//! The command runs through a `PowerRunner`. This library has none that touches the machine:
+//! `AppCore` records the actions by default (`RecordingPowerRunner`), and only the app's own
+//! start-up (`main.rs`, which tests can't reach) passes the runner that runs `power_command`.
 
-use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 use turbodl_core::model::AfterAllAction;
@@ -79,31 +78,6 @@ pub fn power_command(action: PowerAction, platform: Platform) -> PowerCommand {
 /// Carries out a power action.
 pub trait PowerRunner: Send + Sync {
     fn run(&self, action: PowerAction);
-}
-
-/// Runs the platform's real command, detached and without a window. It really sleeps or shuts
-/// the machine down: only the app's own wiring builds it.
-pub struct SystemPowerRunner;
-
-impl PowerRunner for SystemPowerRunner {
-    fn run(&self, action: PowerAction) {
-        let PowerCommand { program, args } = power_command(action, Platform::current());
-        let mut command = Command::new(program);
-        command
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            const DETACHED_PROCESS: u32 = 0x0000_0008;
-            command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-        }
-        // a command that can't start is ignored, like the TS runner
-        let _ = command.spawn();
-    }
 }
 
 /// Remembers the actions it was asked for and does nothing else.
