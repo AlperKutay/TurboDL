@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use turbodl_app::native_host::registration::{
     BROWSERS, HOST_NAME, RegisterOptions, Registered, Registry, firefox_host_manifest, host_key,
-    host_manifest, manifest_json, register_native_host,
+    host_manifest, manifest_json, reg_add_args, register_native_host,
 };
 use turbodl_app::power::Platform;
 
@@ -78,6 +78,24 @@ fn the_browsers_are_the_ts_list() {
     assert_eq!(
         host_key("Software", r"Google\Chrome"),
         r"Software\Google\Chrome\NativeMessagingHosts\com.turbodl.host"
+    );
+}
+
+#[test]
+fn reg_add_args_are_the_ts_ones() {
+    let manifest = r"C:\u\TurboDL-rust\native-host\com.turbodl.host.json";
+    assert_eq!(
+        reg_add_args(&host_key("Software", r"Google\Chrome"), manifest),
+        [
+            "add",
+            r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.turbodl.host",
+            "/ve",
+            "/t",
+            "REG_SZ",
+            "/d",
+            manifest,
+            "/f"
+        ]
     );
 }
 
@@ -372,9 +390,17 @@ mod hkcu {
         let root = tempfile::tempdir().unwrap();
         let user = root.path().join("user");
         let host = PathBuf::from(r"D:\TurboDL\turbodl-app.exe");
-        let mut o = options(Platform::Windows, &user, root.path(), &host, &Hkcu);
-        o.registry_base = &base.0;
-        o.only = Some(&["Chrome", "Firefox"]);
+        // built whole: the real registry never sits next to the browsers' base, even for a line
+        let o = RegisterOptions {
+            platform: Platform::Windows,
+            user_data_dir: &user,
+            home_dir: root.path(),
+            host: &host,
+            xdg_config_home: None,
+            registry_base: &base.0,
+            registry: &Hkcu,
+            only: Some(&["Chrome", "Firefox"]),
+        };
         let result = register_native_host(&o).unwrap();
         assert_eq!(result.registered, ["Chrome", "Firefox"]);
         let default = |win_key: &str| -> String {

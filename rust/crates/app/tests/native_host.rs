@@ -432,6 +432,62 @@ fn launch_says_why_turbodl_could_not_start() {
     assert_eq!(&out[4..], br#"{"ok":false,"error":"spawn failed"}"#);
 }
 
+// ---- the real spawner lets go of the browser's pipes ----
+
+/// Set in the stand-in host below: it starts a program that runs ~5 s, then exits.
+#[cfg(windows)]
+const STAND_IN_HOST: &str = "TURBODL_TEST_STAND_IN_HOST";
+
+/// The stand-in host's part: runs only in the re-started test binary.
+#[cfg(windows)]
+#[test]
+fn stand_in_host_starts_a_slow_program() {
+    if std::env::var_os(STAND_IN_HOST).is_none() {
+        return;
+    }
+    let spec = LaunchSpec {
+        file: "ping".to_string(),
+        args: ["-n", "6", "127.0.0.1"].map(String::from).to_vec(),
+    };
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    turbodl_app::native_host::SystemSpawner
+        .spawn(&spec, &env)
+        .unwrap();
+}
+
+/// The program the host starts must not keep the browser's stdout pipe (Windows hands a child
+/// every inheritable handle): the pipe ends when the host exits, not when that program does.
+#[cfg(windows)]
+#[test]
+fn the_started_app_does_not_hold_the_hosts_stdout() {
+    let started = Instant::now();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "stand_in_host_starts_a_slow_program",
+            "--test-threads=1",
+        ])
+        .env(STAND_IN_HOST, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut out = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(
+        String::from_utf8_lossy(&out).contains("1 passed"),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the pipe stayed open for {:?}",
+        started.elapsed()
+    );
+}
+
 // ---- the built binary ----
 
 /// The built `turbodl-app`, started as Chrome starts a native host, with a temp data folder.

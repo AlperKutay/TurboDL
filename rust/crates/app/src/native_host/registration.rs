@@ -150,10 +150,28 @@ pub fn host_key(base: &str, win_key: &str) -> String {
     format!(r"{base}\{win_key}\NativeMessagingHosts\{HOST_NAME}")
 }
 
+/// TS `regAddArgs`: the `reg` command line that makes the same write as
+/// [`Registry::set_default`]`(key, manifest_path)` (for a by-hand check or clean-up; the app
+/// writes through the registry API).
+pub fn reg_add_args(key: &str, manifest_path: &str) -> Vec<String> {
+    [
+        "add",
+        &format!(r"HKCU\{key}"),
+        "/ve",
+        "/t",
+        "REG_SZ",
+        "/d",
+        manifest_path,
+        "/f",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
 /// Sets the default value of an HKCU key (injected, so tests write to a temp key or nowhere).
 pub trait Registry {
-    /// `HKCU\<key>` (created when missing) gets `value` as its default string value, as
-    /// `reg add HKCU\<key> /ve /t REG_SZ /d <value> /f` does.
+    /// `HKCU\<key>` (created when missing) gets `value` as its default string value: the write
+    /// of `reg` with [`reg_add_args`]`(key, value)`.
     fn set_default(&self, key: &str, value: &str) -> io::Result<()>;
 }
 
