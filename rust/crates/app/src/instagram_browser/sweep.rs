@@ -17,7 +17,7 @@ fn browser_processes() -> Option<Vec<(u32, String)>> {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' or Name='msedge.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }",
+                "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' or Name='msedge.exe' or Name='identity_helper.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }",
             ])
             .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
             .output()

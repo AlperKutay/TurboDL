@@ -88,7 +88,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_always_has_edge() {
-        // Edge ships with Windows: a browser is always found there
+        // Edge ships with Windows: a browser is found whenever Edge is there (a machine without it skips)
+        let edge = candidates()
+            .into_iter()
+            .find(|c| c.ends_with("msedge.exe") && c.is_file());
+        if edge.is_none() {
+            eprintln!("skipped: Edge isn't installed here");
+            return;
+        }
         assert!(find_browser().is_some());
     }
 }

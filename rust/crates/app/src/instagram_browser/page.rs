@@ -11,6 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine;
 use chromiumoxide::Page;
+use chromiumoxide::cdp::browser_protocol::emulation::{UserAgentBrandVersion, UserAgentMetadata};
 use chromiumoxide::cdp::browser_protocol::fetch::{
     self, ContinueRequestParams, EventRequestPaused, FailRequestParams, RequestPattern,
     RequestStage,
@@ -24,7 +25,9 @@ use chromiumoxide::cdp::browser_protocol::page::{
     EventFrameNavigated, EventFrameStoppedLoading, EventLoadEventFired,
     EventNavigatedWithinDocument, NavigateParams,
 };
-use chromiumoxide::cdp::browser_protocol::target::{CloseTargetParams, EventTargetCreated};
+use chromiumoxide::cdp::browser_protocol::target::{
+    CloseTargetParams, EventTargetCreated, GetTargetsParams, TargetInfo,
+};
 use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
 use futures_util::StreamExt;
 use tokio::task::JoinHandle;
@@ -218,11 +221,10 @@ impl CdpPage {
             .new_page("about:blank")
             .await
             .map_err(failed)?;
-        let agent = headless_free(&chrome.browser.version().await.map_err(failed)?.user_agent);
-        *lock(&self.shared.user_agent) = Some(agent.clone());
-        page.execute(SetUserAgentOverrideParams::new(agent))
-            .await
-            .map_err(failed)?;
+        let version = chrome.browser.version().await.map_err(failed)?;
+        let agent = agent_override(&version.product, &version.user_agent);
+        *lock(&self.shared.user_agent) = Some(agent.user_agent.clone());
+        page.execute(agent).await.map_err(failed)?;
         let mut tasks = vec![
             tokio::spawn(guard(
                 page.clone(),
@@ -342,6 +344,60 @@ impl Drop for CdpPage {
 /// The browser's user agent without what marks it as headless (or as an app).
 pub(crate) fn headless_free(agent: &str) -> String {
     chrome_agent(&agent.replace("HeadlessChrome", "Chrome"))
+}
+
+/// The page's user agent and client hints as the same browser with a window gives them: the agent without
+/// "HeadlessChrome", and brands (`navigator.userAgentData`, `Sec-CH-UA`) built from the browser's product
+/// (`Chrome/<full version>` or `Edg/<full version>`). Without the hints an override leaves the brands empty.
+pub(crate) fn agent_override(product: &str, agent: &str) -> SetUserAgentOverrideParams {
+    let (name, full) = product.split_once('/').unwrap_or(("Chrome", "0.0.0.0"));
+    let major = full.split('.').next().unwrap_or("0");
+    let edge = name.contains("Edg");
+    let brand = if edge {
+        "Microsoft Edge"
+    } else {
+        "Google Chrome"
+    };
+    // Edge's product is its own version; Chromium's full version isn't told
+    let chromium = if edge {
+        format!("{major}.0.0.0")
+    } else {
+        full.to_string()
+    };
+    let brands = |chromium: &str, own: &str, grease: &str| {
+        vec![
+            UserAgentBrandVersion::new("Chromium", chromium),
+            UserAgentBrandVersion::new(brand, own),
+            UserAgentBrandVersion::new("Not_A Brand", grease),
+        ]
+    };
+    let (platform, platform_version) = if cfg!(windows) {
+        ("Windows", "10.0.0")
+    } else if cfg!(target_os = "macos") {
+        ("macOS", "14.0.0")
+    } else {
+        ("Linux", "")
+    };
+    let architecture = if cfg!(target_arch = "aarch64") {
+        "arm"
+    } else {
+        "x86"
+    };
+    let metadata = UserAgentMetadata {
+        brands: Some(brands(major, major, "24")),
+        full_version_list: Some(brands(&chromium, full, "24.0.0.0")),
+        platform: platform.into(),
+        platform_version: platform_version.into(),
+        architecture: architecture.into(),
+        model: String::new(),
+        mobile: false,
+        bitness: Some("64".into()),
+        wow64: Some(false),
+        form_factors: Some(vec!["Desktop".into()]),
+    };
+    let mut params = SetUserAgentOverrideParams::new(headless_free(agent));
+    params.user_agent_metadata = Some(metadata);
+    params
 }
 
 /// The user agent of a short-lived headless browser.
@@ -468,17 +524,30 @@ pub(crate) async fn follow_url(
     }
 }
 
-/// No popups (TS `setWindowOpenHandler` deny): a page the page opens is closed.
+/// No popups (TS `setWindowOpenHandler` deny): each browser has one page, so every other page in it is closed,
+/// those there already (the browser's first tab) and those that come (opened with an opener or without one).
 pub(crate) async fn close_popups(
     page: Page,
     mut created: chromiumoxide::listeners::EventStream<EventTargetCreated>,
 ) {
+    let others = |infos: Vec<TargetInfo>| {
+        infos
+            .into_iter()
+            .filter(|t| t.r#type == "page" && &t.target_id != page.target_id())
+            .map(|t| t.target_id)
+            .collect::<Vec<_>>()
+    };
+    let there = page
+        .execute(GetTargetsParams::default())
+        .await
+        .map(|t| others(t.result.target_infos.clone()))
+        .unwrap_or_default();
+    for id in there {
+        let _ = page.execute(CloseTargetParams::new(id)).await;
+    }
     while let Some(e) = created.next().await {
-        let info = &e.target_info;
-        if info.r#type == "page" && info.opener_id.as_ref() == Some(page.target_id()) {
-            let _ = page
-                .execute(CloseTargetParams::new(info.target_id.clone()))
-                .await;
+        for id in others(vec![e.target_info.clone()]) {
+            let _ = page.execute(CloseTargetParams::new(id)).await;
         }
     }
 }
@@ -662,15 +731,25 @@ async fn keep(page: Page, ctx: Ctx, id: String) {
             }
         }
     }
+    let length = js_length(&text);
     let mut c = lock(&ctx.inner.capture);
-    if c.stopped || text.len() > MAX_DOCUMENT || c.bytes + text.len() > MAX_PAGE {
+    if c.stopped || length > MAX_DOCUMENT || c.bytes + length > MAX_PAGE {
         return;
     }
-    c.bytes += text.len();
+    c.bytes += length;
     if sent.as_ref().is_some_and(|s| is_usertags(&s.request)) {
         c.usertags.push(text.clone());
     }
     c.answers.push(text);
+}
+
+/// A text's length as JavaScript counts it (UTF-16 units), which the page's size limits are in (TS parity).
+fn js_length(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.encode_utf16().count()
+    }
 }
 
 /// A script from Instagram's CDN, read only for the signed-out queries' ids: whatever its size, and never kept.
@@ -707,7 +786,7 @@ impl PageDriver for CdpPage {
                     .into_iter()
                     .filter_map(|t| match t {
                         serde_json::Value::String(t)
-                            if !t.is_empty() && t.len() <= MAX_DOCUMENT =>
+                            if !t.is_empty() && js_length(&t) <= MAX_DOCUMENT =>
                         {
                             Some(t)
                         }
@@ -841,7 +920,8 @@ impl ProfileDriver for CdpPage {
             if tokio::time::Instant::now() >= deadline || !self.ctx.ids.missing() {
                 break;
             }
-            // fetched with the page's session, from the cache mostly, as a browser would
+            // fetched again with the page's session and credentials (from the network: the hidden pages run with the
+            // cache disabled)
             let fetch = format!(
                 r#"fetch({}).then(async (r) => (r.ok && /javascript/i.test(r.headers.get("content-type") || "") ? await r.text() : ""))"#,
                 stringify(&Json::String(address))
@@ -859,6 +939,61 @@ impl ProfileDriver for CdpPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lengths_count_as_javascript_counts_them() {
+        assert_eq!(js_length("abc"), 3);
+        assert_eq!(js_length("é"), 1);
+        assert_eq!(js_length("😀"), 2);
+        // 3 million "é" are 6 MB of UTF-8 but 3 million units: under the 4 MB (units) document limit, as in TS
+        assert!(js_length(&"é".repeat(3_000_000)) <= MAX_DOCUMENT);
+    }
+
+    #[test]
+    fn client_hints_name_chrome_or_edge_and_never_a_headless_browser() {
+        let agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36";
+        let chrome = agent_override("Chrome/158.0.8127.108", agent);
+        assert!(!chrome.user_agent.contains("Headless"));
+        let hints = chrome.user_agent_metadata.unwrap();
+        let brands = |list: &Option<Vec<UserAgentBrandVersion>>| {
+            list.as_ref()
+                .unwrap()
+                .iter()
+                .map(|b| format!("{} {}", b.brand, b.version))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            brands(&hints.brands),
+            ["Chromium 158", "Google Chrome 158", "Not_A Brand 24"]
+        );
+        assert_eq!(
+            brands(&hints.full_version_list),
+            [
+                "Chromium 158.0.8127.108",
+                "Google Chrome 158.0.8127.108",
+                "Not_A Brand 24.0.0.0"
+            ]
+        );
+        assert!(!hints.mobile);
+        let edge = agent_override("Edg/158.0.4370.61", &format!("{agent} Edg/158.0.0.0"));
+        assert!(
+            edge.user_agent
+                .ends_with("Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0")
+        );
+        let hints = edge.user_agent_metadata.unwrap();
+        assert_eq!(
+            brands(&hints.brands),
+            ["Chromium 158", "Microsoft Edge 158", "Not_A Brand 24"]
+        );
+        assert_eq!(
+            brands(&hints.full_version_list),
+            [
+                "Chromium 158.0.0.0",
+                "Microsoft Edge 158.0.4370.61",
+                "Not_A Brand 24.0.0.0"
+            ]
+        );
+    }
 
     #[test]
     fn the_headless_mark_is_taken_out_of_the_user_agent() {

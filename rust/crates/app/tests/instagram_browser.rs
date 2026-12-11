@@ -119,9 +119,10 @@ impl Rig {
             "a browser profile was left in {}",
             dir.display()
         );
-        // the job's processes end a moment after the kill
+        // the job's processes end a moment after the kill; Edge's identity_helper.exe (started by Windows outside the
+        // browser's process tree, so outside its job) ends on its own once the browser is gone, sometimes after 10 s
         assert!(
-            wait_for(Duration::from_secs(10), || processes_running_from(dir)
+            wait_for(Duration::from_secs(40), || processes_running_from(dir)
                 .is_empty())
             .await,
             "a browser still runs from {}: {:?}",
@@ -140,6 +141,20 @@ async fn wait_for(limit: Duration, mut ready: impl FnMut() -> bool) -> bool {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     ready()
+}
+
+async fn wait_for_async<F: std::future::Future<Output = bool>>(
+    limit: Duration,
+    mut ready: impl FnMut() -> F,
+) -> bool {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if ready().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    ready().await
 }
 
 async fn documents_with(page: &CdpPage, needle: &str) -> Vec<String> {
@@ -304,12 +319,13 @@ async fn reads_the_embedded_json_and_the_answers_the_page_fetched_as_plain_chrom
             agent.contains("Chrome/") && !agent.contains("Headless"),
             "{agent}"
         );
+        // the client hints name the browser's brands, none of them headless
+        let hints = r.header("sec-ch-ua").unwrap_or_default();
         assert!(
-            !r.header("sec-ch-ua")
-                .unwrap_or_default()
-                .contains("Headless"),
-            "{:?}",
-            r.header("sec-ch-ua")
+            hints.contains("\"Chromium\"")
+                && (hints.contains("\"Google Chrome\"") || hints.contains("\"Microsoft Edge\""))
+                && !hints.contains("Headless"),
+            "{hints:?}"
         );
     }
     let agent = rig.browser.user_agent().await.unwrap();
@@ -784,6 +800,108 @@ async fn a_site_with_a_certificate_nobody_trusts_never_loads() {
     rig.assert_clean().await;
 }
 
+/// The port and path a browser wrote to its `DevToolsActivePort` file, once it has written both.
+async fn devtools_port(file: &Path) -> (String, String) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        let mut lines = text.lines();
+        if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
+            return (port.to_string(), path.to_string());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no DevTools port in {}",
+            file.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Attaches to a running browser over its DevTools port (read from its profile), as another client would.
+async fn outside_browser(profile: &Path) -> (chromiumoxide::Browser, tokio::task::JoinHandle<()>) {
+    let (port, path) = devtools_port(&profile.join("DevToolsActivePort")).await;
+    let (browser, mut handler) =
+        chromiumoxide::Browser::connect(format!("ws://127.0.0.1:{port}{path}"))
+            .await
+            .unwrap();
+    let handling = tokio::spawn(async move { while handler.next().await.is_some() {} });
+    (browser, handling)
+}
+
+async fn page_targets(browser: &chromiumoxide::Browser) -> Vec<String> {
+    browser
+        .execute(chromiumoxide::cdp::browser_protocol::target::GetTargetsParams::default())
+        .await
+        .unwrap()
+        .result
+        .target_infos
+        .iter()
+        .filter(|t| t.r#type == "page")
+        .map(|t| t.url.clone())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_the_page_opens_are_closed_with_or_without_an_opener() {
+    if !browser_found() {
+        return;
+    }
+    let rig = rig().await;
+    rig.server.set_file("/opens/", html("opens"));
+    rig.server.set_file("/popup1/", html("popup"));
+    rig.server.set_file("/popup2/", html("popup"));
+    let page = rig.browser.page(&[], posts_request);
+    page.load(&rig.url("/opens/")).await.unwrap();
+    let (_, profile) = page.browser_process().unwrap();
+    let (outside, handling) = outside_browser(&profile).await;
+    // the page's own tab, as the outside client sees it
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let tab = loop {
+        let pages = outside.pages().await.unwrap();
+        let mut found = None;
+        for p in pages {
+            if p.url()
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|u| u.ends_with("/opens/"))
+            {
+                found = Some(p);
+            }
+        }
+        if let Some(found) = found {
+            break found;
+        }
+        assert!(Instant::now() < deadline, "the page's tab");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    // as if the user clicked: the popup blocker lets both through
+    let open = chromiumoxide::cdp::js_protocol::runtime::EvaluateParams::builder()
+        .expression(r#"window.open("/popup1/"); window.open("/popup2/", "_blank", "noopener"); 1"#)
+        .user_gesture(true)
+        .build()
+        .unwrap();
+    tab.execute(open).await.unwrap();
+    // and a window with no opener at all
+    let _ = outside
+        .execute(
+            chromiumoxide::cdp::browser_protocol::target::CreateTargetParams::new(
+                rig.url("/popup2/"),
+            ),
+        )
+        .await;
+    let only_ours = wait_for_async(Duration::from_secs(10), || async {
+        let pages = page_targets(&outside).await;
+        pages.len() == 1 && pages[0].ends_with("/opens/")
+    })
+    .await;
+    assert!(only_ours, "{:?}", page_targets(&outside).await);
+    handling.abort();
+    page.close();
+    rig.assert_clean().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn permission_prompts_are_denied() {
     if !browser_found() {
@@ -988,9 +1106,7 @@ async fn from_outside(profiles: PathBuf, after: Duration, quit: bool) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     tokio::time::sleep(after).await;
-    let text = std::fs::read_to_string(&port_file).unwrap();
-    let mut lines = text.lines();
-    let (port, path) = (lines.next().unwrap(), lines.next().unwrap());
+    let (port, path) = devtools_port(&port_file).await;
     let (browser, mut handler) =
         chromiumoxide::Browser::connect(format!("ws://127.0.0.1:{port}{path}"))
             .await
