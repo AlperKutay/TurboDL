@@ -131,10 +131,12 @@ const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'(')
     .remove(b')');
 
+/// JavaScript's `encodeURIComponent`.
+pub(crate) fn encode_uri_component(text: &str) -> String {
+    utf8_percent_encode(text, URI_COMPONENT).to_string()
+}
+
 /// The link to a profile's page.
 pub fn profile_url(name: &str) -> String {
-    format!(
-        "https://www.instagram.com/{}/",
-        utf8_percent_encode(name, URI_COMPONENT)
-    )
+    format!("https://www.instagram.com/{}/", encode_uri_component(name))
 }

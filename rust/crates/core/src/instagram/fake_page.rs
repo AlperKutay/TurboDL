@@ -25,6 +25,10 @@ pub struct FakeScript {
     pub lands_on: Option<String>,
     /// What `load` fails with.
     pub load_error: Option<String>,
+    /// `load` never finishes.
+    pub load_hangs: bool,
+    /// The documents follow the scrolls instead of the looks (a page that lists more as it is scrolled).
+    pub steps_by_scroll: bool,
     /// The answers to `resend` in turn; the last stays (`Ok(None)` when empty).
     pub resends: Vec<Result<Option<Answer>, SavedError>>,
     /// The answers to `signed_out_query` in turn; the last stays (`Ok(None)` when empty).
@@ -107,21 +111,28 @@ impl FakePage {
 #[async_trait]
 impl PageDriver for FakePage {
     async fn load(&self, url: &str) -> Result<(), String> {
-        let mut s = self.state();
-        s.record.loads.push(url.to_string());
-        match &s.script.load_error {
-            Some(error) => Err(error.clone()),
-            None => Ok(()),
+        let (error, hangs) = {
+            let mut s = self.state();
+            s.record.loads.push(url.to_string());
+            (s.script.load_error.clone(), s.script.load_hangs)
+        };
+        if hangs {
+            std::future::pending::<()>().await;
         }
+        error.map_or(Ok(()), Err)
     }
 
     async fn documents(&self) -> Vec<String> {
         let mut s = self.state();
-        let look = s.record.looks;
+        let step = if s.script.steps_by_scroll {
+            s.record.scrolls
+        } else {
+            s.record.looks
+        };
         s.record.looks += 1;
         let steps = &s.script.steps;
         steps
-            .get(look.min(steps.len().saturating_sub(1)))
+            .get(step.min(steps.len().saturating_sub(1)))
             .cloned()
             .unwrap_or_default()
     }
@@ -305,6 +316,35 @@ mod tests {
         assert_eq!(page.documents().await, ["a", "b"]);
         assert_eq!(page.documents().await, ["a", "b"]);
         assert_eq!(page.record().looks, 3);
+    }
+
+    #[tokio::test]
+    async fn documents_may_follow_the_scrolls_instead() {
+        let page = FakePage::new(FakeScript {
+            steps: vec![vec!["a".into()], vec!["b".into()]],
+            steps_by_scroll: true,
+            ..FakeScript::default()
+        });
+        assert_eq!(page.documents().await, ["a"]);
+        assert_eq!(page.documents().await, ["a"]);
+        page.scroll_to_end().await;
+        assert_eq!(page.documents().await, ["b"]);
+        assert_eq!(page.record().looks, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_load_never_finishes() {
+        let page = FakePage::new(FakeScript {
+            load_hangs: true,
+            ..FakeScript::default()
+        });
+        let load = page.load("https://www.instagram.com/a/");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(60), load)
+                .await
+                .is_err()
+        );
+        assert_eq!(page.record().loads, ["https://www.instagram.com/a/"]);
     }
 
     #[tokio::test]
