@@ -23,8 +23,13 @@ use turbodl_testkit::process::process_alive;
 use turbodl_testkit::{FileSpec, HandlerAnswer, TestServer};
 
 /// The installed browser, or a note that the test is skipped.
+/// `TURBODL_TEST_BROWSER`: the browser the tests run (Edge, say, where Chrome is found first).
+fn test_browser() -> Option<PathBuf> {
+    std::env::var_os("TURBODL_TEST_BROWSER").map(PathBuf::from)
+}
+
 fn browser_found() -> bool {
-    let found = find_browser().is_some();
+    let found = test_browser().is_some() || find_browser().is_some();
     if !found {
         eprintln!("skipped: neither Chrome nor Edge is installed");
     }
@@ -71,11 +76,11 @@ async fn rig() -> Rig {
     let profiles = tempfile::tempdir().unwrap();
     let ids: &'static OperationIds = Box::leak(Box::new(OperationIds::new()));
     let browser = CdpBrowser::new(BrowserOptions {
+        executable: test_browser(),
         test_site: Some(base.clone()),
         ids,
         profiles: Some(profiles.path().to_path_buf()),
         headless_sign_in: true,
-        ..BrowserOptions::default()
     });
     Rig {
         server,
@@ -103,7 +108,7 @@ impl Rig {
     async fn assert_clean(&self) {
         let dir = self.profiles.path();
         assert!(
-            wait_for(Duration::from_secs(10), || std::fs::read_dir(dir)
+            wait_for(Duration::from_secs(20), || std::fs::read_dir(dir)
                 .unwrap()
                 .next()
                 .is_none())
@@ -111,11 +116,14 @@ impl Rig {
             "a browser profile was left in {}",
             dir.display()
         );
-        assert_eq!(
-            processes_running_from(dir),
-            0,
-            "a browser still runs from {}",
-            dir.display()
+        // the job's processes end a moment after the kill
+        assert!(
+            wait_for(Duration::from_secs(10), || processes_running_from(dir)
+                .is_empty())
+            .await,
+            "a browser still runs from {}: {:?}",
+            dir.display(),
+            processes_running_from(dir)
         );
     }
 }
@@ -143,7 +151,7 @@ async fn documents_with(page: &CdpPage, needle: &str) -> Vec<String> {
 }
 
 /// How many processes have `dir` on their command line (a browser started with a profile in it).
-fn processes_running_from(dir: &Path) -> usize {
+fn processes_running_from(dir: &Path) -> Vec<String> {
     let needle = dir.to_string_lossy().to_string();
     #[cfg(windows)]
     let listed = std::process::Command::new("powershell")
@@ -159,7 +167,11 @@ fn processes_running_from(dir: &Path) -> usize {
         .args(["-eo", "args"])
         .output();
     let listed = String::from_utf8_lossy(&listed.expect("process list").stdout).to_string();
-    listed.lines().filter(|l| l.contains(&needle)).count()
+    listed
+        .lines()
+        .filter(|l| l.contains(&needle))
+        .map(str::to_string)
+        .collect()
 }
 
 /// A month from now, in whole seconds (browsers cap a cookie's life at 400 days).
@@ -651,6 +663,89 @@ async fn pages_and_frames_never_leave_the_site() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_final_address_follows_a_redirect_and_a_page_that_changes_it_itself() {
+    if !browser_found() {
+        return;
+    }
+    let rig = rig().await;
+    rig.server.set_file(
+        "/p/X/",
+        FileSpec {
+            redirect_to: Some("/accounts/login/?next=/p/X/".into()),
+            ..FileSpec::new(Vec::new())
+        },
+    );
+    rig.server.set_file("/accounts/login/", html("sign in"));
+    rig.server.set_file(
+        "/p/Y/",
+        html(r#"<script>setTimeout(() => history.pushState({}, "", "/challenge/abc/"), 200);</script>"#),
+    );
+    let page = rig.browser.page(&[], posts_request);
+    page.load(&rig.url("/p/X/")).await.unwrap();
+    let login = rig.url("/accounts/login/?next=/p/X/");
+    assert!(
+        wait_for(Duration::from_secs(10), || page.final_url() == login).await,
+        "{}",
+        page.final_url()
+    );
+    page.close();
+    let page = rig.browser.page(&[], posts_request);
+    page.load(&rig.url("/p/Y/")).await.unwrap();
+    let challenge = rig.url("/challenge/abc/");
+    assert!(
+        wait_for(Duration::from_secs(10), || page.final_url() == challenge).await,
+        "{}",
+        page.final_url()
+    );
+    page.close();
+    rig.assert_clean().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_of_the_page_sends_the_same_user_agent() {
+    if !browser_found() {
+        return;
+    }
+    let rig = rig().await;
+    rig.server.set_file("/report", typed("ok", "text/plain"));
+    rig.server.set_file(
+        "/worker.js",
+        typed(r#"fetch("/report?from=worker");"#, "text/javascript"),
+    );
+    rig.server.set_file(
+        "/working/",
+        html(r#"<script>new Worker("/worker.js");</script>"#),
+    );
+    let page = rig.browser.page(&[], posts_request);
+    page.load(&rig.url("/working/")).await.unwrap();
+    assert!(
+        wait_for(Duration::from_secs(10), || !rig
+            .requests_to("/report")
+            .is_empty())
+        .await
+    );
+    let page_agent = rig.requests_to("/working/")[0]
+        .header("user-agent")
+        .unwrap()
+        .to_string();
+    for r in rig
+        .requests_to("/worker.js")
+        .iter()
+        .chain(&rig.requests_to("/report"))
+    {
+        assert_eq!(
+            r.header("user-agent"),
+            Some(page_agent.as_str()),
+            "{}",
+            r.url
+        );
+    }
+    assert!(!page_agent.contains("Headless"));
+    page.close();
+    rig.assert_clean().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn permission_prompts_are_denied() {
     if !browser_found() {
         return;
@@ -688,7 +783,7 @@ async fn closing_kills_the_browser_and_removes_its_profile() {
     let pid = pid.unwrap();
     assert!(process_alive(pid));
     assert!(profile.starts_with(rig.profiles.path()) && profile.is_dir());
-    assert!(processes_running_from(rig.profiles.path()) > 0);
+    assert!(!processes_running_from(rig.profiles.path()).is_empty());
     page.close();
     page.close();
     assert!(!process_alive(pid));
@@ -881,6 +976,37 @@ async fn an_old_session_on_the_sign_in_page_is_not_a_sign_in() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_kept_session_is_no_sign_in_before_the_check_page_shows() {
+    if !browser_found() {
+        return;
+    }
+    let rig = rig().await;
+    // a check page that takes a while to come: the window shows nothing of Instagram's meanwhile
+    rig.server.set_file(
+        "/challenge/slow/",
+        FileSpec {
+            delay: Some(Duration::from_millis(1500)),
+            ..html("<p>Confirm it's you</p>")
+        },
+    );
+    let kept = cookie("127.0.0.1", "sessionid", "old1");
+    let at = rig.url("/challenge/slow/");
+    let closing = tokio::spawn(from_outside(
+        rig.profiles.path().to_path_buf(),
+        Duration::from_millis(2500),
+        false,
+    ));
+    let signed_in = tokio::time::timeout(
+        Duration::from_secs(30),
+        rig.browser.sign_in(Some(&at), &[kept]),
+    )
+    .await;
+    assert_eq!(signed_in, Ok(None));
+    closing.await.unwrap();
+    rig.assert_clean().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn closing_the_window_is_a_cancel() {
     if !browser_found() {
         return;
@@ -946,19 +1072,21 @@ async fn visible_the_sign_in_window_opens_and_closes() {
     }
     let rig = rig().await;
     let browser = CdpBrowser::new(BrowserOptions {
+        executable: test_browser(),
         test_site: Some(rig.base.clone()),
         profiles: Some(rig.profiles.path().to_path_buf()),
         ..BrowserOptions::default()
     });
     rig.server.set_file(
         "/accounts/login/",
-        html(r#"<h1>Sign in</h1><script>setTimeout(() => { document.cookie = "sessionid=v1; path=/"; }, 3000);</script>"#),
+        html(r#"<h1>Sign in</h1><script>fetch("/report?webdriver=" + navigator.webdriver); setTimeout(() => { document.cookie = "sessionid=v1; path=/"; }, 3000);</script>"#),
     );
     let cookies = tokio::time::timeout(Duration::from_secs(30), browser.sign_in(None, &[]))
         .await
         .unwrap()
         .expect("signed in");
     assert!(cookies.iter().any(|c| c.value == "v1"));
+    assert_eq!(rig.requests_to("/report")[0].url, "/report?webdriver=false");
     rig.server
         .set_file("/accounts/login/", html("<h1>Close me</h1>"));
     let closing = tokio::spawn(from_outside(
@@ -969,6 +1097,38 @@ async fn visible_the_sign_in_window_opens_and_closes() {
     let signed_in = tokio::time::timeout(Duration::from_secs(30), browser.sign_in(None, &[])).await;
     assert_eq!(signed_in, Ok(None));
     closing.await.unwrap();
+    rig.assert_clean().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sign_in_page_may_show_frames_from_elsewhere() {
+    if !browser_found() {
+        return;
+    }
+    let rig = rig().await;
+    let outside = TestServer::start().await;
+    outside.set_file("/captcha/", html("captcha"));
+    let captcha = outside.url("/captcha/").replace("127.0.0.1", "localhost");
+    rig.server.set_file(
+        "/accounts/login/",
+        html(&format!(
+            r#"<iframe src="{captcha}"></iframe><script>setTimeout(() => {{ document.cookie = "sessionid=n3; path=/"; }}, 1500);</script>"#
+        )),
+    );
+    let cookies = tokio::time::timeout(Duration::from_secs(30), rig.browser.sign_in(None, &[]))
+        .await
+        .unwrap()
+        .expect("signed in");
+    assert!(cookies.iter().any(|c| c.value == "n3"));
+    assert_eq!(
+        outside
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/captcha/")
+            .count(),
+        1
+    );
+    outside.close().await;
     rig.assert_clean().await;
 }
 
@@ -1014,6 +1174,7 @@ async fn live_a_public_profile_loads_signed_out_and_its_posts_are_read() {
     let profiles = tempfile::tempdir().unwrap();
     let ids: &'static OperationIds = Box::leak(Box::new(OperationIds::new()));
     let browser = CdpBrowser::new(BrowserOptions {
+        executable: test_browser(),
         ids,
         profiles: Some(profiles.path().to_path_buf()),
         ..BrowserOptions::default()

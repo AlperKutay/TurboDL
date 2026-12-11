@@ -14,10 +14,9 @@ use chromiumoxide::cdp::browser_protocol::fetch::EventRequestPaused;
 use chromiumoxide::cdp::browser_protocol::page::{
     EventFrameNavigated, EventNavigatedWithinDocument, NavigateParams,
 };
-use chromiumoxide::cdp::browser_protocol::target::{EventTargetCreated, EventTargetDestroyed};
-use futures_util::StreamExt;
+use chromiumoxide::cdp::browser_protocol::target::{EventTargetCreated, GetTargetsParams};
+use chromiumoxide::error::CdpError;
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 use turbodl_core::instagram::partition::signed_in_now;
 use turbodl_core::model::BrowserCookie;
 
@@ -57,6 +56,36 @@ async fn window_page(chrome: &Chrome) -> Option<Page> {
     None
 }
 
+/// The window's page is still there. Asked of the browser each time: a headless browser left without pages
+/// keeps running, and the connection then no longer reports the page's end.
+async fn window_open(chrome: &Chrome, page: &Page) -> bool {
+    match chrome.browser.execute(GetTargetsParams::default()).await {
+        Ok(targets) => targets
+            .result
+            .target_infos
+            .iter()
+            .any(|t| &t.target_id == page.target_id()),
+        // no answer in time: looked at again next time
+        Err(CdpError::Timeout) => true,
+        // the connection is gone
+        Err(_) => false,
+    }
+}
+
+/// Done once the window is closed (or the browser quits, or crashes).
+async fn closed(chrome: &Chrome, page: &Page) {
+    let gone = chrome.gone();
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(POLL) => {}
+            () = gone.cancelled() => return,
+        }
+        if !window_open(chrome, page).await {
+            return;
+        }
+    }
+}
+
 /// Instagram's cookies (and the stand-in's) among the browser's.
 async fn site_cookies(chrome: &Chrome, site: &Site) -> Option<Vec<BrowserCookie>> {
     let all = chrome.browser.get_cookies().await.ok()?;
@@ -79,7 +108,7 @@ pub(crate) async fn sign_in(
         _ => format!("{}/accounts/login/", site.base()),
     };
     let executable = shared.executable().ok()?;
-    let mut chrome = launch(&Launch {
+    let chrome = launch(&Launch {
         executable: &executable,
         headless: shared.headless_sign_in,
         window: WINDOW,
@@ -90,10 +119,24 @@ pub(crate) async fn sign_in(
     .await
     .ok()?;
     let page = window_page(&chrome).await?;
+    // the window may be closed at any time, also while it is being set up (the browser then never answers what was
+    // asked of the page)
+    tokio::select! {
+        signed_in = watch(&chrome, &page, &site, address, seed) => signed_in,
+        () = closed(&chrome, &page) => None,
+    }
+}
+
+/// Sets the window up and waits for a session in it.
+async fn watch(
+    chrome: &Chrome,
+    page: &Page,
+    site: &Site,
+    address: String,
+    seed: &[BrowserCookie],
+) -> Option<Vec<BrowserCookie>> {
     let url = Arc::new(Mutex::new("about:blank".to_string()));
-    let closed = CancellationToken::new();
-    let main = page.target_id().as_ref().to_string();
-    let _tasks = Tasks(vec![
+    let mut tasks = Tasks(vec![
         tokio::spawn(guard(
             page.clone(),
             site.clone(),
@@ -115,47 +158,32 @@ pub(crate) async fn sign_in(
                 .await
                 .ok()?,
         )),
-        tokio::spawn({
-            let mut destroyed = chrome
-                .browser
-                .event_listener::<EventTargetDestroyed>()
-                .await
-                .ok()?;
-            let closed = closed.clone();
-            async move {
-                while let Some(e) = destroyed.next().await {
-                    if e.target_id.as_ref() == main {
-                        closed.cancel();
-                    }
-                }
-            }
-        }),
     ]);
-    enable_guard(&page).await.ok()?;
+    enable_guard(page).await.ok()?;
     let seed: Vec<BrowserCookie> = seed
         .iter()
         .filter(|c| site.cookie_domain(&c.domain))
         .cloned()
         .collect();
-    apply_cookies(&page, &seed, &site).await;
+    apply_cookies(page, &seed, site).await;
     let initial = session_value(&seed);
-    let _ = page.execute(NavigateParams::new(address)).await;
-    let gone = chrome.gone();
+    // not waited for: the browser may never answer a navigation that ends elsewhere
+    tasks.0.push(tokio::spawn({
+        let page = page.clone();
+        async move {
+            let _ = page.execute(NavigateParams::new(address)).await;
+        }
+    }));
     loop {
-        tokio::select! {
-            () = tokio::time::sleep(POLL) => {}
-            () = closed.cancelled() => return None,
-            () = gone.cancelled() => return None,
-        }
-        if chrome.exited() {
-            return None;
-        }
-        let Some(cookies) = site_cookies(&chrome, &site).await else {
+        tokio::time::sleep(POLL).await;
+        let Some(cookies) = site_cookies(chrome, site).await else {
             continue;
         };
         let current = session_value(&cookies);
         let at = lock(&url).clone();
-        if signed_in_now(initial.as_deref(), current.as_deref(), &at) {
+        // looked at only once the window shows Instagram: before its first page the kept session would count as
+        // one that has left the check page (TS looked on its page loads and cookie changes only)
+        if site.allowed(&at) && signed_in_now(initial.as_deref(), current.as_deref(), &at) {
             return Some(cookies);
         }
     }

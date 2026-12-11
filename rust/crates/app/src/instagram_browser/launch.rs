@@ -22,8 +22,9 @@ use turbodl_core::media::process::{ToolProcess, spawn_tool};
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a killed browser is waited for before its profile is removed.
 const EXIT_WAIT: Duration = Duration::from_secs(5);
-/// How long removing the profile is retried (Windows keeps a dead process's files locked for a moment).
-const REMOVE_WAIT: Duration = Duration::from_secs(5);
+/// How long removing the profile is retried (Windows keeps a dead browser's files locked for a moment, longer under
+/// load).
+const REMOVE_WAIT: Duration = Duration::from_secs(10);
 
 /// How the browser is started.
 pub(crate) struct Launch<'a> {
@@ -62,11 +63,6 @@ impl Chrome {
     /// Cancelled once the browser's DevTools connection is gone.
     pub fn gone(&self) -> CancellationToken {
         self.gone.clone()
-    }
-
-    /// The browser process has ended.
-    pub fn exited(&mut self) -> bool {
-        !matches!(self.process.child.try_wait(), Ok(None))
     }
 }
 
@@ -115,6 +111,7 @@ fn arguments(o: &Launch, profile: &Path) -> Vec<String> {
         "--metrics-recording-only".into(),
         "--password-store=basic".into(),
         "--use-mock-keychain".into(),
+        // with a DevTools port open, the page would see `navigator.webdriver` (also in the visible window)
         "--disable-blink-features=AutomationControlled".into(),
         "--mute-audio".into(),
         "--deny-permission-prompts".into(),
