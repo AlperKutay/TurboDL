@@ -146,16 +146,10 @@ impl YtdlpTask {
             let note = self.note.clone();
             Arc::new(move |message: &str| *lock(&note) = Some(message.to_string()))
         };
-        let paths = tokio::select! {
-            biased;
-            () = cancel.cancelled() => None,
-            paths = (self.opts.tools)(on_status) => Some(paths),
-        };
+        // Waited for even when paused meanwhile (as in the TS): the tools download is shared,
+        // and dropping its only waiter would leave it half done until the next caller.
+        let paths = (self.opts.tools)(on_status).await;
         *lock(&self.note) = None;
-        let Some(paths) = paths else {
-            self.set_status(DownloadStatus::Paused);
-            return Ok(());
-        };
         let paths = paths?;
         if self.paused() {
             self.set_status(DownloadStatus::Paused);

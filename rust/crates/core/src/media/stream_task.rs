@@ -238,18 +238,25 @@ impl StreamTask {
 
     /// Copies the running track's live state into the record and adds up the totals; while
     /// yt-dlp's downloader runs, mirrors its bytes instead.
+    ///
+    /// The slot locks are held until the record is written: a track's (or the fallback's) final
+    /// state is written under the same lock, so a snapshot taken before it can't land after it.
+    /// Lock order everywhere: delegate, sub, frag, then the inner task's, then the record.
     fn refresh(&self) {
-        let delegate = lock(&self.delegate).as_ref().map(|d| d.record());
-        if let Some(shadow) = delegate {
-            let mut rec = lock(&self.record);
-            rec.received = shadow.received;
-            rec.size = shadow.size;
-            return;
+        {
+            let delegate = lock(&self.delegate);
+            if let Some(task) = delegate.as_ref() {
+                let shadow = task.record();
+                let mut rec = lock(&self.record);
+                rec.received = shadow.received;
+                rec.size = shadow.size;
+                return;
+            }
         }
-        let sub = lock(&self.sub).as_ref().map(|(i, t)| (*i, t.record()));
-        let frag = lock(&self.frag)
-            .as_ref()
-            .map(|(i, p)| (*i, lock(p).clone()));
+        let sub_slot = lock(&self.sub);
+        let frag_slot = lock(&self.frag);
+        let sub = sub_slot.as_ref().map(|(i, t)| (*i, t.record()));
+        let frag = frag_slot.as_ref().map(|(i, p)| (*i, lock(p).clone()));
         let mut rec = lock(&self.record);
         if let Some((i, file)) = sub
             && let Some(track) = track_mut(&mut rec, i)
@@ -440,11 +447,16 @@ impl StreamTask {
             task.clone().start()
         };
         run.await;
-        let done = task.record();
-        if let Some(track) = track_mut(&mut lock(&self.record), index) {
-            track.file = Some(Box::new(done.clone()));
-        }
-        *lock(&self.sub) = None;
+        let done = {
+            // under the slot lock: no earlier `refresh` snapshot can overwrite it
+            let mut slot = lock(&self.sub);
+            let done = task.record();
+            if let Some(track) = track_mut(&mut lock(&self.record), index) {
+                track.file = Some(Box::new(done.clone()));
+            }
+            *slot = None;
+            done
+        };
         if self.paused() || done.status == DownloadStatus::Paused {
             return Err(EngineError::Aborted);
         }
@@ -507,11 +519,15 @@ impl StreamTask {
             )
         })
         .await;
-        let progress = lock(&live).clone();
-        if let Some(track) = track_mut(&mut lock(&self.record), index) {
-            track.frag = Some(progress);
+        {
+            // under the slot lock: no earlier `refresh` snapshot can overwrite it
+            let mut slot = lock(&self.frag);
+            let progress = lock(&live).clone();
+            if let Some(track) = track_mut(&mut lock(&self.record), index) {
+                track.frag = Some(progress);
+            }
+            *slot = None;
         }
-        *lock(&self.frag) = None;
         result
     }
 
@@ -589,6 +605,10 @@ impl StreamTask {
             task.clone().start()
         };
         run.await;
+        // Under the slot lock: no earlier `refresh` snapshot can overwrite it. The delegate
+        // stays in its slot until the run ends, so later refreshes mirror its final numbers
+        // instead of adding up tracks from an earlier start.
+        let _slot = lock(&self.delegate);
         let shadow = task.record();
         let mut rec = lock(&self.record);
         rec.status = shadow.status;

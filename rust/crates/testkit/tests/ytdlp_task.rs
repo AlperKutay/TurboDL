@@ -251,7 +251,7 @@ async fn never_sends_cookies_as_a_request_header() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn shows_the_tools_note_while_they_are_prepared_and_pauses_while_waiting_for_them() {
+async fn shows_the_tools_note_and_a_pause_meanwhile_stops_before_ytdlp_starts() {
     let dir = temp();
     let gate = Arc::new(Notify::new());
     let opts = YtdlpTaskOptions {
@@ -280,9 +280,11 @@ async fn shows_the_tools_note_while_they_are_prepared_and_pauses_while_waiting_f
         Some("Preparing video tools: downloading yt-dlp…")
     );
     t.pause();
+    // the shared tools download is waited for (as in the TS), then nothing more runs
+    gate.notify_one();
     tokio::time::timeout(Duration::from_secs(10), running)
         .await
-        .expect("a pause ends the wait for the tools")
+        .expect("the run ends once the tools are there")
         .unwrap();
     let rec = t.record();
     assert_eq!(rec.status, DownloadStatus::Paused);
