@@ -6,6 +6,7 @@ mod controller;
 pub mod core;
 pub mod crash;
 pub mod instance;
+pub mod native_host;
 pub mod notify;
 mod paths;
 pub mod pending;

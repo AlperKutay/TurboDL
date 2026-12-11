@@ -25,6 +25,7 @@ notify-rust = "4.19.0"
 opener = { version = "0.9", features = ["reveal"] }
 pollster = "0.4"
 rfd = "0.18"
+serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "net", "sync"] }
 tokio-util = { workspace = true, features = ["rt"] }
@@ -34,6 +35,7 @@ turbodl-core.workspace = true
 url.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
 winreg = "0.56"
 
 [target.'cfg(target_os = "linux")'.dependencies]

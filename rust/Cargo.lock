@@ -4396,6 +4396,7 @@ dependencies = [
  "pollster 0.4.0",
  "reqwest",
  "rfd",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
@@ -4406,6 +4407,7 @@ dependencies = [
  "turbodl-testkit",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
  "winreg",
  "zbus 5.19.0",
 ]
