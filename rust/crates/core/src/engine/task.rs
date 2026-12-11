@@ -91,7 +91,7 @@ pub fn is_fatal(err: &EngineError) -> bool {
         EngineError::RangeNotSupported => true,
         EngineError::Http(status) => *status < 500 && *status != 408 && *status != 429,
         EngineError::Io(io) => is_fatal_io(io),
-        EngineError::Network { .. } | EngineError::Aborted => false,
+        EngineError::Network { .. } | EngineError::Aborted | EngineError::Other(_) => false,
     }
 }
 
@@ -104,7 +104,7 @@ pub fn is_limit_error(err: &EngineError) -> bool {
 }
 
 /// `min(30 s, base * 2^(attempt - 1))`.
-fn retry_wait(base: Duration, attempt: u32) -> Duration {
+pub(crate) fn retry_wait(base: Duration, attempt: u32) -> Duration {
     2u32.checked_pow(attempt.saturating_sub(1))
         .and_then(|factor| base.checked_mul(factor))
         .map_or(MAX_RETRY_WAIT, |wait| wait.min(MAX_RETRY_WAIT))

@@ -44,6 +44,8 @@ pub enum EngineError {
     Io(std::io::Error),
     /// Cancelled by the caller (pause or cancel).
     Aborted,
+    /// Any other failure, shown as its message (a plain `Error` in the TS engine).
+    Other(String),
 }
 
 impl EngineError {
@@ -63,6 +65,7 @@ impl EngineError {
                 "The server does not support segmented downloads.".into()
             }
             EngineError::Aborted => "Cancelled.".into(),
+            EngineError::Other(message) => message.clone(),
             EngineError::Io(err) => describe_io(err),
         }
     }
