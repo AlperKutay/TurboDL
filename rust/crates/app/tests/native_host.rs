@@ -83,6 +83,18 @@ fn recognises_a_start_by_chromium_or_firefox() {
         "turbodl@turbodl.app"
     ])));
     assert!(!is_browser_launch(&args(&[])));
+    // only the argument a browser puts in that place counts
+    assert!(!is_browser_launch(&args(&["https://example.com/"])));
+    assert!(!is_browser_launch(&args(&["-Embedding"])));
+    assert!(!is_browser_launch(&args(&[
+        "--x=chrome-extension://fnkkncklkbdmaphmmddfmbcjkllejhea/"
+    ])));
+    assert!(!is_browser_launch(&args(&[
+        "--port",
+        "chrome-extension://x"
+    ])));
+    assert!(!is_browser_launch(&args(&["turbodl@turbodl.app"])));
+    assert!(!is_browser_launch(&args(&["a.json", "other@id"])));
     assert!(!is_browser_launch(&args(&["--hidden"])));
     assert!(!is_browser_launch(&args(&["--headless", "--port", "0"])));
 }
@@ -300,6 +312,34 @@ fn answer(out: &[u8]) -> Value {
     }
 }
 
+/// Fails its first read as a signal interrupts it, then hands out the message.
+struct InterruptedOnce {
+    interrupted: bool,
+    chunks: Chunks,
+}
+
+impl Read for InterruptedOnce {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !std::mem::replace(&mut self.interrupted, true) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.chunks.read(buf)
+    }
+}
+
+#[test]
+fn an_interrupted_read_is_retried_not_taken_for_the_end_of_input() {
+    let spawner = RecordingSpawner::default();
+    let out = talk(
+        InterruptedOnce {
+            interrupted: false,
+            chunks: Chunks(vec![encode(&json!({ "type": "ping" }))]),
+        },
+        &launcher(&spawner, Platform::Windows, r"C:\T\turbodl-app.exe"),
+    );
+    assert_eq!(&out[4..], br#"{"ok":true}"#);
+}
+
 #[test]
 fn answers_a_ping_and_starts_nothing() {
     let spawner = RecordingSpawner::default();
@@ -450,6 +490,8 @@ fn stand_in_host_starts_a_slow_program() {
         args: ["-n", "6", "127.0.0.1"].map(String::from).to_vec(),
     };
     let env: BTreeMap<String, String> = std::env::vars().collect();
+    // what `run_native_host` does first (the spawner leaves the handles alone)
+    turbodl_app::native_host::keep_std_handles();
     turbodl_app::native_host::SystemSpawner
         .spawn(&spec, &env)
         .unwrap();

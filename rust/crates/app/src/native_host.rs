@@ -35,10 +35,13 @@ pub const EXTENSION_ARG_PREFIX: &str = "chrome-extension://";
 /// The Firefox add-on's id: Firefox passes it as the second argument.
 pub const FIREFOX_EXTENSION_ID: &str = "turbodl@turbodl.app";
 
-/// Whether a browser started this process as its native messaging host.
+/// Whether a browser started this process as its native messaging host: Chromium puts the
+/// extension's origin first; Firefox puts the manifest's path first and the add-on id second.
+/// Anywhere else the same text is an ordinary argument.
 pub fn is_browser_launch(args: &[String]) -> bool {
-    args.iter()
-        .any(|arg| arg.starts_with(EXTENSION_ARG_PREFIX) || arg == FIREFOX_EXTENSION_ID)
+    args.first()
+        .is_some_and(|arg| arg.starts_with(EXTENSION_ARG_PREFIX))
+        || args.get(1).map(String::as_str) == Some(FIREFOX_EXTENSION_ID)
 }
 
 /// A frame: the JSON's length as a little-endian `u32`, then the JSON (as `JSON.stringify`
@@ -231,9 +234,6 @@ impl Spawner for SystemSpawner {
                 CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
             };
             command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-            // Windows hands a child every inheritable handle, and the browser's pipes are ours as
-            // such: as Node does at start-up, keep them to this process
-            keep_std_handles();
         }
         #[cfg(unix)]
         {
@@ -245,9 +245,13 @@ impl Spawner for SystemSpawner {
     }
 }
 
-/// Clears the inherit flag of this process's stdin, stdout and stderr.
+/// Host mode only (`run_native_host`, once at its start): Windows hands a child every inheritable
+/// handle, and the browser's pipes are ours as such. As Node does at start-up, this clears the
+/// inherit flag of this process's stdin, stdout and stderr, so the app the host starts never
+/// holds them. (Not part of [`SystemSpawner`]: a test or any other caller spawning must not
+/// change the handles of its own process.)
 #[cfg(windows)]
-fn keep_std_handles() {
+pub fn keep_std_handles() {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
     let handles = [
@@ -328,6 +332,7 @@ where
         let mut chunk = vec![0u8; 64 * 1024];
         loop {
             match input.read(&mut chunk) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     if tx.send(chunk[..n].to_vec()).is_err() {

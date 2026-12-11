@@ -249,6 +249,8 @@ fn install_panic_hook(data_dir: std::path::PathBuf, alert: bool) {
 /// TS `native-host/host.cjs` as a mode of this exe: answers the browser's one message on
 /// stdin/stdout (only the answer's frame goes to stdout) and exits 0.
 fn run_native_host() -> ! {
+    #[cfg(windows)]
+    native_host::keep_std_handles();
     let launcher = native_host::Launcher::system();
     if let Err(err) = native_host::serve(
         std::io::stdin(),

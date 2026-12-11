@@ -119,12 +119,16 @@ impl Registry for RecordingRegistry {
     }
 }
 
+/// The base the tests register under: never the browsers' own `Software`. `options` takes the
+/// recording registry only, so no test built on it can reach `Hkcu`.
+const TEST_BASE: &str = r"TurboDL-rust-test-recording";
+
 fn options<'a>(
     platform: Platform,
     user_data_dir: &'a Path,
     home_dir: &'a Path,
     host: &'a Path,
-    registry: &'a dyn Registry,
+    registry: &'a RecordingRegistry,
 ) -> RegisterOptions<'a> {
     RegisterOptions {
         platform,
@@ -132,7 +136,7 @@ fn options<'a>(
         home_dir,
         host,
         xdg_config_home: None,
-        registry_base: "Software",
+        registry_base: TEST_BASE,
         registry,
         only: None,
     }
@@ -185,7 +189,7 @@ fn writes_the_manifests_and_registers_them_for_the_chromium_browsers_and_firefox
     );
     let m = manifest_path.to_string_lossy().to_string();
     let f = firefox_manifest_path.to_string_lossy().to_string();
-    let key = |win_key| host_key("Software", win_key);
+    let key = |win_key| host_key(TEST_BASE, win_key);
     assert_eq!(
         *registry.calls.lock().unwrap(),
         vec![
@@ -199,7 +203,7 @@ fn writes_the_manifests_and_registers_them_for_the_chromium_browsers_and_firefox
     );
     assert_eq!(
         registry.calls.lock().unwrap()[0].0,
-        r"Software\Google\Chrome\NativeMessagingHosts\com.turbodl.host"
+        r"TurboDL-rust-test-recording\Google\Chrome\NativeMessagingHosts\com.turbodl.host"
     );
 }
 
@@ -226,7 +230,7 @@ fn can_register_a_single_browser() {
         .collect();
     assert_eq!(
         keys,
-        [r"Software\Chromium\NativeMessagingHosts\com.turbodl.host"]
+        [r"TurboDL-rust-test-recording\Chromium\NativeMessagingHosts\com.turbodl.host"]
     );
 }
 
