@@ -230,15 +230,32 @@ async fn after_all_quit_asks_the_app_to_quit_and_runs_no_power_action() {
     assert_eq!(saved["status"], "completed");
 }
 
+impl Fixture {
+    /// Waits for `Countdown(None)`, past any step before it.
+    async fn countdown_ended(&mut self) {
+        self.event(|e| matches!(e, CoreEvent::Countdown(None)).then_some(()))
+            .await;
+    }
+
+    /// No countdown step comes for 1.2 s (a running one would tick every second).
+    async fn no_more_countdown(&mut self) {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let steps: Vec<CoreEvent> = std::iter::from_fn(|| self.events.try_recv())
+            .filter(|e| matches!(e, CoreEvent::Countdown(Some(_))))
+            .collect();
+        assert!(steps.is_empty(), "{steps:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_countdown_stops_it_and_nothing_runs() {
-    let mut f = start(enabled("shutdown"), 1).await;
+    let mut f = start(enabled("shutdown"), 60).await;
     f.run_cycle().await;
     assert!(f.countdown().await.is_some());
     f.core.cancel_countdown();
-    assert_eq!(f.countdown().await, None);
+    f.countdown_ended().await;
     assert_eq!(f.core.snapshot().countdown, None);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    f.no_more_countdown().await;
     assert!(f.power.actions().is_empty());
     assert!(!f.core.quit_requested());
     f.core.shutdown().await.unwrap();
@@ -246,12 +263,13 @@ async fn cancel_countdown_stops_it_and_nothing_runs() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn quitting_stops_a_running_countdown() {
-    let mut f = start(enabled("shutdown"), 1).await;
+    let mut f = start(enabled("shutdown"), 60).await;
     f.run_cycle().await;
     assert!(f.countdown().await.is_some());
     f.core.shutdown().await.unwrap();
-    assert_eq!(f.core.snapshot().countdown, None, "stopped by the quit");
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    f.countdown_ended().await;
+    assert_eq!(f.core.snapshot().countdown, None);
+    f.no_more_countdown().await;
     assert!(f.power.actions().is_empty());
 }
 

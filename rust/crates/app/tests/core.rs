@@ -18,9 +18,10 @@
 //!
 //! The video page cases (the media dialog, the login retry, `describe("own video engine")`) are
 //! `tests/media.rs` and, those that run the fake yt-dlp or ffmpeg,
-//! `crates/testkit/tests/app_media.rs`.
+//! `crates/testkit/tests/app_media.rs`. The scheduler (no case in `controller.test.ts`) is
+//! `tests/scheduler.rs`.
 //!
-//! Skipped (not in this slice: Instagram, extension install, Telegram, scheduler, CLI, jobs API):
+//! Skipped (not in this slice: Instagram, extension install, Telegram, CLI, jobs API):
 //! "copies the extension to Documents", `describe("Instagram links")`,
 //! `describe("Instagram Saved")`, `describe("Instagram profiles")` (with "profile lists"),
 //! `describe("Instagram highlights")`,

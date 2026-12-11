@@ -260,6 +260,65 @@ async fn ignores_idle_when_no_scheduler_cycle_is_active() {
     assert_eq!(f.countdowns(), vec![]);
 }
 
+/// Asks the scheduler for its countdown from `scheduler_work_remaining`: that blocks (or panics)
+/// if `on_idle` holds the scheduler's own lock while it asks.
+struct ReentrantTarget {
+    scheduler: std::sync::OnceLock<std::sync::Weak<Scheduler>>,
+}
+
+#[async_trait]
+impl SchedulerTarget for ReentrantTarget {
+    fn activate_scheduled(&self) -> usize {
+        1
+    }
+
+    async fn suspend_scheduled(&self) {}
+
+    fn scheduler_work_remaining(&self) -> bool {
+        if let Some(s) = self.scheduler.get().and_then(std::sync::Weak::upgrade) {
+            let _ = s.countdown();
+        }
+        true
+    }
+
+    fn clear_scheduler_flags(&self) {}
+}
+
+#[tokio::test]
+async fn on_idle_asks_the_target_without_holding_its_lock() {
+    let target = Arc::new(ReentrantTarget {
+        scheduler: std::sync::OnceLock::new(),
+    });
+    let now = Arc::new(Mutex::new(at(1, 59, 50, 12)));
+    let s = Arc::new(Scheduler::new(SchedulerOptions {
+        target: target.clone(),
+        settings: Arc::new(|| SchedulerSettings {
+            enabled: true,
+            start_time: "02:00".into(),
+            stop_time: None,
+            after_all: AfterAll::Sleep,
+        }),
+        run_action: Arc::new(|_| {}),
+        on_countdown: Arc::new(|_| {}),
+        now: Some({
+            let now = now.clone();
+            Arc::new(move || *now.lock().unwrap())
+        }),
+        countdown_seconds: None,
+    }));
+    let _ = target.scheduler.set(Arc::downgrade(&s));
+    *now.lock().unwrap() = at(2, 0, 5, 12);
+    s.tick().await;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let idle = s.clone();
+    std::thread::spawn(move || {
+        idle.on_idle();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("on_idle held its lock while asking the target");
+}
+
 #[tokio::test(start_paused = true)]
 async fn ticks_by_itself_every_interval() {
     let f = Fixture::new();
