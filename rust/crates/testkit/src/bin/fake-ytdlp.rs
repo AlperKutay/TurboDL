@@ -1,13 +1,14 @@
 //! A stand-in for yt-dlp in tests (port of `apps/desktop/test/fixtures/fake-ytdlp.mjs`, plus
 //! modes for timeouts and process trees). Behaviour is chosen by the path of the URL (the last
-//! argument): `error`, `login`, `garbage`, `args`, `sleep`, `tree`, `slow`, `two-parts`, anything
-//! else downloads normally. With `-J` it prints media info; pages on `127.0.0.1` describe
+//! argument): `error`, `login`, `login-gated`, `garbage`, `args`, `sleep`, `tree`, `slow`,
+//! `two-parts`, anything else downloads normally. With `-J` it prints media info; pages on `127.0.0.1` describe
 //! themselves: `GET <page>.info.json?f=<the -f selector>` on that server.
 //!
 //! Arguments before the real ones that start with `--fake-` control the fake (tests pass them
 //! as the command's leading arguments): `--fake-pids=<file>` is where `tree` writes
 //! "<own pid> <grandchild pid>"; `--fake-log=<file>` gets one line per run, its yt-dlp
-//! arguments as a JSON array. `--fake-sleeper` alone makes it sleep (the grandchild).
+//! arguments as a JSON array; `--fake-gate=<file>`: `login-gated` waits for that file to exist,
+//! then answers like `login`. `--fake-sleeper` alone makes it sleep (the grandchild).
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -32,6 +33,10 @@ fn main() {
     let log_file = all
         .iter()
         .find_map(|a| a.strip_prefix("--fake-log="))
+        .map(str::to_string);
+    let gate_file = all
+        .iter()
+        .find_map(|a| a.strip_prefix("--fake-gate="))
         .map(str::to_string);
     let args: Vec<String> = all
         .into_iter()
@@ -80,13 +85,20 @@ fn main() {
         eprintln!("ERROR: a Cookie header reached yt-dlp");
         exit(4);
     }
+    if mode == "login-gated" {
+        let gate = gate_file.expect("login-gated needs --fake-gate");
+        let started = std::time::Instant::now();
+        while !Path::new(&gate).exists() && started.elapsed() < LONG_SLEEP {
+            sleep(Duration::from_millis(10));
+        }
+    }
     match mode.as_str() {
         "error" => {
             eprintln!("WARNING: something");
             eprintln!("ERROR: [generic] Unsupported URL: {url}");
             exit(1);
         }
-        "login" => {
+        "login" | "login-gated" => {
             let jar = cookie_file
                 .as_deref()
                 .and_then(|f| std::fs::read_to_string(f).ok())

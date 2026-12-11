@@ -7,7 +7,8 @@
 //! engine")` "downloads a page's chosen quality with TurboDL's engine and yt-dlp only for the
 //! addresses" and the download half of "lists the qualities of a captured HLS item and downloads
 //! the chosen one itself"), plus: the cookie file of the login retry is gone afterwards, and a
-//! probe running yt-dlp is called off by the quit with yt-dlp's tree. They live here because
+//! probe running yt-dlp is called off by the quit with yt-dlp's tree, and a window closed during
+//! the probe gets no login retry. They live here because
 //! `CARGO_BIN_EXE_*` only exists for this crate's integration tests; the other media cases are
 //! in `crates/app/tests/media.rs`.
 //!
@@ -54,11 +55,13 @@ impl Fixture {
         std::fs::write(tools.join("deno").join(format!("deno{exe}")), b"").unwrap();
         let log = root.path().join("ytdlp-runs.log");
         let pids = root.path().join("ytdlp-pids.txt");
+        let gate = root.path().join("ytdlp-gate");
         let command: YtdlpCommand = Arc::new(move |_paths: &ToolPaths| ToolCommand {
             file: PathBuf::from(YTDLP),
             args: vec![
                 format!("--fake-log={}", log.display()),
                 format!("--fake-pids={}", pids.display()),
+                format!("--fake-gate={}", gate.display()),
             ],
         });
         let core = AppCore::start(
@@ -313,6 +316,46 @@ async fn says_so_when_even_the_browser_session_cannot_open_the_video() {
     assert_eq!(runs.len(), 2);
     assert!(!Path::new(cookie_file(&runs[1]).unwrap()).exists());
     assert!(!f.core.get_pending_media(&id).unwrap().use_login);
+    f.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_closed_during_the_probe_gets_no_login_retry() {
+    let mut f = Fixture::start().await;
+    let id = f
+        .media(page(
+            "https://video.example/login-gated",
+            Some(login_jar("ok")),
+        ))
+        .await;
+    let probe_id = id.clone();
+    let mut reply = f
+        .core
+        .spawn(move |core| async move { core.probe_media_formats(&probe_id).await });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while f.runs().is_empty() {
+        assert!(Instant::now() < deadline, "yt-dlp didn't start");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // the window closes while the first run waits, then that run says a login is needed
+    f.core.cancel_pending(&id);
+    std::fs::write(f.root.path().join("ytdlp-gate"), b"").unwrap();
+    let result = loop {
+        if let Some(result) = reply.try_take() {
+            break result;
+        }
+        assert!(Instant::now() < deadline, "the probe didn't end");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        result,
+        FormatsResult::Err {
+            error: "This request no longer exists.".into()
+        }
+    );
+    let runs = f.runs();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert!(runs.iter().all(|run| cookie_file(run).is_none()));
     f.core.shutdown().await.unwrap();
 }
 

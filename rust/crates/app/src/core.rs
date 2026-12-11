@@ -901,6 +901,10 @@ impl AppCore {
                 if p.cookie_jar.is_empty() {
                     return formats_error(login_hint(&reason, false));
                 }
+                // the window may have closed during the first run: no session for a gone request
+                if self.pending.get_media(pending_id).is_none() {
+                    return formats_error(REQUEST_GONE);
+                }
                 // the site wants a signed-in user: only now hand yt-dlp the browser session
                 let retried = with_cookie_file(Some(&p.cookie_jar), |file| {
                     self.media_info(&paths, &p.page_url, &headers, file)
