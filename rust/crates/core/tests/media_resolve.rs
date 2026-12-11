@@ -1,16 +1,18 @@
 //! Port of `apps/desktop/test/media/resolve.test.ts` (the parts that need no yt-dlp; the
-//! `createResolver` cases run the fake yt-dlp and live in the testkit crate), plus redirect, size
-//! limit, DRM and truthiness checks.
+//! `createResolver` cases that run the fake yt-dlp live in the testkit crate), plus redirect, size
+//! limit, DRM, truthiness and `create_resolver` dispatch checks.
+
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use turbodl_core::engine::http::{EngineError, Headers, HttpClient};
 use turbodl_core::media::resolve::{
-    DRM_MESSAGE, Resolved, STREAM_DRM_MESSAGE, StreamKind, TrackPlan, TrackSource,
-    cookie_header_from_ytdlp, fetch_text, resolve_dash, resolve_hls, stream_options,
-    tracks_from_ytdlp_info,
+    DRM_MESSAGE, Resolved, ResolverDeps, STREAM_DRM_MESSAGE, StreamKind, TrackPlan, TrackSource,
+    cookie_header_from_ytdlp, create_resolver, fetch_text, resolve_dash, resolve_hls,
+    stream_options, tracks_from_ytdlp_info,
 };
-use turbodl_core::model::TrackRole;
+use turbodl_core::model::{DownloadRecord, TrackRole};
 use turbodl_testkit::{FileSpec, TestServer};
 
 const MASTER: &str = r#"#EXTM3U
@@ -765,4 +767,73 @@ async fn stream_options_explain_dash_live_multi_period_and_empty_manifests() {
     );
     assert!(!ask("/x.mpd").await.unwrap().is_empty());
     server.close().await;
+}
+
+/// A stream record with this origin and a Cookie header.
+fn origin_record(origin: Value) -> DownloadRecord {
+    serde_json::from_value(json!({
+        "id": "s1", "kind": "stream", "url": "https://site.example/w", "filename": "Clip.mp4", "dir": "unused",
+        "category": "video", "size": null, "received": 0, "status": "queued",
+        "headers": { "Cookie": "s=1" }, "resumable": true, "segments": [],
+        "viaScheduler": false, "createdAt": 0,
+        "stream": { "origin": origin, "output": "mp4", "tracks": [] }
+    }))
+    .unwrap()
+}
+
+/// A resolver whose yt-dlp must never be needed.
+fn resolver_without_tools() -> turbodl_core::media::resolve::Resolver {
+    create_resolver(ResolverDeps {
+        client: HttpClient::new(),
+        tools: Arc::new(|| panic!("an HLS, DASH or unknown origin never asks for yt-dlp")),
+        command: None,
+    })
+}
+
+#[tokio::test]
+async fn create_resolver_reads_an_hls_origin_with_the_records_headers() {
+    let server = TestServer::start().await;
+    serve_hls(&server);
+    let resolve = resolver_without_tools();
+    let record = origin_record(
+        json!({ "type": "hls", "url": server.url("/h/master.m3u8"), "variant": "640x360@900000" }),
+    );
+    let t = tracks(resolve(&record, none()).await.unwrap());
+    let ids: Vec<&str> = t.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["v:640x360@900000", "a:aud:Main"]);
+    assert_eq!(t[0].headers, headers(&[("Cookie", "s=1")]));
+    server.close().await;
+}
+
+#[tokio::test]
+async fn create_resolver_passes_a_dash_origins_video_and_audio_ids_in_their_places() {
+    let server = TestServer::start().await;
+    serve(&server, "/x.mpd", MPD);
+    let resolve = resolver_without_tools();
+    let record = origin_record(
+        json!({ "type": "dash", "url": server.url("/x.mpd"), "video": "v1", "audio": "a1" }),
+    );
+    // swapped ids would ask for a video "a1" and fail with "no longer available"
+    let summary: Vec<(String, TrackRole)> = ids_roles(resolve(&record, none()).await.unwrap());
+    assert_eq!(
+        summary,
+        [
+            ("v1".to_string(), TrackRole::Video),
+            ("a1".to_string(), TrackRole::Audio)
+        ]
+    );
+    let audio_only = origin_record(
+        json!({ "type": "dash", "url": server.url("/x.mpd"), "video": null, "audio": "a1" }),
+    );
+    let summary = ids_roles(resolve(&audio_only, none()).await.unwrap());
+    assert_eq!(summary, [("a1".to_string(), TrackRole::Audio)]);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn create_resolver_refuses_an_origin_it_does_not_know() {
+    let resolve = resolver_without_tools();
+    let record = origin_record(json!({ "type": "smil", "url": "https://site.example/x.smil" }));
+    let err = resolve(&record, none()).await.unwrap_err();
+    assert_eq!(message(err), "Stream information is missing.");
 }

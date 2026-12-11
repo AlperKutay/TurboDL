@@ -85,10 +85,17 @@ async fn read_capped(reader: Option<impl AsyncRead + Unpin>) -> Captured {
     }
 }
 
+/// The reader's output, or nothing when it doesn't finish within `DRAIN_WAIT` (then it is
+/// stopped: a grandchild that holds the pipe open must not keep it reading).
 async fn collect(task: JoinHandle<Captured>) -> Captured {
+    let abort = task.abort_handle();
     match tokio::time::timeout(DRAIN_WAIT, task).await {
         Ok(Ok(captured)) => captured,
-        _ => Captured::default(),
+        Ok(Err(_)) => Captured::default(),
+        Err(_) => {
+            abort.abort();
+            Captured::default()
+        }
     }
 }
 

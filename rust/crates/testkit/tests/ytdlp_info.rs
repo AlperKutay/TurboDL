@@ -166,8 +166,9 @@ async fn fetches_media_info_with_a_cookie_file_when_given_one() {
 
 #[tokio::test]
 async fn a_timeout_kills_ytdlp_and_reports_its_last_line() {
+    // long enough for a slow runner to start the fake and get its line out before the kill
     let opts = MediaInfoOptions {
-        timeout: Some(Duration::from_millis(700)),
+        timeout: Some(Duration::from_secs(3)),
         ..options()
     };
     let started = Instant::now();

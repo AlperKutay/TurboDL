@@ -10,9 +10,8 @@
 //! Unix: the tool leads its own process group, and killing signals the whole group. This covers
 //! pause, cancel, a dropped task and a normal quit; it does not cover TurboDL itself being killed
 //! with SIGKILL or crashing on a signal (no Unix equivalent of a job handle), nor a grandchild
-//! that moves itself to another process group. The group is signalled again when a finished tool
-//! is dropped (to catch leftovers); its id could only have been reused if the whole group was
-//! gone and the system handed the same number to a new group leader in between.
+//! that moves itself to another process group. The group is signalled once: by the first kill,
+//! or when the tool is dropped without one (which catches leftovers of a finished tool).
 
 use std::ffi::OsStr;
 use std::io;
@@ -164,8 +163,10 @@ mod tree {
             }
         }
 
+        /// Signals the group once: later calls (e.g. the drop after a pause) do nothing, so a
+        /// group id the system may have handed out again is never signalled.
         pub(super) fn kill(&mut self, _child: &mut Child) {
-            if let Some(group) = self.group.filter(|g| *g > 0) {
+            if let Some(group) = self.group.take().filter(|g| *g > 0) {
                 // SAFETY: sends a signal; a group that is already gone only yields ESRCH.
                 unsafe { libc::kill(-group, libc::SIGKILL) };
             }
