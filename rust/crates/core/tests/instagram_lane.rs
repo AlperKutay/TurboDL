@@ -199,6 +199,25 @@ async fn gives_the_turn_to_the_waiting_jobs_in_arrival_order() {
     assert_eq!(second.await.unwrap(), ok());
 }
 
+/// On a runtime with several threads too: the job is in the lane before its end is watched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gives_the_turn_straight_back_for_a_job_that_already_ended() {
+    for _ in 0..50 {
+        let l = lane();
+        let a = Job::new();
+        a.end();
+        assert_eq!(l.backup(&a.lane, starts(StartResult::Ok).1).await, ok());
+        for _ in 0..1000 {
+            if !l.busy() {
+                break;
+            }
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        assert!(!l.busy());
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn lets_the_job_holding_the_turn_start_its_next_part_before_the_jobs_waiting() {
     let l = lane();

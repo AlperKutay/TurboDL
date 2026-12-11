@@ -26,7 +26,7 @@ use turbodl_core::instagram::pacer::{InstagramPacer, PaceClock, SLOW_DOWN};
 use turbodl_core::instagram::saved::{SavedCollection, SavedSource};
 use turbodl_core::instagram::saved_client::{HttpAnswer, HttpGet};
 use turbodl_core::instagram::saved_service::{
-    CollectionsSource, InstagramAccount, PageCollections, SavedCollections, SavedPageResult,
+    CollectionsResult, CollectionsSource, InstagramAccount, PageCollections, SavedPageResult,
     SavedService, SavedServiceDeps, SharedSession,
 };
 use turbodl_core::instagram::session::{Crypt, InstagramSession};
@@ -166,6 +166,8 @@ struct FakeCdn {
     hang: bool,
     hung: AtomicBool,
     cleaned: Arc<AtomicBool>,
+    /// Told once the first fetch hangs.
+    hanging: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
@@ -179,6 +181,7 @@ impl MediaFetch for FakeCdn {
         cancel: &CancellationToken,
     ) -> Result<(), SourceError> {
         if self.hang && !self.hung.swap(true, Ordering::SeqCst) {
+            self.hanging.notify_one();
             cancel.cancelled().await;
             tokio::time::sleep(Duration::from_millis(50)).await;
             self.cleaned.store(true, Ordering::SeqCst);
@@ -276,6 +279,7 @@ struct Rig {
     views: Arc<Mutex<Vec<BackupView>>>,
     backups: Backups,
     cleaned: Arc<AtomicBool>,
+    hanging: Arc<tokio::sync::Notify>,
     user_data: PathBuf,
     downloads: PathBuf,
     _root: tempfile::TempDir,
@@ -343,6 +347,7 @@ fn rig(o: Setup) -> Rig {
         ..FakeCdn::default()
     };
     let cleaned = cdn.cleaned.clone();
+    let hanging = cdn.hanging.clone();
     let backups = Backups::new(BackupsDeps {
         ledgers: Arc::new(LedgerStore::new(user_data.join("instagram-backups"))),
         fetch: Arc::new(cdn),
@@ -405,6 +410,7 @@ fn rig(o: Setup) -> Rig {
         views,
         backups,
         cleaned,
+        hanging,
         user_data,
         downloads,
         _root: root,
@@ -417,10 +423,10 @@ fn signed_in(o: Setup) -> Rig {
     r
 }
 
-fn list(result: SavedCollections) -> Vec<String> {
+fn list(result: CollectionsResult) -> Vec<String> {
     match result {
-        SavedCollections::List(list) => list.into_iter().map(|c| c.id).collect(),
-        SavedCollections::SignedOut => panic!("signed out"),
+        CollectionsResult::List(list) => list.into_iter().map(|c| c.id).collect(),
+        CollectionsResult::SignedOut => panic!("signed out"),
     }
 }
 
@@ -538,12 +544,12 @@ async fn forgets_the_session_on_sign_out() {
     assert!(r.service.picked_items(&["1".into()]).is_empty());
     assert_eq!(
         r.service.collections(false).await,
-        SavedCollections::SignedOut
+        CollectionsResult::SignedOut
     );
     r.sign_in("t");
     assert_eq!(
         r.service.collections(false).await,
-        SavedCollections::List(vec![])
+        CollectionsResult::List(vec![])
     );
 }
 
@@ -555,7 +561,7 @@ async fn stops_the_backup_and_waits_for_its_item_in_flight_before_signing_out() 
     });
     r.service.collections(true).await;
     assert_eq!(r.service.start_backup("102").await, StartResult::Ok);
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    r.hanging.notified().await;
     r.service.sign_out().await.unwrap();
     assert!(r.cleaned.load(Ordering::SeqCst));
     assert_eq!(r.backups.view().unwrap().state, BackupState::Stopped);
@@ -568,11 +574,11 @@ async fn answers_signed_out_for_collections_without_a_session() {
     let r = rig(Setup::default());
     assert_eq!(
         r.service.collections(true).await,
-        SavedCollections::SignedOut
+        CollectionsResult::SignedOut
     );
     assert_eq!(
         r.service.collections(false).await,
-        SavedCollections::SignedOut
+        CollectionsResult::SignedOut
     );
     assert!(r.asked().is_empty());
 }
@@ -603,7 +609,7 @@ async fn shows_the_kept_collections_without_reading_them_unless_refreshed() {
     let r = signed_in(Setup::default());
     assert_eq!(
         r.service.collections(false).await,
-        SavedCollections::List(vec![])
+        CollectionsResult::List(vec![])
     );
     r.cache().write("sample.user", &own_collections()).unwrap();
     assert_eq!(list(r.service.collections(false).await), ["100", "102"]);
@@ -626,7 +632,7 @@ async fn keeps_the_kept_collections_of_the_same_account_when_the_page_lists_none
     r.cache().write("someone.else", &own_collections()).unwrap();
     assert_eq!(
         r.service.collections(true).await,
-        SavedCollections::List(vec![])
+        CollectionsResult::List(vec![])
     );
 }
 
@@ -664,7 +670,7 @@ async fn keeps_nothing_of_a_collections_read_a_sign_out_came_in_the_middle_of() 
     r.sign_in("t");
     assert_eq!(
         r.service.collections(false).await,
-        SavedCollections::List(vec![])
+        CollectionsResult::List(vec![])
     );
 }
 
@@ -693,7 +699,7 @@ async fn shows_what_it_has_when_instagram_wont_name_the_account_and_signed_out_w
     });
     assert_eq!(
         r.service.collections(true).await,
-        SavedCollections::SignedOut
+        CollectionsResult::SignedOut
     );
     assert!(r.collections.calls.lock().unwrap().is_empty());
 }

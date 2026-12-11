@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 
 use super::json::{
-    Json, JsonObject, MAX_DEPTH, arr, dict_of, int, is_json, nests_too_deep, objects_in,
-    parse_document, parse_documents, str, url,
+    Json, JsonObject, MAX_DEPTH, arr, dict_of, int, is_json, js_trim_start, nests_too_deep,
+    objects_in, parse_document, parse_documents, str, url,
 };
 use super::media::{InstagramItem, candidates, preview, v1_details, v1_items};
 
@@ -251,11 +251,24 @@ pub(crate) fn answer_of(body: &str, status: u16) -> Result<JsonObject, SavedErro
     };
     push_back(answer.as_ref(), status)?;
     answer.ok_or_else(|| {
-        if nests_too_deep(body) {
+        // a sign-in page's scripts may nest braces too: only a body that starts as JSON counts
+        if starts_as_json(body) && nests_too_deep(body) {
             too_deep_once(status, body.len());
         }
         SavedError::new(SavedErrorKind::SignedOut)
     })
+}
+
+/// Whether `body` starts as a JSON object or array does, after whitespace and Instagram's guards (as
+/// `parse_document` reads it), which an HTML page doesn't.
+fn starts_as_json(body: &str) -> bool {
+    let mut rest = js_trim_start(body);
+    for guard in ["for (;;);", "while(1);"] {
+        if let Some(after) = rest.strip_prefix(guard) {
+            rest = after;
+        }
+    }
+    rest.starts_with(['{', '['])
 }
 
 /// An answer nested deeper than the parser reads reads as signed out, like a sign-in page: said once per run on

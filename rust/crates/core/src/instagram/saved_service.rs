@@ -69,7 +69,7 @@ impl From<FailedPage> for SavedPageResult {
 
 /// The account's collections, or no session (TS `SavedCollection[] | "signedOut"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SavedCollections {
+pub enum CollectionsResult {
     List(Vec<SavedCollection>),
     SignedOut,
 }
@@ -240,10 +240,10 @@ impl SavedService {
 
     /// The collections shown: those already known unless `refresh`, else read from the account's saved page and
     /// kept; when the page lists none, those kept for the same account, or those shown already.
-    pub async fn collections(&self, refresh: bool) -> SavedCollections {
+    pub async fn collections(&self, refresh: bool) -> CollectionsResult {
         let inner = &self.inner;
         if !inner.signed_in() {
-            return SavedCollections::SignedOut;
+            return CollectionsResult::SignedOut;
         }
         let cached = inner.read_cache();
         if !refresh {
@@ -251,17 +251,17 @@ impl SavedService {
             if state.list.is_none() {
                 state.list = cached.map(|c| c.list);
             }
-            return SavedCollections::List(state.list.clone().unwrap_or_default());
+            return CollectionsResult::List(state.list.clone().unwrap_or_default());
         }
         let epoch = inner.state().signed_out;
         let username = match inner.username().await {
             Ok(username) => username,
             Err(err) if kind_of(&err) == Some(SavedErrorKind::SignedOut) => {
-                return SavedCollections::SignedOut;
+                return CollectionsResult::SignedOut;
             }
             Err(_) => {
                 let shown = inner.state().list.clone();
-                return SavedCollections::List(
+                return CollectionsResult::List(
                     shown.or(cached.map(|c| c.list)).unwrap_or_default(),
                 );
             }
@@ -275,7 +275,7 @@ impl SavedService {
                 None
             });
         let Some(list) = read else {
-            return SavedCollections::List(match cached {
+            return CollectionsResult::List(match cached {
                 Some(cached) if cached.username == username => cached.list,
                 _ => inner.state().list.clone().unwrap_or_default(),
             });
@@ -287,7 +287,7 @@ impl SavedService {
             // shown now, read again next time
             let _ = inner.cache().write(&username, &list);
         }
-        SavedCollections::List(list)
+        CollectionsResult::List(list)
     }
 
     /// One page of a feed for the grid, in the account's pace (a backup's requests too), not at all while

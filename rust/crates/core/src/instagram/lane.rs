@@ -283,6 +283,18 @@ impl InstagramLane {
 
     /// Resolves once `job` holds the turn; the turn is given up when the job ends.
     fn take(&self, job: &LaneJob) -> oneshot::Receiver<()> {
+        let (go, turn) = oneshot::channel();
+        {
+            let mut state = self.shared.turn();
+            if state.holder.is_none() {
+                state.holder = Some(job.clone());
+                let _ = go.send(());
+            } else {
+                state.queue.push_back((job.clone(), go));
+            }
+        }
+        // only once the job is in the lane: a job that has already ended gives the turn straight back, whichever
+        // thread runs this first
         let weak: Weak<Shared> = Arc::downgrade(&self.shared);
         let ended = job.clone();
         tokio::spawn(async move {
@@ -291,14 +303,6 @@ impl InstagramLane {
                 shared.release(&ended);
             }
         });
-        let (go, turn) = oneshot::channel();
-        let mut state = self.shared.turn();
-        if state.holder.is_none() {
-            state.holder = Some(job.clone());
-            let _ = go.send(());
-        } else {
-            state.queue.push_back((job.clone(), go));
-        }
         turn
     }
 
