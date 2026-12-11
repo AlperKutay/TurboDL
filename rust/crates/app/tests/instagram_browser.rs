@@ -317,7 +317,9 @@ async fn reads_the_embedded_json_and_the_answers_the_page_fetched_as_plain_chrom
     let page = rig.browser.page(&[], posts_request);
     assert_eq!(page.final_url(), "about:blank");
     page.load(&rig.url("/sample.user/")).await.unwrap();
-    let documents = documents_with(&page, POSTS).await;
+    // both answers the page fetched (each is kept as it arrives, in any order)
+    documents_with(&page, POSTS).await;
+    let documents = documents_with(&page, r#"{"first":true}"#).await;
     // what the page came with first, then what it fetched
     assert!(documents[0].contains("sample.user"), "{documents:?}");
     assert!(documents.iter().any(|d| d == r#"{"first":true}"#));
