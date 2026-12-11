@@ -1,9 +1,10 @@
 //! Starting Chrome or Edge with a fresh temporary profile and attaching to it over the DevTools protocol; tearing it
 //! down so that neither the browser nor its profile outlives the page.
 //!
-//! The browser is started through `core::media::process::spawn_tool`: on Windows it goes into a Job Object that
-//! kills every process of the browser when TurboDL closes it or exits (crashes included); on Unix it leads its own
-//! process group. chromiumoxide's own launcher isn't used: it passes `--enable-automation` (the page sees
+//! The browser is started through `core::media::process::spawn_tool_tied`: on Windows it goes into a Job Object
+//! that kills every process of the browser when TurboDL closes it or exits (crashes included); on Unix it leads its
+//! own process group, and on Linux it also gets SIGKILL when TurboDL dies. What a crash still leaves (the profile
+//! folder; on macOS the browser too) is cleared by `sweep_profiles` at the next start. chromiumoxide's own launcher isn't used: it passes `--enable-automation` (the page sees
 //! `navigator.webdriver`, the window shows an infobar) and hands the process over only after the browser has started
 //! its helpers.
 
@@ -16,7 +17,7 @@ use futures_util::StreamExt;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use turbodl_core::media::process::{ToolProcess, spawn_tool};
+use turbodl_core::media::process::{ToolProcess, spawn_tool_tied};
 
 /// How long the browser may take to start listening.
 const START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -25,6 +26,9 @@ const EXIT_WAIT: Duration = Duration::from_secs(5);
 /// How long removing the profile is retried (Windows keeps a dead browser's files locked for a moment, longer under
 /// load).
 const REMOVE_WAIT: Duration = Duration::from_secs(10);
+
+/// The name every temporary profile folder starts with.
+pub(crate) const PROFILE_PREFIX: &str = "turbodl-browser-";
 
 /// How the browser is started.
 pub(crate) struct Launch<'a> {
@@ -36,12 +40,14 @@ pub(crate) struct Launch<'a> {
     pub app: Option<&'a str>,
     /// Whether the pages use the browser's cache.
     pub cache: bool,
-    /// Where the temporary profile is made; the system's temp folder when unset.
-    pub profiles: Option<&'a Path>,
+    /// The folder the temporary profile is made in (made when missing).
+    pub profiles: &'a Path,
 }
 
 /// A running browser with its own temporary profile. Dropping it kills the browser (and every process it started)
-/// and removes the profile.
+/// and removes the profile, and blocks while it does: up to `EXIT_WAIT` + `REMOVE_WAIT` (15 s) in the worst case,
+/// usually a few hundred milliseconds. Never drop it on the UI thread; from async code, `CdpPage::close_async` does
+/// the same on a blocking thread.
 pub(crate) struct Chrome {
     pub browser: Browser,
     process: ToolProcess,
@@ -173,14 +179,13 @@ impl Drop for Pending {
 /// Starts the browser with a fresh temporary profile and attaches to it. The profile is removed again when this
 /// fails or is dropped before it is done (the browser, if it started, is killed first).
 pub(crate) async fn launch(o: &Launch<'_>) -> Result<Chrome, String> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("turbodl-browser-");
-    let profile = match o.profiles {
-        Some(dir) => builder.tempdir_in(dir),
-        None => builder.tempdir(),
-    }
-    .map_err(|e| format!("Couldn't make a browser profile: {e}"))?
-    .keep();
+    let failed = |e: std::io::Error| format!("Couldn't make a browser profile: {e}");
+    std::fs::create_dir_all(o.profiles).map_err(failed)?;
+    let profile = tempfile::Builder::new()
+        .prefix(PROFILE_PREFIX)
+        .tempdir_in(o.profiles)
+        .map_err(failed)?
+        .keep();
     let mut pending = Pending(Some(profile.clone()));
     let (browser, process, gone, tasks) = start(o, &profile).await?;
     pending.0 = None;
@@ -209,7 +214,7 @@ type Started = (Browser, ToolProcess, CancellationToken, Vec<JoinHandle<()>>);
 async fn start(o: &Launch<'_>, profile: &Path) -> Result<Started, String> {
     let failed = |e: &dyn std::fmt::Display| format!("Couldn't start the browser: {e}");
     let mut process =
-        spawn_tool(o.executable, arguments(o, profile), &[], None).map_err(|e| failed(&e))?;
+        spawn_tool_tied(o.executable, arguments(o, profile), &[], None).map_err(|e| failed(&e))?;
     let stderr = process.child.stderr.take();
     let mut tasks: Vec<JoinHandle<()>> = drain(process.child.stdout.take()).into_iter().collect();
     let listening = match stderr {
@@ -247,4 +252,20 @@ async fn start(o: &Launch<'_>, profile: &Path) -> Result<Started, String> {
         on_gone.cancel();
     }));
     Ok((browser, process, gone, tasks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_never_ignore_certificate_errors() {
+        for cache in [true, false] {
+            let config = handler_config(cache);
+            assert!(!config.ignore_https_errors);
+            assert!(config.viewport.is_none());
+            assert_eq!(config.cache_enabled, cache);
+            assert!(!config.request_intercept);
+        }
+    }
 }

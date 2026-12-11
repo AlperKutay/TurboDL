@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 use turbodl_app::instagram_browser::locate::find_browser;
-use turbodl_app::instagram_browser::{BrowserOptions, CdpBrowser, CdpPage};
+use turbodl_app::instagram_browser::{BrowserOptions, CdpBrowser, CdpPage, sweep_profiles};
 use turbodl_core::instagram::driver::{
     Answer, CANCELLED, PageDriver, PageFactory, ProfileDriver, SignInWindow, TaggedDriver,
 };
@@ -82,7 +82,7 @@ fn rig_on(server: TestServer) -> Rig {
         executable: test_browser(),
         test_site: Some(base.clone()),
         ids,
-        profiles: Some(profiles.path().to_path_buf()),
+        profiles: profiles.path().to_path_buf(),
         headless_sign_in: true,
     });
     Rig {
@@ -823,7 +823,7 @@ async fn closing_kills_the_browser_and_removes_its_profile() {
     assert!(process_alive(pid));
     assert!(profile.starts_with(rig.profiles.path()) && profile.is_dir());
     assert!(!processes_running_from(rig.profiles.path()).is_empty());
-    page.close();
+    page.close_async().await;
     page.close();
     assert!(!process_alive(pid));
     assert!(!profile.exists());
@@ -861,7 +861,7 @@ async fn no_browser_is_a_clear_message() {
     let profiles = tempfile::tempdir().unwrap();
     let browser = CdpBrowser::new(BrowserOptions {
         executable: Some(profiles.path().join("no-such-browser.exe")),
-        profiles: Some(profiles.path().to_path_buf()),
+        profiles: profiles.path().to_path_buf(),
         ..BrowserOptions::default()
     });
     let page = browser.page(&[], posts_request);
@@ -870,7 +870,37 @@ async fn no_browser_is_a_clear_message() {
         .await
         .unwrap_err();
     assert!(error.starts_with("Couldn't start the browser"), "{error}");
+    // the sign-in window says so too, instead of looking closed
+    let error = browser.sign_in(None, &[]).await.unwrap_err();
+    assert!(error.starts_with("Couldn't start the browser"), "{error}");
     assert!(std::fs::read_dir(profiles.path()).unwrap().next().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_start_sweep_keeps_a_running_browser_s_profile_and_removes_left_ones() {
+    if !browser_found() {
+        return;
+    }
+    let rig = rig().await;
+    rig.server.set_file("/p/X/", html("post"));
+    // what a killed TurboDL left: a profile with a cookie database
+    let left = rig
+        .profiles
+        .path()
+        .join("turbodl-browser-left1")
+        .join("Default");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join("Cookies"), b"sessionid").unwrap();
+    let page = rig.browser.page(&[], posts_request);
+    page.load(&rig.url("/p/X/")).await.unwrap();
+    let (pid, profile) = page.browser_process().unwrap();
+    assert_eq!(sweep_profiles(rig.profiles.path()), 1);
+    assert!(!rig.profiles.path().join("turbodl-browser-left1").exists());
+    assert!(profile.is_dir());
+    assert!(process_alive(pid.unwrap()));
+    assert!(page.documents().await.is_empty() || page.final_url().ends_with("/p/X/"));
+    page.close();
+    rig.assert_clean().await;
 }
 
 // ---- the sign-in window, headless against the stand-in's fake sign-in pages
@@ -890,6 +920,7 @@ async fn signing_in_resolves_with_the_site_s_cookies_once_a_session_appears() {
     );
     let cookies = tokio::time::timeout(Duration::from_secs(30), rig.browser.sign_in(None, &[]))
         .await
+        .unwrap()
         .unwrap()
         .expect("signed in");
     let session = cookies.iter().find(|c| c.name == "sessionid").unwrap();
@@ -923,6 +954,7 @@ async fn a_check_page_keeps_the_session_and_is_done_once_the_page_leaves_it() {
         rig.browser.sign_in(Some(&at), std::slice::from_ref(&kept)),
     )
     .await
+    .unwrap()
     .unwrap()
     .expect("signed in");
     // the kept session went in with the check page and comes back as it was
@@ -1008,7 +1040,7 @@ async fn an_old_session_on_the_sign_in_page_is_not_a_sign_in() {
     let started = Instant::now();
     let signed_in =
         tokio::time::timeout(Duration::from_secs(30), rig.browser.sign_in(None, &[kept])).await;
-    assert_eq!(signed_in, Ok(None));
+    assert_eq!(signed_in, Ok(Ok(None)));
     assert!(started.elapsed() >= Duration::from_millis(1500));
     closing.await.unwrap();
     rig.assert_clean().await;
@@ -1040,7 +1072,7 @@ async fn a_kept_session_is_no_sign_in_before_the_check_page_shows() {
         rig.browser.sign_in(Some(&at), &[kept]),
     )
     .await;
-    assert_eq!(signed_in, Ok(None));
+    assert_eq!(signed_in, Ok(Ok(None)));
     closing.await.unwrap();
     rig.assert_clean().await;
 }
@@ -1059,7 +1091,7 @@ async fn closing_the_window_is_a_cancel() {
     ));
     let signed_in =
         tokio::time::timeout(Duration::from_secs(30), rig.browser.sign_in(None, &[])).await;
-    assert_eq!(signed_in, Ok(None));
+    assert_eq!(signed_in, Ok(Ok(None)));
     closing.await.unwrap();
     rig.assert_clean().await;
 }
@@ -1078,7 +1110,7 @@ async fn quitting_the_browser_is_a_cancel() {
     ));
     let signed_in =
         tokio::time::timeout(Duration::from_secs(30), rig.browser.sign_in(None, &[])).await;
-    assert_eq!(signed_in, Ok(None));
+    assert_eq!(signed_in, Ok(Ok(None)));
     quitting.await.unwrap();
     rig.assert_clean().await;
 }
@@ -1113,7 +1145,7 @@ async fn visible_the_sign_in_window_opens_and_closes() {
     let browser = CdpBrowser::new(BrowserOptions {
         executable: test_browser(),
         test_site: Some(rig.base.clone()),
-        profiles: Some(rig.profiles.path().to_path_buf()),
+        profiles: rig.profiles.path().to_path_buf(),
         ..BrowserOptions::default()
     });
     rig.server.set_file(
@@ -1122,6 +1154,7 @@ async fn visible_the_sign_in_window_opens_and_closes() {
     );
     let cookies = tokio::time::timeout(Duration::from_secs(30), browser.sign_in(None, &[]))
         .await
+        .unwrap()
         .unwrap()
         .expect("signed in");
     assert!(cookies.iter().any(|c| c.value == "v1"));
@@ -1134,7 +1167,7 @@ async fn visible_the_sign_in_window_opens_and_closes() {
         false,
     ));
     let signed_in = tokio::time::timeout(Duration::from_secs(30), browser.sign_in(None, &[])).await;
-    assert_eq!(signed_in, Ok(None));
+    assert_eq!(signed_in, Ok(Ok(None)));
     closing.await.unwrap();
     rig.assert_clean().await;
 }
@@ -1156,6 +1189,7 @@ async fn the_sign_in_page_may_show_frames_from_elsewhere() {
     );
     let cookies = tokio::time::timeout(Duration::from_secs(30), rig.browser.sign_in(None, &[]))
         .await
+        .unwrap()
         .unwrap()
         .expect("signed in");
     assert!(cookies.iter().any(|c| c.value == "n3"));
@@ -1192,6 +1226,7 @@ async fn the_sign_in_page_stays_on_the_site() {
     )
     .await
     .unwrap()
+    .unwrap()
     .expect("signed in");
     assert!(cookies.iter().any(|c| c.value == "n2"));
     assert!(outside.requests().is_empty());
@@ -1215,7 +1250,7 @@ async fn live_a_public_profile_loads_signed_out_and_its_posts_are_read() {
     let browser = CdpBrowser::new(BrowserOptions {
         executable: test_browser(),
         ids,
-        profiles: Some(profiles.path().to_path_buf()),
+        profiles: profiles.path().to_path_buf(),
         ..BrowserOptions::default()
     });
     let username = "instagram";

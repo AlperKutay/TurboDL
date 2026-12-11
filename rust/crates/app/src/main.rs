@@ -125,6 +125,12 @@ fn main() {
         }
         Err(err) => fail(alert, &err.to_string(), 1),
     };
+    // the only copy runs now: whatever an earlier, killed one left of its Instagram browsers goes (off the UI
+    // thread; it may list processes)
+    runtime.spawn_blocking({
+        let root = turbodl_app::instagram_browser::profiles_root(&data_dir);
+        move || turbodl_app::instagram_browser::sweep_profiles(&root)
+    });
     // let the extension start TurboDL; debug builds and test runs (TURBODL_USER_DATA) must not
     // touch the real browser registration (TS: packaged, without TURBODL_USER_DATA)
     if REGISTER_NATIVE_HOST && !cfg!(debug_assertions) && !test_run() {

@@ -5023,6 +5023,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "keyring",
+ "libc",
  "notify-rust",
  "opener",
  "pollster 0.4.0",

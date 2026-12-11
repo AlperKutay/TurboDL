@@ -85,12 +85,13 @@ pub trait PageFactory: Send + Sync {
 /// Instagram's own sign-in page (or the check page `at` a hidden page landed on) in a window the user sees.
 #[async_trait]
 pub trait SignInWindow: Send + Sync {
-    /// Resolves with Instagram's cookies once signed in (see `partition::signed_in_now`), or `None` when the window
-    /// is closed first. `cookies`: the session the check page belongs to, put in before it loads. Never reads the
-    /// password.
+    /// `Ok(Some(..))` with Instagram's cookies once signed in (see `partition::signed_in_now`); `Ok(None)` when the
+    /// window is closed (or the browser quits) first; `Err` with a message for the user when no window could be
+    /// opened at all (no browser, it didn't start, it showed no window). `cookies`: the session the check page
+    /// belongs to, put in before it loads. Never reads the password.
     async fn sign_in(
         &self,
         at: Option<&str>,
         cookies: &[BrowserCookie],
-    ) -> Option<Vec<BrowserCookie>>;
+    ) -> Result<Option<Vec<BrowserCookie>>, String>;
 }

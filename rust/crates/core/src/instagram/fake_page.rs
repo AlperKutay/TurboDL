@@ -8,7 +8,8 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use super::driver::{
-    Answer, CANCELLED, PageDriver, PageFactory, PagingMatcher, ProfileDriver, TaggedDriver,
+    Answer, CANCELLED, PageDriver, PageFactory, PagingMatcher, ProfileDriver, SignInWindow,
+    TaggedDriver,
 };
 use super::js_json::stringify;
 use super::json::Json;
@@ -238,6 +239,48 @@ impl PageFactory for FakePages {
     }
 }
 
+/// What the fake sign-in window answers, in turn (the last stays; `Ok(None)`, closed, when empty).
+pub type SignInAnswer = Result<Option<Vec<BrowserCookie>>, String>;
+
+/// Where a sign-in window opened (`at`) and with which cookies.
+pub type SignInOpen = (Option<String>, Vec<BrowserCookie>);
+
+/// A sign-in window that answers as scripted and keeps what it was opened with (`at`, the cookies).
+#[derive(Clone, Default)]
+pub struct FakeSignIn {
+    state: Arc<Mutex<(VecDeque<SignInAnswer>, Vec<SignInOpen>)>>,
+}
+
+impl FakeSignIn {
+    pub fn new(answers: impl IntoIterator<Item = SignInAnswer>) -> Self {
+        Self {
+            state: Arc::new(Mutex::new((answers.into_iter().collect(), Vec::new()))),
+        }
+    }
+
+    /// The windows opened so far: where, and with which cookies.
+    pub fn opened(&self) -> Vec<SignInOpen> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .clone()
+    }
+}
+
+#[async_trait]
+impl SignInWindow for FakeSignIn {
+    async fn sign_in(
+        &self,
+        at: Option<&str>,
+        cookies: &[BrowserCookie],
+    ) -> Result<Option<Vec<BrowserCookie>>, String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.1.push((at.map(str::to_string), cookies.to_vec()));
+        next(&mut state.0).unwrap_or(Ok(None))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,5 +394,23 @@ mod tests {
         assert_eq!(opened[0].cookies, [cookie]);
         assert!(opened[1].cookies.is_empty());
         assert_eq!(first.record().looks, 1);
+    }
+
+    #[tokio::test]
+    async fn the_sign_in_window_answers_in_turn_and_keeps_where_it_opened() {
+        let window = FakeSignIn::new([Err("no browser".to_string()), Ok(Some(Vec::new()))]);
+        assert_eq!(window.sign_in(None, &[]).await, Err("no browser".into()));
+        assert_eq!(
+            window
+                .sign_in(Some("https://www.instagram.com/challenge/x/"), &[])
+                .await,
+            Ok(Some(Vec::new()))
+        );
+        assert_eq!(window.sign_in(None, &[]).await, Ok(Some(Vec::new())));
+        assert_eq!(
+            window.opened()[1].0.as_deref(),
+            Some("https://www.instagram.com/challenge/x/")
+        );
+        assert_eq!(FakeSignIn::default().sign_in(None, &[]).await, Ok(None));
     }
 }

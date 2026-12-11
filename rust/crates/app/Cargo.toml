@@ -50,6 +50,10 @@ url.workspace = true
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
 winreg = "0.56"
 
+[target.'cfg(unix)'.dependencies]
+# kills the browsers a killed TurboDL left running (instagram_browser::sweep_profiles)
+libc = "0.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # asks the session bus whether a tray host is there (ksni can't tell)
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }

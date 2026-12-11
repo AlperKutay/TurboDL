@@ -1,15 +1,17 @@
 //! Instagram's pages in the installed Chrome or Edge, driven over the DevTools protocol (TS `page.ts` and
 //! `signin.ts`, which used Electron's own Chromium): hidden pages read headless, the sign-in page in a window the
-//! user sees. Every browser started here gets a fresh temporary profile that is removed with it; the user's own
-//! browser profile is never touched.
+//! user sees. Every browser started here gets a fresh temporary profile under the app's own
+//! `<data dir>/browser-profiles` that is removed with it (and by `sweep_profiles` at the next start when TurboDL
+//! was killed); the user's own browser profile is never touched.
 
 mod cookies;
 mod launch;
 pub mod locate;
 mod page;
 mod signin;
+mod sweep;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +23,13 @@ use turbodl_core::model::BrowserCookie;
 use url::Url;
 
 pub use page::CdpPage;
+pub use signin::NO_WINDOW;
+pub use sweep::sweep_profiles;
+
+/// Where the app's browsers keep their temporary profiles: `<data dir>/browser-profiles`.
+pub fn profiles_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("browser-profiles")
+}
 
 /// Where the pages may go: Instagram, and in end-to-end tests a stand-in for it (TS `allowTestSite`).
 #[derive(Debug, Clone, Default)]
@@ -52,10 +61,12 @@ impl Site {
         url.origin() == test.origin()
     }
 
-    /// A cookie domain of Instagram's (or of the stand-in's host).
+    /// A cookie domain of Instagram's (or of the stand-in's host): `instagram.com` or under it, a leading dot
+    /// allowed.
     pub(crate) fn cookie_domain(&self, domain: &str) -> bool {
-        let domain = domain.trim_start_matches('.');
-        domain.ends_with("instagram.com")
+        let domain = domain.trim_start_matches('.').to_ascii_lowercase();
+        domain == "instagram.com"
+            || domain.ends_with(".instagram.com")
             || self
                 .test
                 .as_ref()
@@ -88,8 +99,9 @@ pub struct BrowserOptions {
     pub test_site: Option<String>,
     /// Where the scanned signed-out query ids go (the app's one store unless a test brings its own).
     pub ids: &'static OperationIds,
-    /// Where the temporary browser profiles are made; the system's temp folder when unset.
-    pub profiles: Option<PathBuf>,
+    /// Where the temporary browser profiles are made: `profiles_root(<the app's data dir>)` by default; tests bring
+    /// a temp folder of their own.
+    pub profiles: PathBuf,
     /// Tests only: the sign-in page in a headless browser instead of a window.
     pub headless_sign_in: bool,
 }
@@ -100,7 +112,7 @@ impl Default for BrowserOptions {
             executable: None,
             test_site: None,
             ids: operation_ids(),
-            profiles: None,
+            profiles: profiles_root(&crate::paths::user_data_dir()),
             headless_sign_in: false,
         }
     }
@@ -111,9 +123,10 @@ pub(crate) struct Shared {
     pub executable: Option<PathBuf>,
     pub site: Site,
     pub ids: &'static OperationIds,
-    pub profiles: Option<PathBuf>,
+    pub profiles: PathBuf,
     pub headless_sign_in: bool,
-    /// A page's scripts were fetched again for the signed-out queries' ids: once per run.
+    /// A page's scripts were fetched again for the signed-out queries' ids: once per `CdpBrowser`, so once per run
+    /// as long as the app shares one `CdpBrowser` (TS: once per app run).
     pub rescanned: AtomicBool,
     /// The browser's user agent without what marks it as headless, once a page has run.
     pub user_agent: Mutex<Option<String>>,
@@ -129,7 +142,8 @@ impl Shared {
     }
 }
 
-/// Opens hidden Instagram pages and the sign-in window in the installed Chrome or Edge.
+/// Opens hidden Instagram pages and the sign-in window in the installed Chrome or Edge. The app makes one per run
+/// and shares it (clones share it too): the signed-out scripts' rescan and the user agent are kept per instance.
 #[derive(Clone)]
 pub struct CdpBrowser {
     shared: Arc<Shared>,
@@ -183,7 +197,7 @@ impl SignInWindow for CdpBrowser {
         &self,
         at: Option<&str>,
         cookies: &[BrowserCookie],
-    ) -> Option<Vec<BrowserCookie>> {
+    ) -> Result<Option<Vec<BrowserCookie>>, String> {
         signin::sign_in(&self.shared, at, cookies).await
     }
 }
@@ -214,6 +228,11 @@ mod tests {
         assert!(site.cookie_domain("www.instagram.com"));
         assert!(site.cookie_domain("127.0.0.1"));
         assert!(!site.cookie_domain("example.com"));
+        assert!(site.cookie_domain("instagram.com"));
+        assert!(site.cookie_domain("i.Instagram.com"));
+        assert!(!site.cookie_domain("evilinstagram.com"));
+        assert!(!site.cookie_domain(".evilinstagram.com"));
+        assert!(!site.cookie_domain("instagram.com.evil.example"));
         assert!(!Site::instagram().cookie_domain("127.0.0.1"));
     }
 }

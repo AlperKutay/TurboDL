@@ -179,6 +179,17 @@ impl CdpPage {
         lock(&self.inner().live).as_ref().map(|l| l.page.clone())
     }
 
+    /// `close`, with the blocking part (killing the browser, waiting for it, removing its profile: up to 15 s in the
+    /// worst case) on a blocking thread; done once it is all done. The trait's `close` blocks the calling thread for
+    /// that time: neither is ever called on the UI thread.
+    pub async fn close_async(&self) {
+        self.inner().closed.store(true, Ordering::SeqCst);
+        let live = lock(&self.inner().live).take();
+        if let Some(live) = live {
+            let _ = tokio::task::spawn_blocking(move || drop(live)).await;
+        }
+    }
+
     /// The browser's process id and its temporary profile, while it runs (for tests).
     pub fn browser_process(&self) -> Option<(Option<u32>, PathBuf)> {
         lock(&self.inner().live)
@@ -194,7 +205,7 @@ impl CdpPage {
             window: WINDOW,
             app: None,
             cache: false,
-            profiles: self.shared.profiles.as_deref(),
+            profiles: &self.shared.profiles,
         })
         .await?;
         // closed while the browser started: no page is made at all
@@ -342,7 +353,7 @@ pub(crate) async fn browser_agent(shared: &Shared) -> Result<String, String> {
         window: WINDOW,
         app: None,
         cache: false,
-        profiles: shared.profiles.as_deref(),
+        profiles: &shared.profiles,
     })
     .await?;
     let version = chrome
@@ -725,6 +736,7 @@ impl PageDriver for CdpPage {
         }
     }
 
+    /// Blocks while the browser is killed and its profile removed (see `close_async`).
     fn close(&self) {
         self.inner().closed.store(true, Ordering::SeqCst);
         let live = lock(&self.inner().live).take();

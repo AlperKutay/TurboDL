@@ -29,6 +29,8 @@ use super::{Shared, Site};
 const WINDOW: (u32, u32) = (480, 760);
 /// How often the cookies are looked at.
 const POLL: Duration = Duration::from_millis(500);
+/// The browser started but showed no sign-in window.
+pub const NO_WINDOW: &str = "The browser didn't open the sign-in window.";
 /// How long the browser may take to show its window.
 const WINDOW_WAIT: Duration = Duration::from_secs(10);
 
@@ -101,30 +103,45 @@ pub(crate) async fn sign_in(
     shared: &Shared,
     at: Option<&str>,
     seed: &[BrowserCookie],
-) -> Option<Vec<BrowserCookie>> {
+) -> Result<Option<Vec<BrowserCookie>>, String> {
     let site = shared.site.clone();
     let address = match at {
         Some(at) if site.allowed(at) => at.to_string(),
         _ => format!("{}/accounts/login/", site.base()),
     };
-    let executable = shared.executable().ok()?;
+    let executable = shared.executable()?;
     let chrome = launch(&Launch {
         executable: &executable,
         headless: shared.headless_sign_in,
         window: WINDOW,
         app: Some("about:blank"),
         cache: true,
-        profiles: shared.profiles.as_deref(),
+        profiles: &shared.profiles,
     })
-    .await
-    .ok()?;
-    let page = window_page(&chrome).await?;
+    .await?;
+    let Some(page) = window_page(&chrome).await else {
+        // closed before it could be found (the browser gone, or left without pages), or a window that couldn't be
+        // reached
+        let pages = match chrome.browser.execute(GetTargetsParams::default()).await {
+            Ok(targets) => targets
+                .result
+                .target_infos
+                .iter()
+                .any(|t| t.r#type == "page"),
+            Err(_) => false,
+        };
+        return if pages {
+            Err(NO_WINDOW.to_string())
+        } else {
+            Ok(None)
+        };
+    };
     // the window may be closed at any time, also while it is being set up (the browser then never answers what was
     // asked of the page)
-    tokio::select! {
+    Ok(tokio::select! {
         signed_in = watch(&chrome, &page, &site, address, seed) => signed_in,
         () = closed(&chrome, &page) => None,
-    }
+    })
 }
 
 /// Sets the window up and waits for a session in it.
