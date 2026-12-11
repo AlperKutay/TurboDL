@@ -392,9 +392,13 @@ async fn resumes_after_a_pause_without_fetching_appended_fragments_again() {
         connections: Arc::new(|| 2),
         ..env.options(plan.clone(), &p)
     }));
-    while snapshot(&p).done < 2 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while snapshot(&p).done < 2 && !first.is_finished() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("two fragments appended");
     cancel.cancel();
     let err = first.await.unwrap().unwrap_err();
     assert!(matches!(err, EngineError::Aborted), "{err:?}");
@@ -407,6 +411,11 @@ async fn resumes_after_a_pause_without_fetching_appended_fragments_again() {
     assert_eq!(paused.bytes, appended.len() as u64);
     assert!(on_disk[..appended.len()] == appended[..]);
     assert!(paused.done < 8, "paused after the end");
+
+    // junk past the appended fragments (and past the final length) is cut off on resume
+    let mut longer = on_disk[..appended.len()].to_vec();
+    longer.resize(900 * KIB, 0xee);
+    std::fs::write(env.out_path(), &longer).unwrap();
 
     download_fragments(FragmentRunOptions {
         connections: Arc::new(|| 2),
