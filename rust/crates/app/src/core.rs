@@ -713,8 +713,9 @@ impl AppCore {
         next
     }
 
+    /// The download confirmation `pending_id`; `None` when it is gone or of another kind.
     pub fn get_pending(&self, pending_id: &str) -> Option<PendingDownload> {
-        self.pending.get(pending_id)
+        self.pending.get_download(pending_id)
     }
 
     /// TS `confirmDownload`: adds the download with the chosen name, folder (blank keeps the
@@ -727,11 +728,11 @@ impl AppCore {
         if self.is_closed() {
             return Err(NO_LONGER_EXISTS.to_string());
         }
-        // the list holds downloads only (no media or Instagram confirmations in this build), so
-        // taking the entry can't drop a confirmation of another kind (TS checks `p.type` first)
+        // only a download confirmation is taken: a media one stays for its own window (TS checks
+        // `p.type` first)
         let pending = self
             .pending
-            .take(pending_id)
+            .take_download(pending_id)
             .ok_or_else(|| NO_LONGER_EXISTS.to_string())?;
         let filename = sanitize_filename(&decision.filename);
         let guessed = categorize(&filename, None);

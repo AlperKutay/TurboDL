@@ -1,18 +1,34 @@
-//! Downloads waiting in a confirmation window (TS `PendingDownload`; the media and Instagram kinds
-//! come with their windows).
+//! Confirmations waiting in a window (TS `PendingItem`): a download, or a video page and the
+//! media found on it. The Instagram kind comes with its window.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use turbodl_core::manager::Mode;
-use turbodl_core::model::{CaptureSource, NewDownload};
+use turbodl_core::model::{CaptureSource, NewDownload, PendingMedia};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingDownload {
     pub pending_id: String,
     pub source: CaptureSource,
     pub item: NewDownload,
+}
+
+/// One open confirmation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PendingItem {
+    Download(Box<PendingDownload>),
+    Media(PendingMedia),
+}
+
+impl PendingItem {
+    pub fn pending_id(&self) -> &str {
+        match self {
+            PendingItem::Download(d) => &d.pending_id,
+            PendingItem::Media(m) => &m.pending_id,
+        }
+    }
 }
 
 /// What the confirmation window answers: the name, the folder (blank keeps the proposed one) and
@@ -27,46 +43,119 @@ pub struct DownloadDecision {
 /// The open confirmations, oldest first.
 #[derive(Default)]
 pub struct PendingList {
-    items: Mutex<Vec<PendingDownload>>,
+    items: Mutex<Vec<PendingItem>>,
 }
 
 impl PendingList {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<PendingDownload>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<PendingItem>> {
         self.items.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Keeps `item` under a new id and returns the id.
     pub fn open(&self, source: CaptureSource, item: NewDownload) -> String {
         let pending_id = new_id();
-        self.lock().push(PendingDownload {
-            pending_id: pending_id.clone(),
-            source,
-            item,
-        });
+        self.lock()
+            .push(PendingItem::Download(Box::new(PendingDownload {
+                pending_id: pending_id.clone(),
+                source,
+                item,
+            })));
         pending_id
     }
 
-    pub fn get(&self, pending_id: &str) -> Option<PendingDownload> {
+    /// Keeps `media` under a new id (its own `pending_id` is replaced) and returns the id.
+    pub fn open_media(&self, media: PendingMedia) -> String {
+        let pending_id = new_id();
+        self.lock().push(PendingItem::Media(PendingMedia {
+            pending_id: pending_id.clone(),
+            ..media
+        }));
+        pending_id
+    }
+
+    pub fn get(&self, pending_id: &str) -> Option<PendingItem> {
         self.lock()
             .iter()
-            .find(|p| p.pending_id == pending_id)
+            .find(|p| p.pending_id() == pending_id)
             .cloned()
+    }
+
+    /// The download confirmation `pending_id`; `None` when it is gone or of another kind.
+    pub fn get_download(&self, pending_id: &str) -> Option<PendingDownload> {
+        match self.get(pending_id)? {
+            PendingItem::Download(d) => Some(*d),
+            PendingItem::Media(_) => None,
+        }
+    }
+
+    /// The media confirmation `pending_id`; `None` when it is gone or of another kind.
+    pub fn get_media(&self, pending_id: &str) -> Option<PendingMedia> {
+        match self.get(pending_id)? {
+            PendingItem::Media(m) => Some(m),
+            PendingItem::Download(_) => None,
+        }
     }
 
     /// The ids, oldest first.
     pub fn ids(&self) -> Vec<String> {
-        self.lock().iter().map(|p| p.pending_id.clone()).collect()
+        self.lock()
+            .iter()
+            .map(|p| p.pending_id().to_string())
+            .collect()
     }
 
-    /// Removes and returns it.
-    pub fn take(&self, pending_id: &str) -> Option<PendingDownload> {
+    /// Removes and returns it, whatever its kind.
+    pub fn take(&self, pending_id: &str) -> Option<PendingItem> {
         let mut items = self.lock();
-        let index = items.iter().position(|p| p.pending_id == pending_id)?;
+        let index = items.iter().position(|p| p.pending_id() == pending_id)?;
         Some(items.remove(index))
     }
 
+    /// Removes and returns it if it is a download confirmation; one of another kind stays.
+    pub fn take_download(&self, pending_id: &str) -> Option<PendingDownload> {
+        let mut items = self.lock();
+        let index = items
+            .iter()
+            .position(|p| matches!(p, PendingItem::Download(d) if d.pending_id == pending_id))?;
+        match items.remove(index) {
+            PendingItem::Download(d) => Some(*d),
+            PendingItem::Media(_) => None,
+        }
+    }
+
+    /// Removes and returns it if it is a media confirmation; one of another kind stays.
+    pub fn take_media(&self, pending_id: &str) -> Option<PendingMedia> {
+        let mut items = self.lock();
+        let index = items
+            .iter()
+            .position(|p| matches!(p, PendingItem::Media(m) if m.pending_id == pending_id))?;
+        match items.remove(index) {
+            PendingItem::Media(m) => Some(m),
+            PendingItem::Download(_) => None,
+        }
+    }
+
+    /// Changes the media confirmation `pending_id` in place; false when it is gone.
+    pub fn update_media(&self, pending_id: &str, change: impl FnOnce(&mut PendingMedia)) -> bool {
+        let mut items = self.lock();
+        let found = items.iter_mut().find_map(|p| match p {
+            PendingItem::Media(m) if m.pending_id == pending_id => Some(m),
+            _ => None,
+        });
+        match found {
+            Some(media) => {
+                change(media);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// TS `isKnownUrl`'s pending half: a download confirmation for `url`.
     pub fn has_url(&self, url: &str) -> bool {
-        self.lock().iter().any(|p| p.item.url == url)
+        self.lock()
+            .iter()
+            .any(|p| matches!(p, PendingItem::Download(d) if d.item.url == url))
     }
 }
 
@@ -121,19 +210,55 @@ mod tests {
         }
     }
 
+    fn media(page_url: &str) -> PendingMedia {
+        PendingMedia {
+            pending_id: String::new(),
+            page_url: page_url.to_string(),
+            title: String::new(),
+            items: Vec::new(),
+            headers: BTreeMap::new(),
+            default_dir: "v".into(),
+            cookie_jar: Vec::new(),
+            use_login: false,
+        }
+    }
+
     #[test]
     fn keeps_items_under_unique_ids_until_taken() {
         let list = PendingList::default();
         let a = list.open(CaptureSource::Manual, item("https://a/"));
         let b = list.open(CaptureSource::Intercept, item("https://b/"));
         assert_ne!(a, b);
-        assert_eq!(list.get(&a).unwrap().source, CaptureSource::Manual);
+        assert_eq!(list.get_download(&a).unwrap().source, CaptureSource::Manual);
         assert!(list.has_url("https://b/"));
-        assert_eq!(list.take(&b).unwrap().pending_id, b);
+        assert_eq!(list.take(&b).unwrap().pending_id(), b);
         assert!(list.take(&b).is_none());
         assert!(!list.has_url("https://b/"));
         assert!(list.get(&a).is_some());
         assert_eq!(list.ids(), vec![a]);
+    }
+
+    #[test]
+    fn takes_an_entry_only_as_its_own_kind() {
+        let list = PendingList::default();
+        let d = list.open(CaptureSource::Manual, item("https://a/"));
+        let m = list.open_media(media("https://page/"));
+        assert_ne!(d, m);
+        assert_eq!(list.get_media(&m).unwrap().pending_id, m);
+        assert!(list.get_media(&d).is_none());
+        assert!(list.get_download(&m).is_none());
+        // the wrong kind leaves the entry in place
+        assert!(list.take_download(&m).is_none());
+        assert!(list.take_media(&d).is_none());
+        assert_eq!(list.ids(), vec![d.clone(), m.clone()]);
+        // a media page's address is not a known download link
+        assert!(!list.has_url("https://page/"));
+        assert!(list.update_media(&m, |p| p.use_login = true));
+        assert!(!list.update_media(&d, |p| p.use_login = true));
+        assert!(list.take_media(&m).unwrap().use_login);
+        assert_eq!(list.take_download(&d).unwrap().pending_id, d);
+        assert!(list.ids().is_empty());
+        assert!(!list.update_media(&m, |p| p.use_login = true));
     }
 
     #[test]
