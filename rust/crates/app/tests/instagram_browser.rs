@@ -119,13 +119,26 @@ impl Rig {
             "a browser profile was left in {}",
             dir.display()
         );
-        // the job's processes end a moment after the kill; Edge's identity_helper.exe (started by Windows outside the
-        // browser's process tree, so outside its job) ends on its own once the browser is gone, sometimes after 10 s
+        // the job's processes end a moment after the kill
+        let browsers = || {
+            processes_running_from(dir)
+                .into_iter()
+                .filter(|l| !l.to_lowercase().contains("identity_helper.exe"))
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            wait_for(Duration::from_secs(10), || browsers().is_empty()).await,
+            "a browser still runs from {}: {:?}",
+            dir.display(),
+            browsers()
+        );
+        // Edge's identity_helper.exe (started by Windows outside the browser's process tree, so outside its job) ends
+        // on its own once the browser is gone, sometimes after more than 10 s
         assert!(
             wait_for(Duration::from_secs(40), || processes_running_from(dir)
                 .is_empty())
             .await,
-            "a browser still runs from {}: {:?}",
+            "a helper still runs from {}: {:?}",
             dir.display(),
             processes_running_from(dir)
         );
@@ -182,7 +195,7 @@ fn processes_running_from(dir: &Path) -> Vec<String> {
         .output();
     #[cfg(unix)]
     let listed = std::process::Command::new("ps")
-        .args(["-eo", "args"])
+        .args(["-ww", "-eo", "args"])
         .output();
     let listed = String::from_utf8_lossy(&listed.expect("process list").stdout).to_string();
     listed
@@ -1000,24 +1013,45 @@ async fn the_start_sweep_keeps_a_running_browser_s_profile_and_removes_left_ones
         return;
     }
     let rig = rig().await;
-    rig.server.set_file("/p/X/", html("post"));
-    // what a killed TurboDL left: a profile with a cookie database
-    let left = rig
-        .profiles
-        .path()
-        .join("turbodl-browser-left1")
-        .join("Default");
-    std::fs::create_dir_all(&left).unwrap();
-    std::fs::write(left.join("Cookies"), b"sessionid").unwrap();
-    let page = rig.browser.page(&[], posts_request);
+    rig.server.set_file(
+        "/p/X/",
+        html(r#"<script type="application/json">{"still":1}</script>"#),
+    );
+    // a profiles folder with a space and non-ASCII letters in its path, as under a user's own folder
+    let root = rig.profiles.path().join("Çalışma ü");
+    let browser = CdpBrowser::new(BrowserOptions {
+        executable: test_browser(),
+        test_site: Some(rig.base.clone()),
+        ids: rig.ids,
+        profiles: root.clone(),
+        headless_sign_in: true,
+    });
+    // what a killed TurboDL left: a profile with a cookie database, and one whose name only starts like the live one
+    let page = browser.page(&[], posts_request);
     page.load(&rig.url("/p/X/")).await.unwrap();
     let (pid, profile) = page.browser_process().unwrap();
-    assert_eq!(sweep_profiles(rig.profiles.path()), 1);
-    assert!(!rig.profiles.path().join("turbodl-browser-left1").exists());
-    assert!(profile.is_dir());
+    let near = PathBuf::from(format!("{}x", profile.display()));
+    for left in [root.join("turbodl-browser-left1"), near.clone()] {
+        std::fs::create_dir_all(left.join("Default")).unwrap();
+        std::fs::write(left.join("Default").join("Cookies"), b"sessionid").unwrap();
+    }
+    assert_eq!(sweep_profiles(&root), 2);
+    assert!(!root.join("turbodl-browser-left1").exists());
+    assert!(!near.exists());
+    // the running browser and every file of its profile are untouched (a half-deleted live profile fails here)
     assert!(process_alive(pid.unwrap()));
-    assert!(page.documents().await.is_empty() || page.final_url().ends_with("/p/X/"));
+    assert!(profile.join("DevToolsActivePort").is_file());
+    assert!(profile.join("Default").is_dir());
+    assert!(page.documents().await.iter().any(|d| d.contains("still")));
     page.close();
+    assert!(
+        wait_for(Duration::from_secs(20), || std::fs::read_dir(&root)
+            .unwrap()
+            .next()
+            .is_none())
+        .await
+    );
+    std::fs::remove_dir(&root).unwrap();
     rig.assert_clean().await;
 }
 

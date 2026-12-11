@@ -130,42 +130,65 @@ pub(crate) async fn sign_in(
                 .any(|t| t.r#type == "page"),
             Err(_) => false,
         };
-        return if pages {
-            Err(NO_WINDOW.to_string())
-        } else {
-            Ok(None)
-        };
+        return window_not_found(pages);
     };
     // the window may be closed at any time, also while it is being set up (the browser then never answers what was
     // asked of the page)
-    Ok(tokio::select! {
-        signed_in = watch(&chrome, &page, &site, address, seed) => signed_in,
-        () = closed(&chrome, &page) => None,
-    })
+    let watched = tokio::select! {
+        watched = watch(&chrome, &page, &site, address, seed) => watched,
+        () = closed(&chrome, &page) => return Ok(None),
+    };
+    match watched {
+        Ok(signed_in) => Ok(Some(signed_in)),
+        Err(error) => setup_failed(window_open(&chrome, &page).await, error),
+    }
 }
 
-/// Sets the window up and waits for a session in it.
+/// No window page was found: closed already when the browser has no page left, else one that couldn't be reached.
+fn window_not_found(pages: bool) -> Result<Option<Vec<BrowserCookie>>, String> {
+    if pages {
+        Err(NO_WINDOW.to_string())
+    } else {
+        Ok(None)
+    }
+}
+
+/// The window couldn't be set up: closed meanwhile (a cancel), or a browser that didn't do what it was asked.
+fn setup_failed(open: bool, error: String) -> Result<Option<Vec<BrowserCookie>>, String> {
+    if open {
+        Err(format!("Couldn't open the sign-in window: {error}"))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Sets the window up and waits for a session in it; fails when the window couldn't be set up.
 async fn watch(
     chrome: &Chrome,
     page: &Page,
     site: &Site,
     address: String,
     seed: &[BrowserCookie],
-) -> Option<Vec<BrowserCookie>> {
+) -> Result<Vec<BrowserCookie>, String> {
+    let failed = |e: CdpError| e.to_string();
     let url = Arc::new(Mutex::new("about:blank".to_string()));
     let mut tasks = Tasks(vec![
         tokio::spawn(guard(
             page.clone(),
             site.clone(),
             false,
-            page.event_listener::<EventRequestPaused>().await.ok()?,
+            page.event_listener::<EventRequestPaused>()
+                .await
+                .map_err(failed)?,
         )),
         tokio::spawn(follow_url(
             url.clone(),
-            page.event_listener::<EventFrameNavigated>().await.ok()?,
+            page.event_listener::<EventFrameNavigated>()
+                .await
+                .map_err(failed)?,
             page.event_listener::<EventNavigatedWithinDocument>()
                 .await
-                .ok()?,
+                .map_err(failed)?,
         )),
         tokio::spawn(close_popups(
             page.clone(),
@@ -173,10 +196,10 @@ async fn watch(
                 .browser
                 .event_listener::<EventTargetCreated>()
                 .await
-                .ok()?,
+                .map_err(failed)?,
         )),
     ]);
-    enable_guard(page).await.ok()?;
+    enable_guard(page).await.map_err(failed)?;
     let seed: Vec<BrowserCookie> = seed
         .iter()
         .filter(|c| site.cookie_domain(&c.domain))
@@ -201,7 +224,27 @@ async fn watch(
         // looked at only once the window shows Instagram: before its first page the kept session would count as
         // one that has left the check page (TS looked on its page loads and cookie changes only)
         if site.allowed(&at) && signed_in_now(initial.as_deref(), current.as_deref(), &at) {
-            return Some(cookies);
+            return Ok(cookies);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_that_never_could_be_reached_is_an_error_and_a_closed_one_a_cancel() {
+        assert_eq!(window_not_found(true), Err(NO_WINDOW.to_string()));
+        assert_eq!(window_not_found(false), Ok(None));
+    }
+
+    #[test]
+    fn a_failed_setup_is_an_error_while_the_window_is_open_and_a_cancel_once_it_is_closed() {
+        assert_eq!(
+            setup_failed(true, "Request timed out.".into()),
+            Err("Couldn't open the sign-in window: Request timed out.".to_string())
+        );
+        assert_eq!(setup_failed(false, "Request timed out.".into()), Ok(None));
     }
 }

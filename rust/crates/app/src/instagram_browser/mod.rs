@@ -24,7 +24,7 @@ use url::Url;
 
 pub use page::CdpPage;
 pub use signin::NO_WINDOW;
-pub use sweep::sweep_profiles;
+pub use sweep::{sweep_at_start, sweep_profiles};
 
 /// Where the app's browsers keep their temporary profiles: `<data dir>/browser-profiles`.
 pub fn profiles_root(data_dir: &Path) -> PathBuf {

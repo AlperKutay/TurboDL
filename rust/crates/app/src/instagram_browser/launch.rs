@@ -176,9 +176,14 @@ impl Drop for Pending {
     }
 }
 
-/// Starts the browser with a fresh temporary profile and attaches to it. The profile is removed again when this
+/// Starts the browser with a fresh temporary profile and attaches to it. Called from async code only (a runtime
+/// worker): on Linux the browser's parent-death signal follows the thread that started it, and a `spawn_blocking`
+/// thread may end while the browser runs (T10: keep page loads and sign-ins on tasks, never inside
+/// `spawn_blocking`). The profile is removed again when this
 /// fails or is dropped before it is done (the browser, if it started, is killed first).
 pub(crate) async fn launch(o: &Launch<'_>) -> Result<Chrome, String> {
+    // never while the start sweep looks for browsers to kill and profiles to remove
+    super::sweep::START_SWEEP.passed().await;
     let failed = |e: std::io::Error| format!("Couldn't make a browser profile: {e}");
     std::fs::create_dir_all(o.profiles).map_err(failed)?;
     let profile = tempfile::Builder::new()

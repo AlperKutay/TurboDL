@@ -336,8 +336,18 @@ impl CdpPage {
 }
 
 impl Drop for CdpPage {
+    /// Never blocks a runtime's thread: inside a runtime the teardown (kill, wait, remove the profile) goes to a
+    /// blocking thread; outside one it runs here. Code that needs it done calls `close`/`close_async` first.
     fn drop(&mut self) {
-        self.close();
+        self.inner().closed.store(true, Ordering::SeqCst);
+        let live = lock(&self.inner().live).take();
+        let Some(live) = live else { return };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || drop(live));
+            }
+            Err(_) => drop(live),
+        }
     }
 }
 
@@ -368,9 +378,11 @@ pub(crate) fn agent_override(product: &str, agent: &str) -> SetUserAgentOverride
         vec![
             UserAgentBrandVersion::new("Chromium", chromium),
             UserAgentBrandVersion::new(brand, own),
+            // a fixed GREASE brand (Chrome picks one per version; any well-formed one is accepted)
             UserAgentBrandVersion::new("Not_A Brand", grease),
         ]
     };
+    // a fixed platform version per system (the real one isn't read): Windows 10's, a recent macOS
     let (platform, platform_version) = if cfg!(windows) {
         ("Windows", "10.0.0")
     } else if cfg!(target_os = "macos") {
