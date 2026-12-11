@@ -1,5 +1,5 @@
-//! Settings (`SettingsModal.tsx`): the Downloads, Browser and System sections. The Instagram,
-//! Telegram and command line sections and the extension install helpers are not in this build.
+//! Settings (`SettingsModal.tsx`): the Downloads, Browser (with the extension install box) and
+//! System sections. The Instagram, Telegram and command line sections are not in this build.
 //!
 //! As in the TSX the dialog edits a draft of the settings it opened with, and Save sends it to
 //! `AppCore::update_settings` and closes once that answered; Cancel, Escape or the backdrop drop
@@ -10,14 +10,22 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, Align, Layout, RichText, ScrollArea, vec2};
+use eframe::egui::{self, Align, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, vec2};
 use serde_json::{Map, Value};
 use turbodl_core::settings::Settings;
 
 use super::modals::{
-    self, ButtonKind, Shown, button, check, field_label, input, text_area, two_columns,
+    self, ButtonKind, Shown, button, check, error_text, field_label, input, link_button, text_area,
+    two_columns,
 };
 use super::theme::palette_of;
+
+/// Chromium browsers load the extension folder from their extensions page: `(address, browsers)`.
+pub const EXTENSION_PAGES: [(&str, &str); 3] = [
+    ("chrome://extensions", "(Chrome, Brave, Vivaldi, Arc)"),
+    ("edge://extensions", "(Edge)"),
+    ("opera://extensions", "(Opera)"),
+];
 
 pub const TITLE: &str = "Settings";
 /// `<Modal width={620}>`.
@@ -64,6 +72,10 @@ pub struct SettingsForm {
     pub close_to_tray: bool,
     saving: bool,
     picking: bool,
+    /// "Install the browser extension…" is running.
+    installing: bool,
+    /// What the last install answered: the folder to load in the browser, or why not.
+    install: Option<Result<PathBuf, String>>,
 }
 
 /// `Math.round(bytes / 1024)`.
@@ -111,7 +123,28 @@ impl SettingsForm {
             close_to_tray: settings.close_to_tray,
             saving: false,
             picking: false,
+            installing: false,
+            install: None,
         }
+    }
+
+    /// The install button: true when an install is to start (not while one runs).
+    pub fn start_install(&mut self) -> bool {
+        !std::mem::replace(&mut self.installing, true)
+    }
+
+    pub fn is_installing(&self) -> bool {
+        self.installing
+    }
+
+    /// The install answered (TS `setInstall`): the steps, or the error, replace the last ones.
+    pub fn installed(&mut self, result: Result<PathBuf, String>) {
+        self.installing = false;
+        self.install = Some(result);
+    }
+
+    pub fn install_result(&self) -> Option<&Result<PathBuf, String>> {
+        self.install.as_ref()
     }
 
     pub fn is_saving(&self) -> bool {
@@ -228,6 +261,12 @@ impl SettingsForm {
 pub enum SettingsAction {
     Save,
     Browse,
+    /// "Install the browser extension…".
+    Install,
+    /// A page address's Copy.
+    CopyAddress(&'static str),
+    /// The "Releases page" link.
+    OpenReleases,
 }
 
 pub fn show(ctx: &egui::Context, form: &mut SettingsForm, version: &str) -> Shown<SettingsAction> {
@@ -279,6 +318,104 @@ fn text_field(ui: &mut egui::Ui, label: &str, value: &mut String, width: f32) {
     field_label(ui, label);
     input(ui, value, "", width, label);
     ui.add_space(12.0);
+}
+
+/// `.install-box`: the install button and, after an install, the error or the steps to load the
+/// copy in the browser (`.steps`, `.pages`, `.path`), then the Firefox note.
+fn install_box(ui: &mut egui::Ui, form: &SettingsForm) -> Option<SettingsAction> {
+    let p = palette_of(ui);
+    let mut action = None;
+    let width = ui.available_width();
+    ui.add_space(4.0);
+    Frame::new()
+        .fill(p.panel_2)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(width - 24.0);
+            if button(
+                ui,
+                "Install the browser extension…",
+                ButtonKind::Plain,
+                !form.is_installing(),
+            ) {
+                action = Some(SettingsAction::Install);
+            }
+            match form.install_result() {
+                Some(Err(error)) => {
+                    ui.add_space(8.0);
+                    error_text(ui, error);
+                }
+                Some(Ok(folder)) => {
+                    if let Some(copy) = steps(ui, folder) {
+                        action = Some(copy);
+                    }
+                }
+                None => {}
+            }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.label(
+                    RichText::new("Firefox: install the TurboDL add-on (.xpi) from the ")
+                        .color(p.muted),
+                );
+                if link_button(ui, "Releases page") {
+                    action = Some(SettingsAction::OpenReleases);
+                }
+                ui.label(RichText::new(".").color(p.muted));
+            });
+        });
+    ui.add_space(8.0);
+    action
+}
+
+/// `ol.steps`: what to do with the installed copy. The TSX's last line (the extension starts
+/// TurboDL by itself) is left out until the native host is on.
+fn steps(ui: &mut egui::Ui, folder: &std::path::Path) -> Option<SettingsAction> {
+    let p = palette_of(ui);
+    let mut action = None;
+    let step = |ui: &mut egui::Ui, number: u32, text: &str| {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(20.0);
+            ui.label(RichText::new(format!("{number}. {text}")).color(p.text));
+        });
+        ui.add_space(4.0);
+    };
+    ui.add_space(10.0);
+    step(ui, 1, "Open your browser's extensions page:");
+    // `.steps .pages`: 18 in, 4 above and below
+    ui.add_space(4.0);
+    for (address, browsers) in EXTENSION_PAGES {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(20.0 + 18.0);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new("•").color(p.text));
+            ui.label(RichText::new(address).monospace().color(p.text));
+            ui.label(RichText::new(browsers).color(p.text));
+            if link_button(ui, "Copy") {
+                action = Some(SettingsAction::CopyAddress(address));
+            }
+        });
+        ui.add_space(4.0);
+    }
+    step(ui, 2, "Turn on “Developer mode”.");
+    step(ui, 3, "Click “Load unpacked” and choose this folder:");
+    // `.steps .path`: no number, monospace, selectable
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(20.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(folder.to_string_lossy())
+                    .monospace()
+                    .color(p.text),
+            )
+            .selectable(true)
+            .wrap(),
+        );
+    });
+    ui.add_space(4.0);
+    action
 }
 
 fn body(ui: &mut egui::Ui, form: &mut SettingsForm) -> Option<SettingsAction> {
@@ -351,6 +488,9 @@ fn body(ui: &mut egui::Ui, form: &mut SettingsForm) -> Option<SettingsAction> {
         |ui, w| text_field(ui, "Minimum file size (KB)", &mut form.min_kb, w),
         |ui, w| text_field(ui, "Extension connection port", &mut form.bridge_port, w),
     );
+    if let Some(install) = install_box(ui, form) {
+        action = Some(install);
+    }
 
     heading(ui, "System");
     check(

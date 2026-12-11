@@ -67,6 +67,9 @@ impl Shell {
             port: Some(0),
             save_debounce: Duration::from_millis(50),
             opener: Arc::new(NoOpener),
+            // never the real Documents folder
+            documents_dir: Some(root.path().join("Documents")),
+            extension_dir: Some(root.path().join("extension-src")),
             ..StartOptions::default()
         };
         if let Some(s) = &scheduler {
@@ -588,12 +591,7 @@ fn settings_save_the_draft_and_cancel_drops_it() {
     );
     let browse = top(&out, "Browse…").rect;
     assert!((browse.min.x - field.rect.max.x - 8.0).abs() < 1.0);
-    for hidden in [
-        "Instagram",
-        "Telegram",
-        "Command line",
-        "Install the browser extension…",
-    ] {
+    for hidden in ["Instagram", "Telegram", "Command line"] {
         assert!(!has(&out, hidden), "{hidden}");
     }
 
@@ -913,6 +911,125 @@ fn has_prefix(output: &FullOutput, prefix: &str) -> bool {
         })
 }
 
+/// Wheels the Settings dialog's body until the node named `label` sits above the footer and has
+/// stopped moving (the dialog lays itself out over its first frames and scrolls smoothly).
+fn scroll_settings_to(s: &mut Shell, label: &str) -> FullOutput {
+    let mut last = None;
+    for _ in 0..60 {
+        let out = s.frame(vec![]);
+        let at = nodes(&out, label).into_iter().next_back().map(|n| n.rect);
+        let in_view = at.is_some_and(|r| r.max.y < bottom(&out, "Save").rect.min.y);
+        if in_view && at == last {
+            return out;
+        }
+        last = at;
+        if in_view {
+            continue;
+        }
+        s.frame(vec![
+            Event::PointerMoved(pos2(560.0, 300.0)),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -120.0),
+                phase: TouchPhase::Move,
+                source: MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    panic!("{label:?} never came into view");
+}
+
+const INSTALL: &str = "Install the browser extension…";
+
+/// `SettingsModal.tsx`'s install box: the button copies the extension into Documents, then the
+/// steps show the folder and the pages to open, each with a Copy; the TSX's last line is not
+/// there until the native host is on.
+#[test]
+fn settings_install_the_extension_and_show_the_steps() {
+    let mut s = Shell::start();
+    let source = s.root.path().join("extension-src");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("manifest.json"), "{}").unwrap();
+    let folder = s.root.path().join("Documents").join("TurboDL Extension");
+    let out = s.frame(vec![]);
+    s.click(top(&out, "Settings").rect.center());
+    s.frame(vec![]);
+    let out = s.frame(vec![]);
+    assert!(has(&out, INSTALL));
+    assert!(
+        !has(&out, "1. Open your browser's extensions page:"),
+        "no steps yet"
+    );
+
+    let out = scroll_settings_to(&mut s, INSTALL);
+    s.click(top(&out, INSTALL).rect.center());
+    let steps = "1. Open your browser's extensions page:";
+    s.until("the steps", |out, _| has(out, steps));
+    assert!(
+        folder.join("manifest.json").is_file(),
+        "copied into Documents"
+    );
+    let out = scroll_settings_to(&mut s, &folder.to_string_lossy());
+    for text in [
+        steps,
+        "chrome://extensions",
+        "(Chrome, Brave, Vivaldi, Arc)",
+        "edge://extensions",
+        "(Edge)",
+        "opera://extensions",
+        "(Opera)",
+        "2. Turn on “Developer mode”.",
+        "3. Click “Load unpacked” and choose this folder:",
+        "Releases page",
+    ] {
+        assert!(has(&out, text), "{text}");
+    }
+    assert!(!has_prefix(&out, "The extension starts TurboDL"));
+    assert_eq!(nodes(&out, "Copy").len(), 3, "one Copy per address");
+
+    // Copy: the address on the clipboard
+    let copy = nodes(&out, "Copy")[1].rect.center();
+    s.frame(vec![Event::PointerMoved(copy)]);
+    s.frame(vec![Event::PointerButton {
+        pos: copy,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    }]);
+    let out = s.frame(vec![Event::PointerButton {
+        pos: copy,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    let copied: Vec<&String> = out
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            egui::OutputCommand::CopyText(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copied, ["edge://extensions"]);
+}
+
+/// A build without the extension's files says so, in the box.
+#[test]
+fn settings_install_says_when_the_extension_is_not_built() {
+    let mut s = Shell::start();
+    let out = s.frame(vec![]);
+    s.click(top(&out, "Settings").rect.center());
+    s.frame(vec![]);
+    let out = scroll_settings_to(&mut s, INSTALL);
+    s.click(top(&out, INSTALL).rect.center());
+    let message = "Extension files not found. Build the extension first with `pnpm build`.";
+    let out = s.until("the error", |out, _| has(out, message));
+    assert!(!has_prefix(&out, "1. Open your browser"));
+    assert!(!s.root.path().join("Documents/TurboDL Extension").exists());
+}
+
 /// `CountdownOverlay.tsx`: when a scheduled cycle ends, the window comes out of the tray
 /// (`showMain`) with the countdown over it; Cancel ends it and nothing runs.
 #[test]
@@ -928,6 +1045,20 @@ fn the_countdown_comes_out_of_the_tray_and_cancel_ends_it() {
     });
     let out = s.until("the overlay", |out, _| has(out, countdown::TITLE));
     assert!(has_prefix(&out, "The computer will go to sleep in "));
+    // `aria-label={text}`: the overlay's sentence names it for screen readers
+    s.until("the sentence as its label", |out, core| {
+        let labels: Vec<String> = out
+            .platform_output
+            .accesskit_update
+            .iter()
+            .flat_map(|u| u.nodes.iter())
+            .filter(|(_, n)| n.role() == egui::accesskit::Role::AlertDialog)
+            .filter_map(|(_, n)| n.label().map(str::to_string))
+            .collect();
+        core.snapshot()
+            .countdown
+            .is_some_and(|state| labels == [countdown::text(state)])
+    });
     // no way out but Cancel
     s.key(Key::Escape);
     let out = s.frame(vec![]);

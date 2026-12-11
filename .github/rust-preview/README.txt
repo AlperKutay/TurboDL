@@ -13,7 +13,8 @@ It keeps its own data, so it does not touch your regular TurboDL:
   Windows %APPDATA%\TurboDL-rust, macOS ~/Library/Application Support/TurboDL-rust, Linux ~/.local/share/TurboDL-rust
 - Download folder: Downloads/TurboDL-rust
 
-Browser extension: the extension talks to port 47123, which the regular TurboDL uses too. Close the regular TurboDL first, or the preview will not receive browser downloads. The other way round, if the preview starts first (or its "Start TurboDL when the computer starts" setting is on), it takes port 47123 and the regular TurboDL then shows its port banner.
+Browser extension: the "extension" folder in this archive (next to turbodl-app; keep it there) is the Chrome/Edge/Brave/Opera extension. In Settings, "Install the browser extension…" copies it to "TurboDL Extension" in your Documents folder and shows how to load it from your browser's extensions page (Developer mode, Load unpacked). Firefox uses the TurboDL add-on (.xpi) from the regular releases page.
+The extension talks to port 47123, which the regular TurboDL uses too. Close the regular TurboDL first, or the preview will not receive browser downloads. The other way round, if the preview starts first (or its "Start TurboDL when the computer starts" setting is on), it takes port 47123 and the regular TurboDL then shows its port banner.
 
 Run it:
 - Windows: double-click turbodl-app.exe. The preview is not signed, so Windows may say "Windows protected your PC": choose More info, then Run anyway.

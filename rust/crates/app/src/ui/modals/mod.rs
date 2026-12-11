@@ -313,6 +313,19 @@ pub fn check(ui: &mut egui::Ui, value: &mut bool, label: &str) {
     ui.add_space(10.0);
 }
 
+/// `.link-button`: accent text, underlined, in a line of text.
+pub fn link_button(ui: &mut egui::Ui, label: &str) -> bool {
+    let p = palette_of(ui);
+    let response = ui
+        .add(
+            egui::Label::new(RichText::new(label).color(p.accent).underline())
+                .sense(Sense::click()),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    response.clicked()
+}
+
 /// `.muted` paragraph.
 pub fn muted(ui: &mut egui::Ui, text: &str) {
     let p = palette_of(ui);

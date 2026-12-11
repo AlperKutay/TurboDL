@@ -97,6 +97,37 @@ fn a_time_that_is_not_a_time_holds_save() {
 }
 
 #[test]
+fn only_the_enabled_fields_are_checked() {
+    // switched off with an unreadable start time (a field the dialog shows disabled): Save works
+    // and keeps the saved time instead of holding without a reason
+    let mut form = SchedulerForm::new(&settings(true, Some("06:30"), AfterAll::None));
+    form.start = "later".into();
+    form.stop = "sooner".into();
+    assert!(!form.can_save(), "on: both fields count");
+    form.enabled = false;
+    assert!(form.can_save());
+    assert_eq!(
+        form.save(),
+        Some(json!({ "scheduler": {
+            "enabled": false, "startTime": "02:00", "stopTime": "06:30", "afterAll": "none"
+        } }))
+    );
+    form.finish();
+
+    // on, the stop time unused: it is not checked either
+    form.enabled = true;
+    form.start = "03:00".into();
+    form.use_stop = false;
+    assert!(form.can_save());
+    assert_eq!(
+        form.save(),
+        Some(json!({ "scheduler": {
+            "enabled": true, "startTime": "03:00", "stopTime": null, "afterAll": "none"
+        } }))
+    );
+}
+
+#[test]
 fn times_are_read_as_a_time_input_holds_them() {
     for (text, time) in [
         ("02:00", "02:00"),

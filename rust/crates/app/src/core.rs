@@ -114,6 +114,10 @@ const NOT_A_STREAM: &str = "This item is not a stream.";
 const MEDIA_NOT_FOUND: &str = "The selected media was not found.";
 const WEB_PAGE: &str = "This address returns a web page instead of a file.";
 /// Slice 1's answer for Instagram addresses (TurboDL's Instagram picker is not in this build).
+const EXTENSION_NOT_FOUND: &str =
+    "Extension files not found. Build the extension first with `pnpm build`.";
+/// `RELEASES_URL`.
+pub const RELEASES_URL: &str = "https://github.com/AlperKutay/TurboDL/releases/latest";
 const INSTAGRAM_NOT_SUPPORTED: &str = "Instagram is not supported in this build yet.";
 /// TS `updateIfStale`'s default: yt-dlp is updated when it is older than a week.
 const TOOLS_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -195,6 +199,11 @@ pub struct StartOptions {
     pub scheduler_interval: Duration,
     /// The after-all countdown's length in seconds; 60 when `None`.
     pub countdown_seconds: Option<u32>,
+    /// Where "Install the browser extension" puts its copy (`TurboDL Extension` inside it); the
+    /// user's Documents folder when `None`.
+    pub documents_dir: Option<PathBuf>,
+    /// The extension's files to copy; the build's own (see [`paths::extension_dir`]) when `None`.
+    pub extension_dir: Option<PathBuf>,
 }
 
 impl Default for StartOptions {
@@ -212,6 +221,8 @@ impl Default for StartOptions {
             scheduler_clock: None,
             scheduler_interval: scheduler::TICK_INTERVAL,
             countdown_seconds: None,
+            documents_dir: None,
+            extension_dir: None,
         }
     }
 }
@@ -370,8 +381,9 @@ pub struct AppCore {
     launch_at_login: Option<Arc<dyn LaunchAtLogin>>,
     /// Starts the "Download later" downloads by the clock and runs the after-all action.
     scheduler: Scheduler,
-    scheduler_interval: Duration,
     power: Arc<dyn PowerRunner>,
+    documents_dir: PathBuf,
+    extension_dir: PathBuf,
     /// Cancelled when the after-all action is to quit the app (see [`AppCore::quit_request`]).
     quit_request: CancellationToken,
     events: broadcast::Sender<CoreEvent>,
@@ -470,6 +482,7 @@ impl AppCore {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let scheduler_clock = options.scheduler_clock;
         let countdown_seconds = options.countdown_seconds;
+        let scheduler_interval = options.scheduler_interval;
         let core = Arc::new_cyclic(|me| AppCore {
             scheduler: new_scheduler(
                 me.clone(),
@@ -501,8 +514,9 @@ impl AppCore {
             commands: TaskTracker::new(),
             quit_wait: options.quit_wait,
             launch_at_login: options.launch_at_login,
-            scheduler_interval: options.scheduler_interval,
             power: options.power,
+            documents_dir: options.documents_dir.unwrap_or_else(paths::documents_dir),
+            extension_dir: options.extension_dir.unwrap_or_else(paths::extension_dir),
             quit_request: CancellationToken::new(),
             events,
             waker: Mutex::new(None),
@@ -517,7 +531,7 @@ impl AppCore {
         )));
         // TS `init`: once, until the quit; its ticks read the settings as they are (and skip
         // while it is off), so a settings change never restarts it
-        core.scheduler.start_every(core.scheduler_interval);
+        core.scheduler.start_every(scheduler_interval);
         // TS `init`: in the background, and called off when the app quits
         *lock(&core.tool_update) = Some({
             let tools = core.tools.clone();
@@ -1284,6 +1298,31 @@ impl AppCore {
         .and_then(|opened| opened)
     }
 
+    /// `controller.ts` `installExtension` and the IPC handler around it: replaces
+    /// `<Documents>/TurboDL Extension` with a copy of the extension's files and opens that folder.
+    /// Answers with the folder, for the steps that tell the user to load it in the browser.
+    pub async fn install_extension(&self) -> Result<PathBuf, String> {
+        let source = self.extension_dir.clone();
+        let target = self.documents_dir.join("TurboDL Extension");
+        let copy_to = target.clone();
+        self.blocking(move || install_extension_files(&source, &copy_to))
+            .await
+            .and_then(|copied| copied)?;
+        // `shell.openPath`'s answer is not looked at: the copy is there either way
+        let opener = self.opener.clone();
+        let folder = target.clone();
+        let _ = self.blocking(move || opener.open(&folder)).await;
+        Ok(target)
+    }
+
+    /// `ipc.ts` `openReleasesPage`: the releases page in the browser.
+    pub async fn open_releases_page(&self) -> Result<(), String> {
+        let opener = self.opener.clone();
+        self.blocking(move || opener.open(Path::new(RELEASES_URL)))
+            .await
+            .and_then(|opened| opened)
+    }
+
     /// Lets the spawned commands finish (see the module's "Quitting"), stops the downloads (saved
     /// as queued, to start again with the app), writes state.json and settings.json now, closes
     /// the bridge and frees the data folder. A second call does nothing.
@@ -1532,6 +1571,37 @@ async fn forward_events(core: Weak<AppCore>, mut events: broadcast::Receiver<Man
     }
 }
 
+/// Replaces `target` with a copy of the folder `source`, which must hold a `manifest.json`.
+fn install_extension_files(source: &Path, target: &Path) -> Result<PathBuf, String> {
+    if !source.join("manifest.json").is_file() {
+        return Err(EXTENSION_NOT_FOUND.to_string());
+    }
+    // never delete the files that are to be copied
+    if source.starts_with(target) {
+        return Err("The extension folder is inside the folder it would replace.".to_string());
+    }
+    match std::fs::remove_dir_all(target) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.to_string()),
+        _ => {}
+    }
+    copy_dir(source, target).map_err(|err| err.to_string())?;
+    Ok(target.to_path_buf())
+}
+
+fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let to = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), to)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1584,6 +1654,18 @@ mod tests {
         let saved: Value = serde_json::from_str(&saved).unwrap();
         assert_eq!(saved["maxConcurrent"], 7);
         drop((updating, bridge));
+    }
+
+    #[test]
+    fn an_install_never_deletes_the_folder_it_copies_from() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("TurboDL Extension");
+        let source = target.join("nested");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("manifest.json"), "{}").unwrap();
+        assert!(install_extension_files(&source, &target).is_err());
+        assert!(install_extension_files(&target, &target).is_err());
+        assert!(source.join("manifest.json").is_file());
     }
 
     #[test]

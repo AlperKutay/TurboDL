@@ -4,8 +4,9 @@
 //! As in the TSX, the fields after "Enable the scheduler" are disabled while it is off, Save
 //! sends the whole scheduler to `AppCore::update_settings` and the dialog closes once that
 //! answered. The TSX's `<input type="time">` can only hold a time; these are text fields, so a
-//! field that doesn't read as one (`H:MM` or `HH:MM`) gets a `--danger` border and holds Save (the
-//! TSX has no message for it; core's `normalize_settings` would quietly put the default back).
+//! enabled field that doesn't read as one (`H:MM` or `HH:MM`) gets a `--danger` border and holds
+//! Save (the TSX has no message for it; core's `normalize_settings` would quietly put the default
+//! back). A disabled field is not checked.
 
 use eframe::egui::{self, ComboBox, CornerRadius, RichText, Stroke, StrokeKind};
 use serde_json::{Value, json};
@@ -54,6 +55,9 @@ pub struct SchedulerForm {
     pub use_stop: bool,
     pub stop: String,
     pub after_all: AfterAll,
+    /// What the dialog opened with: a time left unreadable while the scheduler is off is not
+    /// checked, and Save then keeps the saved one.
+    saved: SchedulerSettings,
     saving: bool,
 }
 
@@ -65,6 +69,7 @@ impl SchedulerForm {
             use_stop: s.stop_time.is_some(),
             stop: s.stop_time.clone().unwrap_or_else(|| DEFAULT_STOP.into()),
             after_all: s.after_all,
+            saved: s.clone(),
             saving: false,
         }
     }
@@ -87,9 +92,13 @@ impl SchedulerForm {
         normalize_time(&self.stop).is_some()
     }
 
-    /// Not while a save runs, nor with a time that isn't one (the stop time only when used).
+    /// Not while a save runs, nor with an enabled time field that holds no time: only the fields
+    /// that are enabled count (the start time with the scheduler on, the stop time when it is
+    /// used too), so Save is never held by a field the dialog shows as disabled.
     pub fn can_save(&self) -> bool {
-        !self.saving && self.start_valid() && (!self.use_stop || self.stop_valid())
+        let start_ok = !self.start_enabled() || self.start_valid();
+        let stop_ok = !self.stop_enabled() || self.stop_valid();
+        !self.saving && start_ok && stop_ok
     }
 
     pub fn is_saving(&self) -> bool {
@@ -102,9 +111,10 @@ impl SchedulerForm {
         if !self.can_save() {
             return None;
         }
-        let start = normalize_time(&self.start)?;
+        // a disabled field that holds no time keeps the saved one
+        let start = normalize_time(&self.start).unwrap_or_else(|| self.saved.start_time.clone());
         let stop = if self.use_stop {
-            Some(normalize_time(&self.stop)?)
+            normalize_time(&self.stop).or_else(|| self.saved.stop_time.clone())
         } else {
             None
         };
@@ -152,7 +162,7 @@ pub fn show(ctx: &egui::Context, form: &mut SchedulerForm) -> Shown<SchedulerAct
 fn time_input(ui: &mut egui::Ui, value: &mut String, width: f32, name: &str, enabled: bool) {
     let p = palette_of(ui);
     ui.add_enabled_ui(enabled, |ui| {
-        let response = input(ui, value, "HH:MM", width, name);
+        let response = input(ui, value, "", width, name);
         if enabled && normalize_time(value).is_none() {
             ui.painter().rect_stroke(
                 response.rect,

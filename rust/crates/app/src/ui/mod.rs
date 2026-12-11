@@ -134,6 +134,8 @@ enum Modal {
         reply: Option<Reply<Settings>>,
         /// Browse…'s folder picker, open.
         pick: Option<mpsc::Receiver<Option<PathBuf>>>,
+        /// The extension install, running.
+        install: Option<Reply<Result<PathBuf, String>>>,
     },
 }
 
@@ -416,6 +418,7 @@ impl MainWindow {
             form: Box::new(SettingsForm::new(&self.state.settings)),
             reply: None,
             pick: None,
+            install: None,
         });
     }
 
@@ -447,7 +450,16 @@ impl MainWindow {
                 }
                 answered
             }
-            Some(Modal::Settings { form, reply, pick }) => {
+            Some(Modal::Settings {
+                form,
+                reply,
+                pick,
+                install,
+            }) => {
+                if let Some(result) = install.as_mut().and_then(Reply::try_take) {
+                    *install = None;
+                    form.installed(result);
+                }
                 if let Some(rx) = pick {
                     let answer = match rx.try_recv() {
                         Ok(folder) => Some(folder),
@@ -513,7 +525,12 @@ impl MainWindow {
                 }
                 shown.close
             }
-            Some(Modal::Settings { form, reply, pick }) => {
+            Some(Modal::Settings {
+                form,
+                reply,
+                pick,
+                install,
+            }) => {
                 let shown = settings::show(ctx, form, &self.state.version);
                 let mut unchanged = false;
                 match shown.action {
@@ -530,6 +547,21 @@ impl MainWindow {
                         if let Some(dir) = form.start_pick() {
                             *pick = Some(pick_folder(ctx, dir));
                         }
+                    }
+                    Some(SettingsAction::Install) => {
+                        if form.start_install() {
+                            *install = Some(
+                                core.spawn(move |c| async move { c.install_extension().await }),
+                            );
+                        }
+                    }
+                    Some(SettingsAction::CopyAddress(address)) => {
+                        // the clipboard watcher must not offer TurboDL's own copy as a download
+                        core.note_own_clipboard_text(address);
+                        ctx.copy_text(address.to_string());
+                    }
+                    Some(SettingsAction::OpenReleases) => {
+                        drop(core.spawn(move |c| async move { c.open_releases_page().await }));
                     }
                     None => {}
                 }

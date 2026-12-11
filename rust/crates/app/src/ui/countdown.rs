@@ -47,7 +47,8 @@ pub fn show(ctx: &egui::Context, state: CountdownState) -> bool {
         .show(ctx, |ui| {
             ui.set_width(WIDTH);
             ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-            Frame::new()
+            let sentence = text(state);
+            let message = Frame::new()
                 .inner_margin(Margin::symmetric(16, 8))
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
@@ -85,6 +86,10 @@ pub fn show(ctx: &egui::Context, state: CountdownState) -> bool {
                         ui.add_space(15.0);
                     });
                 });
+            // `role="alertdialog" aria-label={text}`
+            message.response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::AlertDialog, true, sentence.clone())
+            });
             Frame::new()
                 .inner_margin(Margin {
                     left: 16,
