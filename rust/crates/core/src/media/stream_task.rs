@@ -241,7 +241,7 @@ impl StreamTask {
     ///
     /// The slot locks are held until the record is written: a track's (or the fallback's) final
     /// state is written under the same lock, so a snapshot taken before it can't land after it.
-    /// Lock order everywhere: delegate, sub, frag, then the inner task's, then the record.
+    /// Lock order everywhere: cancel, delegate, sub, frag, then the inner task's, then the record.
     fn refresh(&self) {
         {
             let delegate = lock(&self.delegate);
@@ -629,9 +629,13 @@ impl StreamTask {
 
 impl TaskHandle for StreamTask {
     fn record(&self) -> DownloadRecord {
-        if lock(&self.cancel).is_some() {
+        // Refreshed under the cancel lock: a run that ends meanwhile clears `cancel` before its
+        // slots, so this refresh never adds up tracks over the fallback's final numbers.
+        let running = lock(&self.cancel);
+        if running.is_some() {
             self.refresh();
         }
+        drop(running);
         lock(&self.record).clone()
     }
 
@@ -738,11 +742,13 @@ impl TaskHandle for StreamTask {
             if !completed {
                 self.refresh();
             }
+            // `cancel` first: from now on `record` refreshes nothing, so clearing the slots
+            // below can't let it overwrite the final numbers with an earlier start's tracks
+            *lock(&self.cancel) = None;
             self.set_stage(None);
             *lock(&self.sub) = None;
             *lock(&self.delegate) = None;
             *lock(&self.frag) = None;
-            *lock(&self.cancel) = None;
         })
     }
 }
