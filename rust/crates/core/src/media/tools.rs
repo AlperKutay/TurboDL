@@ -237,18 +237,21 @@ impl Inner {
             .parent()
             .expect("deno path has a parent")
             .to_path_buf();
-        tokio::fs::create_dir_all(&dest)
-            .await
-            .map_err(|e| e.to_string())?;
-        let archive = zip_path.clone();
-        tokio::task::spawn_blocking(move || extract_zip(&archive, &dest))
-            .await
-            .map_err(|e| e.to_string())??;
+        let mut staging = dest.as_os_str().to_owned();
+        staging.push(".staging");
+        let (archive, staging) = (zip_path.clone(), PathBuf::from(staging));
+        let binary = deno_path
+            .file_name()
+            .expect("deno path has a name")
+            .to_owned();
+        let installed = tokio::task::spawn_blocking(move || {
+            install_from_zip(&archive, &staging, &dest, &binary)
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
         let _ = tokio::fs::remove_file(&zip_path).await;
-        if deno_path.exists() {
-            make_executable(deno_path);
-        }
-        Ok(())
+        installed
     }
 
     /// Download to `<dest>.download`, then rename over `dest`.
@@ -289,13 +292,47 @@ async fn write_body(response: reqwest::Response, tmp: &Path) -> Result<(), Engin
 
 /// The `zip` crate stands in for TS's `unzip.ts` / bsdtar: one implementation on every OS, and it
 /// rejects entries that would escape `dest`.
-fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
+pub fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
+    const DAMAGED: &str = "The archive is damaged.";
     let file = std::fs::File::open(zip).map_err(|e| e.to_string())?;
-    let mut archive =
-        zip::ZipArchive::new(file).map_err(|_| "The archive is damaged.".to_string())?;
-    archive
-        .extract(dest)
-        .map_err(|_| "The archive is damaged.".to_string())
+    let mut archive = zip::ZipArchive::new(file).map_err(|_| DAMAGED.to_string())?;
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index_raw(index)
+            .map_err(|_| DAMAGED.to_string())?;
+        if entry.enclosed_name().is_none() {
+            return Err(format!(
+                "Unsafe path in the archive: {}",
+                String::from_utf8_lossy(entry.name_raw())
+            ));
+        }
+    }
+    archive.extract(dest).map_err(|_| DAMAGED.to_string())
+}
+
+/// Extract into `staging` and move it to `dest` only when it holds `binary`, so a truncated or
+/// corrupt archive never leaves a partial tool where `ensure` would trust it.
+fn install_from_zip(
+    zip: &Path,
+    staging: &Path,
+    dest: &Path,
+    binary: &std::ffi::OsStr,
+) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(staging);
+    std::fs::create_dir_all(staging).map_err(|e| e.to_string())?;
+    let result = extract_zip(zip, staging).and_then(|()| {
+        let tool = staging.join(binary);
+        if !tool.is_file() {
+            return Err("The archive does not contain the tool.".to_string());
+        }
+        make_executable(&tool);
+        let _ = std::fs::remove_dir_all(dest);
+        std::fs::rename(staging, dest).map_err(|e| e.to_string())
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(staging);
+    }
+    result
 }
 
 #[cfg(unix)]
@@ -326,6 +363,11 @@ async fn run_ytdlp_update(ytdlp: &Path) {
 /// copies found by walking up from it: Linux's `build/ffmpeg-linux/ffmpeg` (BtbN build, fetched by
 /// `scripts/fetch-ffmpeg-linux.mjs`), then `node_modules/ffmpeg-static/ffmpeg[.exe]`.
 pub fn ffmpeg_path(exe_dir: &Path) -> Option<PathBuf> {
+    ffmpeg_path_within(exe_dir, None)
+}
+
+/// `ffmpeg_path` whose walk up stops at `root` (inclusive) instead of the filesystem root.
+pub fn ffmpeg_path_within(exe_dir: &Path, root: Option<&Path>) -> Option<PathBuf> {
     let name = if cfg!(windows) {
         "ffmpeg.exe"
     } else {
@@ -335,20 +377,33 @@ pub fn ffmpeg_path(exe_dir: &Path) -> Option<PathBuf> {
     if bundled.is_file() {
         return Some(bundled);
     }
+    let mut levels = Vec::new();
     for dir in exe_dir.ancestors() {
-        let mut candidates = Vec::new();
-        if cfg!(target_os = "linux") {
-            candidates.push(dir.join("apps/desktop/build/ffmpeg-linux/ffmpeg"));
-            candidates.push(dir.join("build/ffmpeg-linux/ffmpeg"));
+        levels.push(dir);
+        if Some(dir) == root {
+            break;
         }
-        candidates.push(
-            dir.join("apps/desktop/node_modules/ffmpeg-static")
-                .join(name),
-        );
-        candidates.push(dir.join("node_modules/ffmpeg-static").join(name));
-        if let Some(found) = candidates.into_iter().find(|c| c.is_file()) {
+    }
+    // Linux: the BtbN build wins over ffmpeg-static at any level, as in the TS.
+    if cfg!(target_os = "linux") {
+        let fetched = levels.iter().flat_map(|dir| {
+            [
+                dir.join("apps/desktop/build/ffmpeg-linux/ffmpeg"),
+                dir.join("build/ffmpeg-linux/ffmpeg"),
+            ]
+        });
+        if let Some(found) = fetched.into_iter().find(|c| c.is_file()) {
             return Some(found);
         }
     }
-    None
+    levels
+        .iter()
+        .flat_map(|dir| {
+            [
+                dir.join("apps/desktop/node_modules/ffmpeg-static")
+                    .join(name),
+                dir.join("node_modules/ffmpeg-static").join(name),
+            ]
+        })
+        .find(|c| c.is_file())
 }

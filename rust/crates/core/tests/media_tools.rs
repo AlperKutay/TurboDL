@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use turbodl_core::engine::http::HttpClient;
 use turbodl_core::media::tools::{
-    ToolManager, ToolOptions, deno_asset_name, ffmpeg_path, ytdlp_asset_name,
+    ToolManager, ToolOptions, deno_asset_name, extract_zip, ffmpeg_path_within, ytdlp_asset_name,
 };
 use turbodl_testkit::{FileSpec, TestServer};
 
@@ -254,42 +254,158 @@ fn ffmpeg_next_to_the_executable_wins() {
             .join("apps/desktop/node_modules/ffmpeg-static")
             .join(exe_name()),
     );
-    assert_eq!(ffmpeg_path(&exe_dir), Some(exe_dir.join(exe_name())));
+    assert_eq!(
+        ffmpeg_path_within(&exe_dir, Some(dir.path())),
+        Some(exe_dir.join(exe_name()))
+    );
 }
 
 #[test]
 fn ffmpeg_dev_locations_are_found_by_walking_up() {
     let dir = tempfile::tempdir().unwrap();
-    let exe_dir = dir.path().join("rust/target/debug");
+    let root = dir.path();
+    let exe_dir = root.join("rust/target/debug");
     fs::create_dir_all(&exe_dir).unwrap();
-    assert_eq!(ffmpeg_path(&exe_dir), None);
+    assert_eq!(ffmpeg_path_within(&exe_dir, Some(root)), None);
 
-    let pnpm = dir
-        .path()
+    let hoisted = root.join("node_modules/ffmpeg-static").join(exe_name());
+    touch(&hoisted);
+    assert_eq!(ffmpeg_path_within(&exe_dir, Some(root)), Some(hoisted));
+
+    let pnpm = root
         .join("apps/desktop/node_modules/ffmpeg-static")
         .join(exe_name());
     touch(&pnpm);
-    assert_eq!(ffmpeg_path(&exe_dir), Some(pnpm));
-
-    let hoisted_dir = tempfile::tempdir().unwrap();
-    let hoisted_exe = hoisted_dir.path().join("a/b");
-    fs::create_dir_all(&hoisted_exe).unwrap();
-    let hoisted = hoisted_dir
-        .path()
-        .join("node_modules/ffmpeg-static")
-        .join(exe_name());
-    touch(&hoisted);
-    assert_eq!(ffmpeg_path(&hoisted_exe), Some(hoisted));
-
-    if cfg!(target_os = "linux") {
-        let linux = dir.path().join("apps/desktop/build/ffmpeg-linux/ffmpeg");
-        touch(&linux);
-        assert_eq!(ffmpeg_path(&exe_dir), Some(linux));
-    }
+    assert_eq!(ffmpeg_path_within(&exe_dir, Some(root)), Some(pnpm));
 }
 
 #[test]
-fn ffmpeg_missing_everywhere_is_none() {
+fn ffmpeg_walk_stops_at_the_given_root() {
     let dir = tempfile::tempdir().unwrap();
-    assert_eq!(ffmpeg_path(dir.path()), None);
+    let exe_dir = dir.path().join("a/b/c");
+    fs::create_dir_all(&exe_dir).unwrap();
+    touch(
+        &dir.path()
+            .join("node_modules/ffmpeg-static")
+            .join(exe_name()),
+    );
+    assert_eq!(
+        ffmpeg_path_within(&exe_dir, Some(&dir.path().join("a/b"))),
+        None
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ffmpeg_linux_build_beats_ffmpeg_static_at_any_level() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let exe_dir = root.join("a/b");
+    fs::create_dir_all(&exe_dir).unwrap();
+    touch(&exe_dir.join("node_modules/ffmpeg-static/ffmpeg"));
+    let linux = root.join("apps/desktop/build/ffmpeg-linux/ffmpeg");
+    touch(&linux);
+    assert_eq!(ffmpeg_path_within(&exe_dir, Some(root)), Some(linux));
+}
+
+/// A stored zip with two entries; the second one's data is corrupted after the first is written.
+fn corrupt_second_entry_zip() -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    writer.start_file("deno", options).unwrap();
+    writer.write_all(b"deno-binary").unwrap();
+    writer.start_file("zzz", options).unwrap();
+    writer.write_all(b"second-entry-data").unwrap();
+    let mut bytes = writer.finish().unwrap().into_inner();
+    let at = bytes
+        .windows(17)
+        .position(|w| w == b"second-entry-data")
+        .unwrap();
+    bytes[at] ^= 0xff;
+    bytes
+}
+
+#[tokio::test]
+async fn a_bad_deno_archive_leaves_no_partial_tool_and_is_retried() {
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("corrupt entry", corrupt_second_entry_zip()),
+        ("truncated", {
+            let zip = make_zip(&[("deno", &[7u8; 4096])]);
+            zip[..zip.len() / 2].to_vec()
+        }),
+    ];
+    for (label, bad) in cases {
+        let server = TestServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        server.set_file("/yt/yt-dlp_linux", FileSpec::new("y"));
+        server.set_file(
+            "/deno/deno-x86_64-unknown-linux-gnu.zip",
+            FileSpec::new(bad),
+        );
+        let tm = manager(dir.path(), options(&server, "linux", "x86_64"));
+        assert_eq!(tm.ensure().await.unwrap().deno, None, "{label}");
+        let tools = dir.path().join("tools");
+        assert!(!tm.deno_path().exists(), "{label}");
+        assert!(!tools.join("deno").exists(), "{label}");
+        assert!(!tools.join("deno.staging").exists(), "{label}");
+        assert!(
+            !tools.join("deno-x86_64-unknown-linux-gnu.zip").exists(),
+            "{label}"
+        );
+        // A second ensure still reports no Deno (and tries again) instead of trusting a partial file.
+        assert_eq!(tm.ensure().await.unwrap().deno, None, "{label}");
+        let zips = server
+            .requests()
+            .iter()
+            .filter(|r| r.path.ends_with(".zip"))
+            .count();
+        assert_eq!(zips, 2, "{label}");
+
+        // Once the server has a good archive, the retry installs it.
+        let good = make_zip(&[("deno", b"deno-binary")]);
+        server.set_file(
+            "/deno/deno-x86_64-unknown-linux-gnu.zip",
+            FileSpec::new(good),
+        );
+        assert_eq!(
+            tm.ensure().await.unwrap().deno.as_deref(),
+            Some(tm.deno_path().as_path()),
+            "{label}"
+        );
+        assert_eq!(fs::read(tm.deno_path()).unwrap(), b"deno-binary");
+    }
+}
+
+#[tokio::test]
+async fn a_zip_with_an_escaping_entry_installs_nothing_and_writes_nothing_outside() {
+    let server = TestServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    server.set_file("/yt/yt-dlp_linux", FileSpec::new("y"));
+    let zip = make_zip(&[("deno", b"deno-binary"), ("../evil", b"evil")]);
+    server.set_file(
+        "/deno/deno-x86_64-unknown-linux-gnu.zip",
+        FileSpec::new(zip.clone()),
+    );
+    let tm = manager(dir.path(), options(&server, "linux", "x86_64"));
+    assert_eq!(tm.ensure().await.unwrap().deno, None);
+    let tools = dir.path().join("tools");
+    let mut left: Vec<_> = fs::read_dir(&tools)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["yt-dlp"]);
+    assert!(!dir.path().join("evil").exists());
+
+    let archive = dir.path().join("evil.zip");
+    fs::write(&archive, zip).unwrap();
+    let out = dir.path().join("out");
+    fs::create_dir_all(&out).unwrap();
+    assert_eq!(
+        extract_zip(&archive, &out).unwrap_err(),
+        "Unsafe path in the archive: ../evil"
+    );
+    assert!(!dir.path().join("evil").exists());
+    assert!(!out.join("deno").exists());
 }
