@@ -379,11 +379,9 @@ async fn closes_the_page_when_the_search_is_dropped() {
             .await
             .is_err()
     );
-    // the drop guard closes it off the runtime's threads
-    for _ in 0..100 {
-        if page.record().closed {
-            break;
-        }
+    // the drop guard closes it on a blocking thread: real time, with room for a busy machine
+    let waited = std::time::Instant::now();
+    while !page.record().closed && waited.elapsed() < Duration::from_secs(10) {
         tokio::task::yield_now().await;
         std::thread::sleep(Duration::from_millis(1));
     }
