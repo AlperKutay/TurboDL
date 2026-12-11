@@ -291,3 +291,32 @@ fn a_changed_init_map_goes_in_front_of_the_next_segment() {
 fn an_invalid_base_url_is_an_error() {
     assert!(parse_hls("#EXTM3U\n#EXTINF:4,\na.ts\n", "not a url").is_err());
 }
+
+#[test]
+fn a_non_ascii_iv_is_ignored_instead_of_panicking() {
+    let m = media(
+        "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\",IV=a\u{e9}\n#EXTINF:4,\na.ts\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\",IV=\u{e9}\u{e9}\u{e9}\n#EXTINF:4,\nb.ts\n",
+        "https://cdn.example/x/index.m3u8",
+    );
+    assert_eq!(m.plan.fragments[0].key.as_ref().unwrap().iv, None);
+    assert_eq!(m.plan.fragments[1].key.as_ref().unwrap().iv, None);
+}
+
+#[test]
+fn an_unparsable_or_empty_byte_range_gives_no_range() {
+    let m = media(
+        "#EXTM3U\n#EXT-X-MAP:URI=\"i.mp4\",BYTERANGE=\"abc@0\"\n#EXT-X-BYTERANGE:\n#EXTINF:4,\na.ts\n#EXT-X-BYTERANGE:x\n#EXTINF:4,\nb.ts\n",
+        "https://cdn.example/x/index.m3u8",
+    );
+    assert_eq!(m.plan.init.as_ref().unwrap().range, None);
+    assert!(m.plan.fragments.iter().all(|f| f.range.is_none()));
+}
+
+#[test]
+fn huge_byte_ranges_do_not_overflow() {
+    let m = media(
+        "#EXTM3U\n#EXT-X-BYTERANGE:18446744073709551615@18446744073709551615\n#EXTINF:4,\na.ts\n",
+        "https://cdn.example/x/index.m3u8",
+    );
+    assert!(m.plan.fragments[0].range.is_some());
+}

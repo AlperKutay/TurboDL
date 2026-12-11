@@ -351,6 +351,8 @@ fn source_of(
 
 /// Parses an MPD. Text that is not XML gives an empty manifest; the error is an unusable address.
 pub fn parse_mpd(xml: &str, url: &str) -> Result<DashManifest, String> {
+    // fast-xml-parser tolerates a BOM and whitespace before the declaration; roxmltree does not.
+    let xml = xml.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace());
     let Ok(doc) = Document::parse(xml) else {
         return Ok(DashManifest::default());
     };

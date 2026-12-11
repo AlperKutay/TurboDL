@@ -113,23 +113,30 @@ fn to_u64(value: f64) -> u64 {
     }
 }
 
-fn parse_byte_range(text: &str) -> PendingRange {
+/// `None` when the length is empty or not a number.
+fn parse_byte_range(text: &str) -> Option<PendingRange> {
     let mut parts = text.split('@');
-    let length = to_u64(js_number(parts.next().unwrap_or("")));
+    let length = parts.next().unwrap_or("");
+    if length.trim().is_empty() || js_number(length).is_nan() {
+        return None;
+    }
     let offset = parts.next().map(|o| to_u64(js_number(o)));
-    PendingRange { length, offset }
+    Some(PendingRange {
+        length: to_u64(js_number(length)),
+        offset,
+    })
 }
 
 fn byte_range_of(start: u64, length: u64) -> ByteRange {
     ByteRange {
         start,
-        end: (start + length).saturating_sub(1),
+        end: start.saturating_add(length).saturating_sub(1),
     }
 }
 
 fn parse_iv(text: Option<&str>) -> Option<[u8; 16]> {
     let text = text.filter(|t| !t.is_empty())?;
-    let digits = if text.len() >= 2 && text[..2].eq_ignore_ascii_case("0x") {
+    let digits = if text.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("0x")) {
         &text[2..]
     } else {
         text
@@ -224,7 +231,7 @@ fn parse_media(lines: &[&str], url: &str) -> Result<HlsMedia, String> {
             let d = js_parse_float(tag_value(line));
             duration += if d.is_nan() { 0.0 } else { d };
         } else if line.starts_with("#EXT-X-BYTERANGE:") {
-            pending_range = Some(parse_byte_range(tag_value(line)));
+            pending_range = parse_byte_range(tag_value(line));
         } else if line.starts_with("#EXT-X-KEY:") {
             let a = parse_attributes(tag_value(line));
             let method = attr(&a, "METHOD").unwrap_or("NONE").to_uppercase();
@@ -250,8 +257,7 @@ fn parse_media(lines: &[&str], url: &str) -> Result<HlsMedia, String> {
             let map_url = resolve_url(uri, url)?;
             let byte_range = non_empty(&a, "BYTERANGE");
             let mut fragment = Fragment::new(map_url.clone(), 0);
-            if let Some(text) = byte_range {
-                let range = parse_byte_range(text);
+            if let Some(range) = byte_range.and_then(parse_byte_range) {
                 fragment.range = Some(byte_range_of(range.offset.unwrap_or(0), range.length));
             }
             let id = format!("{map_url}#{}", byte_range.unwrap_or(""));
@@ -273,7 +279,7 @@ fn parse_media(lines: &[&str], url: &str) -> Result<HlsMedia, String> {
                     .or_else(|| range_ends.get(&fragment_url).copied())
                     .unwrap_or(0);
                 fragment.range = Some(byte_range_of(start, range.length));
-                range_ends.insert(fragment_url, start + range.length);
+                range_ends.insert(fragment_url, start.saturating_add(range.length));
             }
             fragments.push(fragment);
             sequence += 1;

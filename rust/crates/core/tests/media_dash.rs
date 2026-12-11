@@ -232,6 +232,15 @@ fn text_that_is_not_xml_gives_an_empty_manifest() {
 }
 
 #[test]
+fn a_leading_newline_or_bom_before_the_declaration_is_tolerated() {
+    for prefix in ["\n\n  ", "\u{feff}", "\u{feff}\r\n"] {
+        let xml = format!("{prefix}{AKAMAI}");
+        let m = parse_mpd(&xml, URL_AKAMAI).unwrap();
+        assert_eq!(m.representations.len(), 5, "{prefix:?}");
+    }
+}
+
+#[test]
 fn a_dtd_with_an_external_entity_is_refused() {
     let xml = r#"<?xml version="1.0"?><!DOCTYPE MPD [<!ENTITY x SYSTEM "file:///etc/passwd">]><MPD type="static"><Period><AdaptationSet mimeType="video/mp4"><Representation id="&x;" bandwidth="1"/></AdaptationSet></Period></MPD>"#;
     let m = parse_mpd(xml, "https://x.example/a.mpd").unwrap();
