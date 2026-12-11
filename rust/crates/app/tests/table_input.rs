@@ -148,6 +148,7 @@ fn view(id: &str, status: DownloadStatus, created_at: i64) -> DownloadView {
             via_scheduler: false,
             created_at,
             completed_at: None,
+            extra: Default::default(),
         },
         speed: 0.0,
         eta: None,

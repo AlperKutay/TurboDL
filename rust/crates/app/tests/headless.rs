@@ -345,6 +345,7 @@ async fn video_records_run_on_the_video_engine_without_fetching_the_page() {
             via_scheduler: false,
             created_at: 1,
             completed_at: None,
+            extra: Default::default(),
         };
         if kind == DownloadKind::Ytdlp {
             record.ytdlp = Some(turbodl_core::model::YtdlpOptions {

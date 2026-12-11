@@ -253,6 +253,7 @@ impl State {
         record.headers = BTreeMap::new();
         record.ytdlp = record.ytdlp.as_ref().map(public_ytdlp);
         record.stream = None;
+        record.extra = serde_json::Map::new();
         DownloadView {
             record,
             speed: run.map_or(0.0, |r| r.task.speed()),
@@ -547,6 +548,7 @@ impl DownloadManager {
             via_scheduler: false,
             created_at: now_ms(),
             completed_at: None,
+            extra: serde_json::Map::new(),
         };
         st.records.push(record);
         st.dirty.insert(id.clone());

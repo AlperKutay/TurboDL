@@ -74,6 +74,7 @@ fn record(mode: &str, dir: &Path) -> DownloadRecord {
         via_scheduler: false,
         created_at: 1,
         completed_at: None,
+        extra: Default::default(),
     }
 }
 

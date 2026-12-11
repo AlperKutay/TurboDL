@@ -62,11 +62,69 @@ pub enum DownloadKind {
     Stream,
 }
 
+/// Byte counts in `state.json` are JS numbers: the Electron app may store a float (yt-dlp's
+/// `total_bytes_estimate`) or `null` (a `NaN`). They are read floored, a negative or missing value
+/// as 0 / unknown, and written back as integers.
+mod lenient {
+    use std::fmt;
+
+    use serde::Deserializer;
+    use serde::de::{self, Visitor};
+
+    struct Count;
+
+    impl<'de> Visitor<'de> for Count {
+        type Value = Option<u64>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a number or null")
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(u64::try_from(v).ok())
+        }
+
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            // `as` saturates a float too large for u64
+            Ok((v.is_finite() && v >= 0.0).then(|| v.floor() as u64))
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_any(Count)
+        }
+    }
+
+    /// A count; `null` or a negative value reads as 0.
+    pub fn count<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        Ok(d.deserialize_any(Count)?.unwrap_or(0))
+    }
+
+    /// A count that may be unknown (`null`).
+    pub fn opt_count<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+        d.deserialize_any(Count)
+    }
+}
+
 /// Byte range `[start, end]` (end inclusive); `received` counts bytes written from `start`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
+    #[serde(deserialize_with = "lenient::count")]
     pub start: u64,
+    #[serde(deserialize_with = "lenient::count")]
     pub end: u64,
+    #[serde(deserialize_with = "lenient::count")]
     pub received: u64,
 }
 
@@ -258,9 +316,12 @@ impl From<TrackRole> for String {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FragProgress {
+    #[serde(deserialize_with = "lenient::count")]
     pub count: u64,
     pub init_done: bool,
+    #[serde(deserialize_with = "lenient::count")]
     pub done: u64,
+    #[serde(deserialize_with = "lenient::count")]
     pub bytes: u64,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -336,7 +397,9 @@ pub struct DownloadRecord {
     pub filename: String,
     pub dir: String,
     pub category: Category,
+    #[serde(default, deserialize_with = "lenient::opt_count")]
     pub size: Option<u64>,
+    #[serde(deserialize_with = "lenient::count")]
     pub received: u64,
     pub status: DownloadStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -358,6 +421,9 @@ pub struct DownloadRecord {
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<i64>,
+    /// Fields a newer build wrote; kept so a load/save does not lose them.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

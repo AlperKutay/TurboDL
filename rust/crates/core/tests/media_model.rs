@@ -199,3 +199,61 @@ fn pending_media_round_trips() {
         "cookieJar": [cookie()], "useLogin": true
     }));
 }
+
+#[test]
+fn fractional_ytdlp_estimates_load_floored_and_save_as_integers() {
+    // yt-dlp's `total_bytes_estimate` is a float; the Electron app stores it as is
+    let input = record(json!({
+        "kind": "ytdlp", "size": 123456789.5, "received": 1000.25,
+        "ytdlp": {"formatSelector": "b", "audioOnly": false}
+    }));
+    let rec: DownloadRecord = serde_json::from_value(input).unwrap();
+    assert_eq!(rec.size, Some(123456789));
+    assert_eq!(rec.received, 1000);
+    let out = serde_json::to_value(&rec).unwrap();
+    assert_eq!(out["size"], json!(123456789));
+    assert_eq!(out["received"], json!(1000));
+}
+
+#[test]
+fn odd_numbers_in_records_are_read_leniently() {
+    let rec: DownloadRecord = serde_json::from_value(record(json!({
+        "size": -5, "received": null,
+        "segments": [{"start": 0.0, "end": 99.9, "received": 50.5}],
+        "stream": {"origin": {"type": "hls", "url": "u", "variant": null}, "output": "mp4",
+                   "tracks": [{"id": "1", "role": "av", "ext": "ts", "done": false,
+                               "frag": {"count": 10.0, "initDone": true, "done": 2.0, "bytes": 2048.75}},
+                              {"id": "2", "role": "audio", "ext": "m4a", "done": false,
+                               "file": record(json!({"size": 7.5, "received": 3.5}))}]}
+    })))
+    .unwrap();
+    assert_eq!(rec.size, None);
+    assert_eq!(rec.received, 0);
+    let seg = rec.segments[0];
+    assert_eq!((seg.start, seg.end, seg.received), (0, 99, 50));
+    let stream = rec.stream.unwrap();
+    let frag = stream.tracks[0].frag.as_ref().unwrap();
+    assert_eq!((frag.count, frag.done, frag.bytes), (10, 2, 2048));
+    let inner = stream.tracks[1].file.as_ref().unwrap();
+    assert_eq!((inner.size, inner.received), (Some(7), 3));
+    // a size that is missing altogether still reads as unknown
+    let mut bare = record(json!({}));
+    bare.as_object_mut().unwrap().remove("size");
+    let rec: DownloadRecord = serde_json::from_value(bare).unwrap();
+    assert_eq!(rec.size, None);
+}
+
+#[test]
+fn unknown_top_level_record_fields_round_trip() {
+    let input = record(json!({
+        "futureField": {"a": [1, 2]}, "maxConnections": 4,
+        "stream": {"origin": {"type": "hls", "url": "u", "variant": null}, "output": "mp4",
+                   "tracks": [{"id": "1", "role": "video", "ext": "mp4", "done": false,
+                               "file": record(json!({"id": "inner", "innerFuture": true}))}]}
+    }));
+    let rec: DownloadRecord = round_trip(input);
+    assert!(rec.extra.contains_key("futureField"));
+    assert!(rec.extra.contains_key("maxConnections"));
+    let inner = rec.stream.unwrap().tracks[0].file.clone().unwrap();
+    assert!(inner.extra.contains_key("innerFuture"));
+}

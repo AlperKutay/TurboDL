@@ -1322,6 +1322,7 @@ impl AppCore {
                 headers: Default::default(),
                 ytdlp: None,
                 stream: None,
+                extra: Default::default(),
                 ..record
             },
             speed: 0.0,

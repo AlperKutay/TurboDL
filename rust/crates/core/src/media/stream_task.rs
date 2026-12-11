@@ -387,6 +387,7 @@ impl StreamTask {
                     via_scheduler: false,
                     created_at: now_ms(),
                     completed_at: None,
+                    extra: Map::new(),
                 }));
             }
         }
