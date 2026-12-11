@@ -26,7 +26,7 @@ const LARGE: u64 = 1000;
 
 /// What a backup that can't start because another one runs answers.
 pub const BACKUP_RUNNING: &str = "A backup is already running.";
-const NOTHING_TO_CONTINUE: &str = "There is no backup to continue.";
+pub const NOTHING_TO_CONTINUE: &str = "There is no backup to continue.";
 
 /// Why a backup didn't start (`Unreadable`: a page TurboDL couldn't read, as a profile's tagged page may be).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

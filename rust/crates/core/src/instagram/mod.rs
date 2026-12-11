@@ -31,6 +31,7 @@ pub mod reading;
 pub mod reports;
 pub mod saved;
 pub mod saved_client;
+pub mod saved_service;
 pub mod session;
 pub mod signed_out;
 pub mod tagged;
