@@ -4421,6 +4421,7 @@ dependencies = [
  "cbc",
  "futures-util",
  "hyper-util",
+ "libc",
  "percent-encoding",
  "regex",
  "reqwest",
@@ -4433,6 +4434,7 @@ dependencies = [
  "tokio-util",
  "turbodl-testkit",
  "url",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
@@ -4444,9 +4446,14 @@ dependencies = [
  "bytes",
  "futures-util",
  "hyper-util",
+ "libc",
  "reqwest",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
+ "turbodl-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

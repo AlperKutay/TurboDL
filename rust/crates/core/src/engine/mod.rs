@@ -6,4 +6,4 @@ pub mod probe;
 pub mod segments;
 pub mod speed;
 pub mod task;
-mod worker;
+pub(crate) mod worker;

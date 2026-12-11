@@ -5,9 +5,12 @@ pub mod dash;
 pub mod hls;
 mod js;
 pub mod new_download;
+pub mod process;
 pub mod quality;
+pub mod resolve;
 pub mod tools;
 pub mod ytdlp;
+pub mod ytdlp_process;
 
 use url::Url;
 
