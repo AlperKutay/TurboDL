@@ -5,6 +5,8 @@ pub mod agent;
 pub mod backup;
 pub mod backups;
 pub mod collections_cache;
+pub mod driver;
+pub mod fake_page;
 pub mod fetch_media;
 pub mod files;
 pub mod folders;

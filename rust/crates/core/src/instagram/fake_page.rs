@@ -1,0 +1,355 @@
+//! A scripted stand-in for the hidden Instagram page and what opens it, for the readers' and services' tests (like
+//! the TS tests' `FakePage`/`FakeProfilePage`/`FakeTaggedPage`). Nothing here starts a browser.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
+
+use super::driver::{
+    Answer, CANCELLED, PageDriver, PageFactory, PagingMatcher, ProfileDriver, TaggedDriver,
+};
+use super::js_json::stringify;
+use super::json::Json;
+use super::saved::SavedError;
+use crate::model::BrowserCookie;
+
+/// What the fake page does.
+#[derive(Clone, Default)]
+pub struct FakeScript {
+    /// The documents of each look in turn; the last stays.
+    pub steps: Vec<Vec<String>>,
+    /// The address it lands on; the first loaded address when unset.
+    pub lands_on: Option<String>,
+    /// What `load` fails with.
+    pub load_error: Option<String>,
+    /// The answers to `resend` in turn; the last stays (`Ok(None)` when empty).
+    pub resends: Vec<Result<Option<Answer>, SavedError>>,
+    /// The answers to `signed_out_query` in turn; the last stays (`Ok(None)` when empty).
+    pub queries: Vec<Result<Option<Answer>, String>>,
+    /// What `usertags_answers` gives while collecting.
+    pub usertags: Vec<String>,
+}
+
+impl FakeScript {
+    /// A page whose documents are always `documents`.
+    pub fn documents(documents: Vec<String>) -> Self {
+        Self {
+            steps: vec![documents],
+            ..Self::default()
+        }
+    }
+}
+
+/// What was asked of the fake page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FakeRecord {
+    pub loads: Vec<String>,
+    pub looks: usize,
+    pub scrolls: usize,
+    /// The cursors `resend` was called with.
+    pub cursors: Vec<String>,
+    /// The signed-out queries: name and variables as JSON text.
+    pub queries: Vec<(String, String)>,
+    pub rescans: usize,
+    pub stopped: bool,
+    pub closed: bool,
+}
+
+struct State {
+    script: FakeScript,
+    resends: VecDeque<Result<Option<Answer>, SavedError>>,
+    queries: VecDeque<Result<Option<Answer>, String>>,
+    record: FakeRecord,
+}
+
+/// In turn; the last stays.
+fn next<T: Clone>(queue: &mut VecDeque<T>) -> Option<T> {
+    if queue.len() > 1 {
+        queue.pop_front()
+    } else {
+        queue.front().cloned()
+    }
+}
+
+/// The fake page. Clones share it: a test keeps one and hands another to the code under test.
+#[derive(Clone)]
+pub struct FakePage {
+    state: Arc<Mutex<State>>,
+}
+
+impl FakePage {
+    pub fn new(script: FakeScript) -> Self {
+        let resends = script.resends.iter().cloned().collect();
+        let queries = script.queries.iter().cloned().collect();
+        Self {
+            state: Arc::new(Mutex::new(State {
+                script,
+                resends,
+                queries,
+                record: FakeRecord::default(),
+            })),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What was asked of it so far.
+    pub fn record(&self) -> FakeRecord {
+        self.state().record.clone()
+    }
+}
+
+#[async_trait]
+impl PageDriver for FakePage {
+    async fn load(&self, url: &str) -> Result<(), String> {
+        let mut s = self.state();
+        s.record.loads.push(url.to_string());
+        match &s.script.load_error {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    async fn documents(&self) -> Vec<String> {
+        let mut s = self.state();
+        let look = s.record.looks;
+        s.record.looks += 1;
+        let steps = &s.script.steps;
+        steps
+            .get(look.min(steps.len().saturating_sub(1)))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn final_url(&self) -> String {
+        let s = self.state();
+        if s.record.closed {
+            return "about:blank".into();
+        }
+        s.script
+            .lands_on
+            .clone()
+            .or_else(|| s.record.loads.first().cloned())
+            .unwrap_or_else(|| "about:blank".into())
+    }
+
+    async fn scroll_to_end(&self) {
+        self.state().record.scrolls += 1;
+    }
+
+    fn close(&self) {
+        self.state().record.closed = true;
+    }
+}
+
+#[async_trait]
+impl TaggedDriver for FakePage {
+    async fn resend(&self, cursor: &str) -> Result<Option<Answer>, SavedError> {
+        let mut s = self.state();
+        s.record.cursors.push(cursor.to_string());
+        next(&mut s.resends).unwrap_or(Ok(None))
+    }
+
+    fn stop_collecting(&self) {
+        self.state().record.stopped = true;
+    }
+
+    fn usertags_answers(&self) -> Vec<String> {
+        let s = self.state();
+        if s.record.stopped {
+            Vec::new()
+        } else {
+            s.script.usertags.clone()
+        }
+    }
+}
+
+#[async_trait]
+impl ProfileDriver for FakePage {
+    async fn signed_out_query(
+        &self,
+        name: &str,
+        variables: &Json,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Option<Answer>, String> {
+        let mut s = self.state();
+        s.record
+            .queries
+            .push((name.to_string(), stringify(variables)));
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(CANCELLED.into());
+        }
+        next(&mut s.queries).unwrap_or(Ok(None))
+    }
+
+    async fn rescan_scripts(&self) {
+        self.state().record.rescans += 1;
+    }
+}
+
+/// One page the fake factory opened.
+#[derive(Clone)]
+pub struct FakeOpen {
+    pub cookies: Vec<BrowserCookie>,
+    pub paging: PagingMatcher,
+    pub page: FakePage,
+}
+
+/// Hands out the pages it was given in turn, then pages with an empty script; keeps what each was opened with.
+#[derive(Clone, Default)]
+pub struct FakePages {
+    pages: Arc<Mutex<(VecDeque<FakePage>, Vec<FakeOpen>)>>,
+}
+
+impl FakePages {
+    pub fn new(pages: impl IntoIterator<Item = FakePage>) -> Self {
+        Self {
+            pages: Arc::new(Mutex::new((pages.into_iter().collect(), Vec::new()))),
+        }
+    }
+
+    /// The pages opened so far, in order.
+    pub fn opened(&self) -> Vec<FakeOpen> {
+        self.pages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .clone()
+    }
+}
+
+impl PageFactory for FakePages {
+    fn open(&self, cookies: &[BrowserCookie], paging: PagingMatcher) -> Box<dyn ProfileDriver> {
+        let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
+        let page = pages
+            .0
+            .pop_front()
+            .unwrap_or_else(|| FakePage::new(FakeScript::default()));
+        pages.1.push(FakeOpen {
+            cookies: cookies.to_vec(),
+            paging,
+            page: page.clone(),
+        });
+        Box::new(page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::instagram::js_json::{object, string};
+    use crate::instagram::posts_request::posts_request;
+    use crate::instagram::saved::SavedErrorKind;
+
+    fn answer(text: &str) -> Answer {
+        Answer {
+            status: 200,
+            text: text.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn looks_step_through_the_documents_and_the_last_stays() {
+        let page = FakePage::new(FakeScript {
+            steps: vec![vec!["a".into()], vec!["a".into(), "b".into()]],
+            ..FakeScript::default()
+        });
+        assert_eq!(page.documents().await, ["a"]);
+        assert_eq!(page.documents().await, ["a", "b"]);
+        assert_eq!(page.documents().await, ["a", "b"]);
+        assert_eq!(page.record().looks, 3);
+    }
+
+    #[tokio::test]
+    async fn lands_on_the_first_load_unless_told_and_closing_blanks_it() {
+        let page = FakePage::new(FakeScript::default());
+        assert_eq!(page.final_url(), "about:blank");
+        page.load("https://www.instagram.com/a/").await.unwrap();
+        assert_eq!(page.final_url(), "https://www.instagram.com/a/");
+        let landed = FakePage::new(FakeScript {
+            lands_on: Some("https://www.instagram.com/accounts/login/".into()),
+            ..FakeScript::default()
+        });
+        landed.load("https://www.instagram.com/a/").await.unwrap();
+        assert_eq!(
+            landed.final_url(),
+            "https://www.instagram.com/accounts/login/"
+        );
+        landed.close();
+        assert_eq!(landed.final_url(), "about:blank");
+        assert!(landed.record().closed);
+    }
+
+    #[tokio::test]
+    async fn resends_and_queries_answer_in_turn_and_the_last_stays() {
+        let page = FakePage::new(FakeScript {
+            resends: vec![
+                Ok(Some(answer("1"))),
+                Err(SavedError::new(SavedErrorKind::BadAnswer)),
+            ],
+            queries: vec![Ok(Some(answer("q")))],
+            ..FakeScript::default()
+        });
+        assert_eq!(page.resend("c1").await, Ok(Some(answer("1"))));
+        assert!(page.resend("c2").await.is_err());
+        assert!(page.resend("c3").await.is_err());
+        assert_eq!(page.record().cursors, ["c1", "c2", "c3"]);
+        let variables = object([("after", string("x"))]);
+        assert_eq!(
+            page.signed_out_query("Q", &variables, None).await,
+            Ok(Some(answer("q")))
+        );
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert_eq!(
+            page.signed_out_query("Q", &variables, Some(&cancel)).await,
+            Err(CANCELLED.to_string())
+        );
+        assert_eq!(
+            page.record().queries[0],
+            ("Q".into(), r#"{"after":"x"}"#.into())
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_forgets_the_usertags_answers() {
+        let page = FakePage::new(FakeScript {
+            usertags: vec!["{\"items\":[]}".into()],
+            ..FakeScript::default()
+        });
+        assert_eq!(page.usertags_answers().len(), 1);
+        page.stop_collecting();
+        assert!(page.usertags_answers().is_empty());
+        assert!(page.record().stopped);
+    }
+
+    #[tokio::test]
+    async fn the_factory_hands_out_its_pages_in_turn_and_keeps_what_they_were_opened_with() {
+        let first = FakePage::new(FakeScript::documents(vec!["one".into()]));
+        let pages = FakePages::new([first.clone()]);
+        let cookie = BrowserCookie {
+            domain: ".instagram.com".into(),
+            host_only: false,
+            path: "/".into(),
+            secure: true,
+            expires: 0.0,
+            name: "sessionid".into(),
+            value: "s".into(),
+            http_only: Some(true),
+            same_site: None,
+        };
+        let a = pages.open(std::slice::from_ref(&cookie), posts_request);
+        let b = pages.open(&[], posts_request);
+        assert_eq!(a.documents().await, ["one"]);
+        assert!(b.documents().await.is_empty());
+        let opened = pages.opened();
+        assert_eq!(opened.len(), 2);
+        assert_eq!(opened[0].cookies, [cookie]);
+        assert!(opened[1].cookies.is_empty());
+        assert_eq!(first.record().looks, 1);
+    }
+}
