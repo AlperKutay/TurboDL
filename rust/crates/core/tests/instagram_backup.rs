@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -16,6 +16,7 @@ use futures_util::FutureExt;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use turbodl_core::disk::free_space;
 use turbodl_core::engine::http::Headers;
 use turbodl_core::instagram::backup::{
     BackupDeps, BackupKind, BackupRun, BackupState, BackupTarget, BackupView, Ledgers, MediaFetch,
@@ -378,6 +379,8 @@ struct Setup {
     panics: Option<usize>,
     /// Tokio's clock instead of the recording one: the gaps take their time (tests pause it).
     real_clock: bool,
+    /// `on_change` panics after taking each view.
+    panicking_views: bool,
 }
 
 impl Default for Setup {
@@ -401,6 +404,7 @@ impl Default for Setup {
             end_note: None,
             panics: None,
             real_clock: false,
+            panicking_views: false,
         }
     }
 }
@@ -552,7 +556,13 @@ fn setup(root: &Path, o: Setup) -> Rig {
         deps,
         Arc::new({
             let views = views.clone();
-            move |view: &BackupView| views.lock().unwrap().push(view.clone())
+            let panicking = o.panicking_views;
+            move |view: &BackupView| {
+                views.lock().unwrap().push(view.clone());
+                if panicking {
+                    panic!("A screen's own trouble.");
+                }
+            }
         }),
     );
     Rig {
@@ -2294,6 +2304,8 @@ async fn counts_what_is_left_from_instagrams_count_never_below_nothing() {
 struct Slot {
     backups: Backups,
     shown: Arc<Mutex<Vec<BackupView>>>,
+    /// The screens panic after taking each view.
+    screens_panic: Arc<AtomicBool>,
     held: Arc<Mutex<bool>>,
     fetched: Arc<Mutex<Vec<String>>>,
     cleaned: Arc<Mutex<Vec<String>>>,
@@ -2304,6 +2316,7 @@ struct Slot {
 
 fn slot(root: &Path, hang: Option<String>, cleanup: u64) -> Slot {
     let shown = Arc::new(Mutex::new(vec![]));
+    let screens_panic = Arc::new(AtomicBool::new(false));
     let held = Arc::new(Mutex::new(false));
     let fetched = Arc::new(Mutex::new(vec![]));
     let cleaned = Arc::new(Mutex::new(vec![]));
@@ -2329,12 +2342,19 @@ fn slot(root: &Path, hang: Option<String>, cleanup: u64) -> Slot {
         }),
         on_backup: Arc::new({
             let shown = shown.clone();
-            move |view: &BackupView| shown.lock().unwrap().push(view.clone())
+            let screens_panic = screens_panic.clone();
+            move |view: &BackupView| {
+                shown.lock().unwrap().push(view.clone());
+                if screens_panic.load(Ordering::SeqCst) {
+                    panic!("A screen's own trouble.");
+                }
+            }
         }),
     });
     Slot {
         backups,
         shown,
+        screens_panic,
         held,
         fetched,
         cleaned,
@@ -2657,4 +2677,147 @@ fn a_plan_and_a_start_answer_in_the_shapes_the_screens_read() {
     let back: StartResult =
         serde_json::from_str(r#"{"ok":false,"error":"e","reason":"empty"}"#).unwrap();
     assert_eq!(back, StartResult::refused("e", StartReason::Empty));
+}
+
+// ---- what the screens and sources may get wrong ----
+
+#[tokio::test]
+async fn a_run_whose_views_panic_still_runs_to_its_end_and_starts_again() {
+    let root = temp();
+    let s = setup(
+        root.path(),
+        Setup {
+            panicking_views: true,
+            ..Setup::default()
+        },
+    );
+    s.run.start().await;
+    assert_counts(&s.run.view(), BackupState::Finished, 3, 0);
+    assert!(!s.run.is_running());
+    assert_eq!(s.views().last().unwrap().state, BackupState::Finished);
+    s.run.start().await;
+    assert_eq!(s.run.view().state, BackupState::Finished);
+}
+
+#[tokio::test]
+async fn a_slot_whose_screens_panic_still_ends_its_backup_and_starts_the_next() {
+    let root = temp();
+    let s = slot(root.path(), None, 0);
+    s.screens_panic.store(true, Ordering::SeqCst);
+    let watching = Arc::new(Watching::default());
+    let _watch = s.backups.watch(watching.clone());
+    assert_eq!(s.start("102").await, StartResult::Ok);
+    assert_counts(&s.ended().await, BackupState::Finished, 3, 0);
+    assert!(!s.backups.is_running());
+    // the watchers still got every view
+    assert_eq!(*watching.views.lock().unwrap(), *s.shown.lock().unwrap());
+    assert_eq!(s.start("103").await, StartResult::Ok);
+    assert_counts(&s.ended().await, BackupState::Finished, 3, 0);
+    assert_eq!(s.backups.target().unwrap().id, "103");
+}
+
+#[tokio::test]
+async fn hands_views_over_in_order_when_the_screens_stop_the_backup_from_a_view() {
+    let root = temp();
+    let shown = Arc::new(Mutex::new(Vec::<BackupView>::new()));
+    let slot_of: Arc<OnceLock<Backups>> = Arc::new(OnceLock::new());
+    let backups = Backups::new(BackupsDeps {
+        ledgers: Arc::new(ledgers_in(root.path())),
+        fetch: Arc::new(FakeFetch {
+            fetched: Arc::default(),
+            failing: vec![],
+            hang: None,
+            hung: AtomicBool::new(false),
+            cleanup: 0,
+            cleaned: Arc::default(),
+            hanging: Arc::default(),
+            log: Arc::default(),
+        }),
+        clock: Arc::new(RecordingClock::default()),
+        headers: Arc::new(Headers::new),
+        held: Arc::new(|| false),
+        on_backup: Arc::new({
+            let shown = shown.clone();
+            let slot_of = slot_of.clone();
+            move |view: &BackupView| {
+                shown.lock().unwrap().push(view.clone());
+                // the screen stops the backup the moment it shows running (a report from inside a report)
+                if view.state == BackupState::Running {
+                    drop(slot_of.get().unwrap().stop());
+                }
+            }
+        }),
+    });
+    slot_of.set(backups.clone()).ok().unwrap();
+    let target = BackupTarget {
+        count: Some(3),
+        ..BackupTarget::new(
+            "102",
+            BackupKind::Collection,
+            "Trips",
+            root.path().join("Trips"),
+        )
+    };
+    let pages: Arc<dyn PageSource> = Arc::new(FakePages {
+        pages: pages(),
+        push_back: None,
+        broken: None,
+        panics: None,
+        asked: Arc::default(),
+        asked_at: Arc::default(),
+        log: Arc::default(),
+    });
+    assert_eq!(
+        backups.start(target, pages, nothing_again(), None).await,
+        StartResult::Ok
+    );
+    backups.settled().await;
+    let shown = shown.lock().unwrap().clone();
+    let states: Vec<_> = shown.iter().map(|v| v.state).collect();
+    assert_eq!(states[0], BackupState::Running);
+    assert!(
+        states[1..].iter().all(|s| *s == BackupState::Stopped),
+        "{states:?}"
+    );
+    assert_eq!(shown.last().unwrap(), &backups.view().unwrap());
+    assert!(!backups.is_running());
+}
+
+#[derive(Debug)]
+struct Wrapped(SavedError);
+
+impl std::fmt::Display for Wrapped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The page source failed.")
+    }
+}
+
+impl Error for Wrapped {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+#[test]
+fn knows_instagram_pushing_back_in_a_sources_error_itself_or_wrapped() {
+    use turbodl_core::instagram::backup::push_back;
+    let bare: BoxError = Box::new(SavedError::new(SavedErrorKind::SignedOut));
+    assert_eq!(push_back(bare.as_ref()), Some(SavedErrorKind::SignedOut));
+    let wrapped: BoxError = Box::new(Wrapped(SavedError::new(SavedErrorKind::RateLimited)));
+    assert_eq!(
+        push_back(wrapped.as_ref()),
+        Some(SavedErrorKind::RateLimited)
+    );
+    // an HTTP error or an unreadable answer fails the run instead
+    let http: BoxError = Box::new(Wrapped(SavedError::new(SavedErrorKind::Http)));
+    assert_eq!(push_back(http.as_ref()), None);
+    let other: BoxError = "boom".into();
+    assert_eq!(push_back(other.as_ref()), None);
+}
+
+#[test]
+fn finds_free_space_for_a_folder_still_to_come_relative_or_not() {
+    let root = temp();
+    assert!(free_space(&root.path().join("not").join("yet")).is_some());
+    assert!(free_space(Path::new("turbodl-no-such-folder").join("deeper").as_path()).is_some());
 }

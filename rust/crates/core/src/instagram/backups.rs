@@ -282,7 +282,8 @@ impl Backups {
             if let Some(shared) = weak.upgrade()
                 && shared.is_current(number)
             {
-                (shared.deps.on_backup)(view);
+                // the screens' trouble keeps neither the watchers nor the run from going on
+                let _ = catch_unwind(AssertUnwindSafe(|| (shared.deps.on_backup)(view)));
                 shared.tell(|watcher| watcher.view(view));
             }
         });

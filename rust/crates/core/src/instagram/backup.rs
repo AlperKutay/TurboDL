@@ -2,12 +2,13 @@
 //! one, recorded in its ledger so a stopped run continues and a later run only saves what is new (or of a kind
 //! earlier runs left out). Paced so it never looks like a burst; stops at Instagram's first push-back.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::error::Error;
 use std::future::Future;
 use std::io;
-use std::panic::AssertUnwindSafe;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
@@ -39,8 +40,27 @@ const PROGRESS_EVERY: u64 = 100;
 /// The error of a run that panicked (the TS `describeError` fallback).
 const PANIC_ERROR: &str = "Unknown error.";
 
-/// What a page source, a post reader or a fetch fails with: a `SavedError` when Instagram pushes back.
+/// What a page source, a post reader or a fetch fails with. Instagram pushing back is a [`SavedError`] (kind
+/// `SignedOut` or `RateLimited`): boxed as it is, or anywhere in the error's `source()` chain when a source wraps it;
+/// [`push_back`] finds it either way. Any other error fails the run with its text.
 pub type SourceError = Box<dyn Error + Send + Sync>;
+
+/// The push-back a source's error carries (signed out, slow down), itself or in its `source()` chain.
+pub fn push_back(err: &(dyn Error + 'static)) -> Option<SavedErrorKind> {
+    let mut at: Option<&(dyn Error + 'static)> = Some(err);
+    while let Some(err) = at {
+        if let Some(saved) = err.downcast_ref::<SavedError>()
+            && matches!(
+                saved.kind,
+                SavedErrorKind::SignedOut | SavedErrorKind::RateLimited
+            )
+        {
+            return Some(saved.kind);
+        }
+        at = err.source();
+    }
+    None
+}
 
 /// What is backed up: one of the account's collections, a profile's posts, its highlights, or the posts it is
 /// tagged in.
@@ -269,6 +289,19 @@ pub struct BackupRun {
     inner: Mutex<Inner>,
     /// `true` while no run goes on (a stopped one that still drops its item in flight included).
     idle: watch::Sender<bool>,
+    /// Views waiting for `on_change`, in the order they were taken; one thread at a time hands them over.
+    pending: Mutex<VecDeque<BackupView>>,
+    delivering: AtomicBool,
+}
+
+/// Ends a drive however it ends (a panic while reporting included): the run is no longer going, and is settled.
+struct Settle<'a>(&'a BackupRun);
+
+impl Drop for Settle<'_> {
+    fn drop(&mut self) {
+        self.0.lock().stopper = None;
+        self.0.idle.send_replace(true);
+    }
 }
 
 impl BackupRun {
@@ -279,6 +312,8 @@ impl BackupRun {
             on_change,
             inner: Mutex::new(Inner::default()),
             idle: watch::Sender::new(true),
+            pending: Mutex::new(VecDeque::new()),
+            delivering: AtomicBool::new(false),
         })
     }
 
@@ -361,6 +396,7 @@ impl BackupRun {
 
     /// The run a [`claim`](Self::claim) took, to its end; reports that end and settles.
     pub(crate) async fn drive(self: Arc<Self>, token: CancellationToken) {
+        let _settle = Settle(&self);
         let outcome = AssertUnwindSafe(self.run(&token)).catch_unwind().await;
         let error = match outcome {
             Ok(Ok(())) => None,
@@ -380,11 +416,18 @@ impl BackupRun {
             inner.progress = 0.0;
         }
         self.report();
-        self.idle.send_replace(true);
+        // the end's view is handed over before the run counts as settled, even when another thread hands it over
+        while self.delivering.load(Ordering::SeqCst) || !self.pending().is_empty() {
+            tokio::task::yield_now().await;
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn pending(&self) -> MutexGuard<'_, VecDeque<BackupView>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn view_of(&self, inner: &Inner) -> BackupView {
@@ -412,13 +455,33 @@ impl BackupRun {
         }
     }
 
+    /// Hands the run's view to `on_change`. Views go over in the order they were taken, whichever thread reports
+    /// (a stop from the caller's, the run from its own), one at a time; a report made while another thread (or
+    /// `on_change` itself) is handing views over is handed over by it. A panicking `on_change` is its own trouble:
+    /// the run goes on.
     fn report(&self) {
-        let view = {
+        {
             let mut inner = self.lock();
             inner.last_report = self.deps.clock.now();
-            self.view_of(&inner)
-        };
-        (self.on_change)(&view);
+            let view = self.view_of(&inner);
+            self.pending().push_back(view);
+        }
+        loop {
+            if self.delivering.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            loop {
+                let Some(view) = self.pending().pop_front() else {
+                    break;
+                };
+                let _ = catch_unwind(AssertUnwindSafe(|| (self.on_change)(&view)));
+            }
+            self.delivering.store(false, Ordering::SeqCst);
+            // a view queued between the last look and letting go would otherwise wait for the next report
+            if self.pending().is_empty() {
+                return;
+            }
+        }
     }
 
     fn random(&self) -> f64 {
@@ -640,7 +703,7 @@ impl BackupRun {
 
     /// Instagram pushing back ends the run in its state (signed out, slow down); anything else fails it.
     fn pushed_back(&self, err: SourceError) -> Result<(), String> {
-        let state = match err.downcast_ref::<SavedError>().map(|e| e.kind) {
+        let state = match push_back(err.as_ref()) {
             Some(SavedErrorKind::SignedOut) => BackupState::SignedOut,
             Some(SavedErrorKind::RateLimited) => BackupState::RateLimited,
             _ => return Err(err.to_string()),

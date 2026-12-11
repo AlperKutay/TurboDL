@@ -2,14 +2,15 @@
 
 use std::path::Path;
 
-/// Bytes free for this user on the drive of `dir`, or of its nearest folder that exists; `None` when the system
-/// can't say.
+/// Bytes free for this user on the drive of `dir`, or of its nearest folder that exists (a relative path ends at
+/// the working folder, as Node's `path.dirname` does); `None` when the system can't say.
 pub fn free_space(dir: &Path) -> Option<u64> {
     let mut at = dir;
     while !at.exists() {
         match at.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => at = parent,
-            _ => break,
+            Some(parent) if parent.as_os_str().is_empty() => at = Path::new("."),
+            Some(parent) => at = parent,
+            None => break,
         }
     }
     available(at)
@@ -46,7 +47,7 @@ fn available(at: &Path) -> Option<u64> {
         return None;
     }
     #[allow(clippy::unnecessary_cast)]
-    Some(stats.f_bavail as u64 * stats.f_frsize as u64)
+    Some((stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64))
 }
 
 #[cfg(not(any(windows, unix)))]
