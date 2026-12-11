@@ -515,11 +515,9 @@ impl AppCore {
             Arc::downgrade(&core),
             manager_events,
         )));
-        // TS `init` starts it always and its ticks skip while it is off; here it runs only
-        // while it is on (`update_settings` turns it on and off)
-        if lock(&core.settings).scheduler.enabled {
-            core.scheduler.start_every(core.scheduler_interval);
-        }
+        // TS `init`: once, until the quit; its ticks read the settings as they are (and skip
+        // while it is off), so a settings change never restarts it
+        core.scheduler.start_every(core.scheduler_interval);
         // TS `init`: in the background, and called off when the app quits
         *lock(&core.tool_update) = Some({
             let tools = core.tools.clone();
@@ -828,9 +826,6 @@ impl AppCore {
         }
         if previous.launch_at_login != next.launch_at_login {
             self.apply_launch_at_login(next.launch_at_login).await;
-        }
-        if previous.scheduler != next.scheduler {
-            self.restart_scheduler(next.scheduler.enabled);
         }
         self.manager.poke();
         self.emit(CoreEvent::Settings(next.clone()));
@@ -1182,16 +1177,6 @@ impl AppCore {
         self.quit_request.clone().cancelled_owned()
     }
 
-    /// Starts the scheduler again with its new settings, or stops it when it is off. Never once
-    /// the quit began.
-    fn restart_scheduler(&self, enabled: bool) {
-        if enabled && !self.quitting.is_cancelled() {
-            self.scheduler.start_every(self.scheduler_interval);
-        } else {
-            self.scheduler.stop();
-        }
-    }
-
     /// The after-all action, once its countdown ended: sleep and shutdown go to the power runner,
     /// quit to [`AppCore::quit_request`].
     fn run_after_all(&self, action: AfterAllAction) {
@@ -1320,8 +1305,6 @@ impl AppCore {
         let _no_more_changes = tokio::time::timeout_at(deadline, self.updating.lock())
             .await
             .ok();
-        // a settings change may have turned it on again meanwhile
-        self.scheduler.stop();
         let state = self.manager.shutdown().await;
         let settings = self.settings_file.flush();
         // a free lock is taken even past the deadline (the lock is polled first); a rebind

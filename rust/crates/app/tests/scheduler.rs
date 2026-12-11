@@ -33,6 +33,11 @@ struct Fixture {
 /// A core whose scheduler reads `now` (01:59 to begin with), checks it every 30 ms and counts
 /// down `countdown` seconds; settings.json holds `scheduler`.
 async fn start(scheduler: Value, countdown: u32) -> Fixture {
+    start_every(scheduler, countdown, Duration::from_millis(30)).await
+}
+
+/// [`start`] with the scheduler checking its clock every `interval`.
+async fn start_every(scheduler: Value, countdown: u32, interval: Duration) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("user");
     std::fs::create_dir_all(&data).unwrap();
@@ -57,7 +62,7 @@ async fn start(scheduler: Value, countdown: u32) -> Fixture {
                 let now = now.clone();
                 Arc::new(move || *now.lock().unwrap())
             }),
-            scheduler_interval: Duration::from_millis(30),
+            scheduler_interval: interval,
             countdown_seconds: Some(countdown),
             ..StartOptions::default()
         },
@@ -357,4 +362,47 @@ impl Fixture {
             .find(|id| !before.contains(id))
             .unwrap()
     }
+}
+
+/// TS reads the scheduler settings live and never restarts the scheduler: saving them while the
+/// countdown runs leaves it running.
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_scheduler_settings_leaves_a_running_countdown() {
+    let mut f = start(enabled("shutdown"), 60).await;
+    f.run_cycle().await;
+    assert!(f.countdown().await.is_some());
+    f.core
+        .update_settings(json!({ "scheduler": { "startTime": "03:00", "stopTime": "06:00" } }))
+        .await;
+    // it goes on counting
+    let next = f
+        .event(|e| match e {
+            CoreEvent::Countdown(state) => Some(state),
+            _ => None,
+        })
+        .await;
+    assert!(
+        next.is_some_and(|s| s.seconds_left < 60),
+        "cancelled: {next:?}"
+    );
+    assert!(f.core.snapshot().countdown.is_some());
+    f.core.shutdown().await.unwrap();
+    assert!(f.power.actions().is_empty());
+}
+
+/// A start time that passed just before a save is still seen at the next tick (the save doesn't
+/// move the scheduler's last check to now).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_time_just_before_a_save_still_fires() {
+    let mut f = start_every(enabled("none"), 1, Duration::from_millis(600)).await;
+    let id = f.add_later().await;
+    f.set_clock(at(1, 59, 58));
+    // a tick at 01:59:58
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    f.set_clock(at(2, 0, 1));
+    f.core
+        .update_settings(json!({ "scheduler": { "afterAll": "quit" } }))
+        .await;
+    wait_until(|| f.status(&id) != Some(DownloadStatus::Scheduled)).await;
+    f.core.shutdown().await.unwrap();
 }
