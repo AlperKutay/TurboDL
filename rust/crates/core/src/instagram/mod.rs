@@ -15,6 +15,7 @@ pub mod folders;
 pub mod item_download;
 pub mod js_json;
 pub mod json;
+pub mod lane;
 pub mod ledger;
 pub mod links;
 pub mod media;
