@@ -7,8 +7,9 @@
 //! engine")` "downloads a page's chosen quality with TurboDL's engine and yt-dlp only for the
 //! addresses" and the download half of "lists the qualities of a captured HLS item and downloads
 //! the chosen one itself"), plus: the cookie file of the login retry is gone afterwards, and a
-//! probe running yt-dlp is called off by the quit with yt-dlp's tree, and a window closed during
-//! the probe gets no login retry. They live here because
+//! probe running yt-dlp is called off by the quit with yt-dlp's tree, a window closed during the
+//! probe gets no login retry, and a stream download stopped by the quit goes on with the next
+//! start without fetching its finished fragments again. They live here because
 //! `CARGO_BIN_EXE_*` only exists for this crate's integration tests; the other media cases are
 //! in `crates/app/tests/media.rs`.
 //!
@@ -41,11 +42,19 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        Self::start_in(tempfile::tempdir().unwrap(), json!({})).await
+    }
+
+    /// A core on `root`'s data folder (a second one finds the first one's state.json), with
+    /// `settings` over the test's `baseDir`.
+    async fn start_in(root: tempfile::TempDir, settings: Value) -> Self {
         let data = root.path().join("user");
         std::fs::create_dir_all(&data).unwrap();
-        let settings = json!({ "baseDir": root.path().join("dl").to_string_lossy() });
-        std::fs::write(data.join("settings.json"), settings.to_string()).unwrap();
+        let mut all = json!({ "baseDir": root.path().join("dl").to_string_lossy() });
+        all.as_object_mut()
+            .unwrap()
+            .extend(settings.as_object().unwrap().clone());
+        std::fs::write(data.join("settings.json"), all.to_string()).unwrap();
         // tools already there (unusable placeholders, fresh so no update runs): nothing is
         // downloaded from GitHub
         let exe = if cfg!(windows) { ".exe" } else { "" };
@@ -108,6 +117,12 @@ impl Fixture {
                 _ => panic!("no confirmation"),
             }
         }
+    }
+
+    /// Quits the core and gives its folder back for the next one.
+    async fn quit(self) -> tempfile::TempDir {
+        self.core.shutdown().await.unwrap();
+        self.root
     }
 
     /// The download's record as state.json has it once the core has quit.
@@ -666,5 +681,106 @@ async fn downloads_the_chosen_quality_of_a_captured_hls_item_itself() {
         records[0]["stream"]["origin"],
         json!({ "type": "hls", "url": url, "variant": "320x240@700000" })
     );
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_download_stopped_by_the_quit_goes_on_with_the_next_start() {
+    const SEGMENTS: usize = 6;
+    const SIZE: usize = 64 * 1024;
+    let server = TestServer::start().await;
+    let mut playlist = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:1\n");
+    let mut segments = Vec::new();
+    for i in 0..SEGMENTS {
+        let data = random_bytes(SIZE, 40 + i as u64);
+        server.set_file(
+            &format!("/resume/av/seg{i}.ts"),
+            FileSpec {
+                content_type: Some("video/mp2t".into()),
+                // half a second each, one at a time
+                throttle_bytes_per_sec: Some(2 * SIZE as u64),
+                ..FileSpec::new(data.clone())
+            },
+        );
+        playlist.push_str(&format!("#EXTINF:0.5,\nseg{i}.ts\n"));
+        segments.push(data);
+    }
+    playlist.push_str("#EXT-X-ENDLIST\n");
+    server.set_file(
+        "/resume/av/index.m3u8",
+        FileSpec::new(playlist.into_bytes()),
+    );
+    server.set_file(
+        "/resume/master.m3u8",
+        FileSpec::new(
+            b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=700000,RESOLUTION=320x240\nav/index.m3u8\n"
+                .to_vec(),
+        ),
+    );
+    let settings = json!({ "maxConnections": 1 });
+    let mut f = Fixture::start_in(tempfile::tempdir().unwrap(), settings.clone()).await;
+    let id = f
+        .media(MediaRequest {
+            title: "Resumed".into(),
+            items: vec![MediaItem {
+                url: server.url("/resume/master.m3u8"),
+                kind: MediaKind::Hls,
+                content_type: None,
+                size: None,
+                cookies: None,
+            }],
+            ..page("https://video.example/w", None)
+        })
+        .await;
+    let FormatsResult::Ok { options, .. } = f.core.probe_stream(&id, 0).await else {
+        panic!("no qualities");
+    };
+    let dir = f.dir("v");
+    f.core
+        .confirm_media(
+            &id,
+            MediaChoice::Item {
+                index: 0,
+                option: Some(options[0].clone()),
+            },
+            decision(&dir, DecisionMode::Now),
+        )
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while f.core.snapshot().downloads[0].record.received < 2 * SIZE as u64 {
+        assert!(Instant::now() < deadline, "no fragments arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // the quit stops it mid-way: saved as queued with the finished fragments
+    let root = f.quit().await;
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(root.path().join("user/state.json")).unwrap())
+            .unwrap();
+    let saved = &state["downloads"][0];
+    assert_eq!(saved["status"], "queued", "{saved}");
+    let kept = saved["stream"]["tracks"][0]["frag"]["done"]
+        .as_u64()
+        .unwrap();
+    assert!((2..SEGMENTS as u64).contains(&kept), "{saved}");
+
+    // the next start goes on from there
+    let f = Fixture::start_in(root, settings).await;
+    let record = f.wait_completed().await;
+    assert_eq!(record.filename, "Resumed.mp4");
+    for i in 0..kept {
+        let hits = server
+            .requests()
+            .iter()
+            .filter(|r| r.path == format!("/resume/av/seg{i}.ts"))
+            .count();
+        assert_eq!(hits, 1, "seg{i} fetched again");
+    }
+    let join = turbodl_testkit::fake_ffmpeg::read_join(&dir.join("Resumed.mp4"))
+        .expect("a file the fake ffmpeg wrote");
+    assert_eq!(join.inputs.len(), 1);
+    assert_eq!(join.inputs[0].data, segments.concat());
+    f.core.shutdown().await.unwrap();
     server.close().await;
 }
