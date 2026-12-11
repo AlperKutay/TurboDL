@@ -362,3 +362,19 @@ fn registers_the_notification_identity_under_the_given_key() {
     assert_eq!(turbodl_app::notify::APP_ID, "TurboDL.RustPreview");
     assert!(turbodl_app::notify::APP_ID_KEY.ends_with(turbodl_app::notify::APP_ID));
 }
+
+/// Every toast asks for the identity; the registry is written once per process.
+#[test]
+fn the_notification_identity_is_registered_once() {
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let once = Once::new();
+    let writes = AtomicUsize::new(0);
+    for _ in 0..3 {
+        turbodl_app::notify::register_once(&once, || {
+            writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+    }
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+}

@@ -6,13 +6,14 @@
 use std::collections::HashMap;
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Key, Label, Layout, Margin, Modifiers,
-    Pos2, RichText, Sense, Stroke, Vec2, WidgetInfo, vec2,
+    self, Align, Align2, Color32, CornerRadius, Key, Label, Layout, Margin, Modifiers, Pos2,
+    RichText, Sense, Stroke, Vec2, WidgetInfo, vec2,
 };
 use egui_extras::{Column, TableBuilder};
 use turbodl_core::manager::DownloadView;
 use turbodl_core::model::{Category, DownloadStatus};
 
+use super::fonts;
 use super::icons::{self, IconName};
 use super::model::{Filter, RowText, category_icon, matches_filter, row_text};
 use super::selection::{ClickModifiers, Selection};
@@ -237,7 +238,8 @@ fn progress_cell(ui: &mut egui::Ui, p: &Palette, row: &Row) {
                 None => paint_gradient(ui, fill, radius, 0.85),
             }
         }
-        let font = FontId::proportional(11.5);
+        // `.progress-label`: 11.5px, 600
+        let font = fonts::semibold(11.5);
         let pos = rect.left_center() + vec2(8.0, 0.0);
         match row.status {
             DownloadStatus::Downloading | DownloadStatus::Completed => {
@@ -320,9 +322,13 @@ pub fn show(ui: &mut egui::Ui, rows: &TableRows, selection: &Selection) -> Optio
                 for title in COLUMNS {
                     header.col(|ui| {
                         ui.add(
-                            Label::new(RichText::new(title).size(12.0).strong().color(p.muted))
-                                .selectable(false)
-                                .truncate(),
+                            Label::new(
+                                RichText::new(title)
+                                    .font(fonts::semibold(12.0))
+                                    .color(p.muted),
+                            )
+                            .selectable(false)
+                            .truncate(),
                         );
                     });
                 }

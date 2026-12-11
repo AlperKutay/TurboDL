@@ -59,6 +59,7 @@ fn snapshot(downloads: Vec<DownloadView>) -> Snapshot {
         },
         version: "0.1.0".into(),
         pending: Vec::new(),
+        countdown: None,
     }
 }
 

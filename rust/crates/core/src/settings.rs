@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::categories::DEFAULT_CAPTURE_EXTENSIONS;
 use crate::consts::DEFAULT_BRIDGE_PORT;
+use crate::model::AfterAllAction;
 
 /// Largest integer a JavaScript number holds exactly (`Number.MAX_SAFE_INTEGER`).
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
@@ -21,6 +22,18 @@ pub enum AfterAll {
     Sleep,
     Shutdown,
     Quit,
+}
+
+impl AfterAll {
+    /// The action to run once the scheduler has nothing left; `None` for "do nothing".
+    pub fn action(self) -> Option<AfterAllAction> {
+        match self {
+            Self::None => None,
+            Self::Sleep => Some(AfterAllAction::Sleep),
+            Self::Shutdown => Some(AfterAllAction::Shutdown),
+            Self::Quit => Some(AfterAllAction::Quit),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

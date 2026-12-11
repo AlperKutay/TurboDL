@@ -1,8 +1,8 @@
 //! `AppCore`: the controller behind the window (port of the download and video halves of
 //! `apps/desktop/src/main/controller.ts` and the `ipc.ts` handlers the main window uses). It owns
 //! the data-folder lock, the settings, the download manager, the extension bridge, the video
-//! tools and the confirmations waiting in a window (downloads and video pages). The UI talks to
-//! nothing else.
+//! tools, the confirmations waiting in a window (downloads and video pages) and the scheduler. The
+//! UI talks to nothing else.
 //!
 //! # Threads
 //!
@@ -11,8 +11,8 @@
 //!
 //! - Quick commands (`snapshot`, `pause`, `resume`, `start_all`, `stop_all`, `refresh_url`,
 //!   `get_pending`, `get_pending_media`, `confirm_download`, `cancel_pending`, `is_known_url`,
-//!   `handle_media_request`) are plain methods: they take a lock, change memory and schedule their
-//!   saves on the runtime. Callable from any thread.
+//!   `handle_media_request`, `cancel_countdown`) are plain methods: they take a lock, change
+//!   memory and schedule their saves on the runtime. Callable from any thread.
 //! - Commands that wait on the network, the disk, yt-dlp or the bridge (`add_url`, `remove`,
 //!   `update_settings`, `open_file`, `show_in_folder`, `probe_media_formats`, `probe_stream`,
 //!   `confirm_media`, `shutdown`) are `async fn`s. The UI runs them with [`AppCore::spawn`], which
@@ -83,10 +83,12 @@ use turbodl_core::media::ytdlp::{
 };
 use turbodl_core::media::ytdlp_process::{MediaInfoOptions, YtdlpCommand, fetch_media_info};
 use turbodl_core::model::{
-    BridgeConfig, CaptureSource, Category, DecisionMode, DownloadKind, DownloadRecord,
-    DownloadRequest, DownloadResponse, DownloadStatus, FormatsResult, MediaChoice, MediaDecision,
-    MediaKind, MediaRequest, NewDownload, PendingMedia, StateFile, YtdlpOptions,
+    AfterAllAction, BridgeConfig, CaptureSource, Category, CountdownState, DecisionMode,
+    DownloadKind, DownloadRecord, DownloadRequest, DownloadResponse, DownloadStatus, FormatsResult,
+    MediaChoice, MediaDecision, MediaKind, MediaRequest, NewDownload, PendingMedia, StateFile,
+    YtdlpOptions,
 };
+use turbodl_core::scheduler::{self, Clock, Scheduler, SchedulerOptions};
 use turbodl_core::settings::{Settings, merge_settings};
 use turbodl_core::store::JsonStore;
 
@@ -96,6 +98,7 @@ use crate::controller::{
 };
 use crate::paths;
 use crate::pending::{DownloadDecision, PendingDownload, PendingList};
+use crate::power::{PowerAction, PowerRunner, RecordingPowerRunner};
 use crate::settings_io::{SettingsFile, SharedSettings};
 use crate::tasks;
 
@@ -111,6 +114,10 @@ const NOT_A_STREAM: &str = "This item is not a stream.";
 const MEDIA_NOT_FOUND: &str = "The selected media was not found.";
 const WEB_PAGE: &str = "This address returns a web page instead of a file.";
 /// Slice 1's answer for Instagram addresses (TurboDL's Instagram picker is not in this build).
+const EXTENSION_NOT_FOUND: &str =
+    "Extension files not found. Build the extension first with `pnpm build`.";
+/// `RELEASES_URL`.
+pub const RELEASES_URL: &str = "https://github.com/AlperKutay/TurboDL/releases/latest";
 const INSTAGRAM_NOT_SUPPORTED: &str = "Instagram is not supported in this build yet.";
 /// TS `updateIfStale`'s default: yt-dlp is updated when it is older than a week.
 const TOOLS_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -183,6 +190,20 @@ pub struct StartOptions {
     pub ytdlp_command: Option<YtdlpCommand>,
     /// The ffmpeg that joins tracks; `None`: the one next to the executable, if any.
     pub ffmpeg_path: Option<PathBuf>,
+    /// Carries out the scheduler's after-all sleep and shutdown. The default only records them:
+    /// the machine is never put to sleep or shut down unless `main` passes its real runner.
+    pub power: Arc<dyn PowerRunner>,
+    /// The scheduler's wall clock; the system's when `None`.
+    pub scheduler_clock: Option<Clock>,
+    /// How often the scheduler checks the clock.
+    pub scheduler_interval: Duration,
+    /// The after-all countdown's length in seconds; 60 when `None`.
+    pub countdown_seconds: Option<u32>,
+    /// Where "Install the browser extension" puts its copy (`TurboDL Extension` inside it); the
+    /// user's Documents folder when `None`.
+    pub documents_dir: Option<PathBuf>,
+    /// The extension's files to copy; the build's own (see [`paths::extension_dir`]) when `None`.
+    pub extension_dir: Option<PathBuf>,
 }
 
 impl Default for StartOptions {
@@ -196,6 +217,12 @@ impl Default for StartOptions {
             launch_at_login: None,
             ytdlp_command: None,
             ffmpeg_path: None,
+            power: Arc::new(RecordingPowerRunner::default()),
+            scheduler_clock: None,
+            scheduler_interval: scheduler::TICK_INTERVAL,
+            countdown_seconds: None,
+            documents_dir: None,
+            extension_dir: None,
         }
     }
 }
@@ -242,6 +269,8 @@ pub struct Snapshot {
     pub version: String,
     /// Downloads waiting for confirmation, oldest first: each needs its window.
     pub pending: Vec<String>,
+    /// The scheduler's after-all countdown, while it runs.
+    pub countdown: Option<CountdownState>,
 }
 
 /// What changed (TS `AppEvent`, this slice's part, plus `openPending`).
@@ -255,6 +284,9 @@ pub enum CoreEvent {
     /// A download waits for confirmation: open its window (`get_pending` has it).
     PendingOpened(String),
     Completed(Box<DownloadView>),
+    /// The after-all countdown went on a second, began (`Some`), or ended or was cancelled
+    /// (`None`).
+    Countdown(Option<CountdownState>),
     /// Events were missed: this state replaces what the UI holds.
     Resync(Box<Snapshot>),
 }
@@ -347,6 +379,13 @@ pub struct AppCore {
     commands: TaskTracker,
     quit_wait: Duration,
     launch_at_login: Option<Arc<dyn LaunchAtLogin>>,
+    /// Starts the "Download later" downloads by the clock and runs the after-all action.
+    scheduler: Scheduler,
+    power: Arc<dyn PowerRunner>,
+    documents_dir: PathBuf,
+    extension_dir: PathBuf,
+    /// Cancelled when the after-all action is to quit the app (see [`AppCore::quit_request`]).
+    quit_request: CancellationToken,
     events: broadcast::Sender<CoreEvent>,
     waker: Mutex<Option<Waker>>,
     /// The text TurboDL last put on the clipboard itself, until something else is copied.
@@ -441,7 +480,17 @@ impl AppCore {
         manager.init().map_err(StartError::State)?;
         let port = options.port.unwrap_or(lock(&settings).bridge_port);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let scheduler_clock = options.scheduler_clock;
+        let countdown_seconds = options.countdown_seconds;
+        let scheduler_interval = options.scheduler_interval;
         let core = Arc::new_cyclic(|me| AppCore {
+            scheduler: new_scheduler(
+                me.clone(),
+                &manager,
+                &settings,
+                scheduler_clock,
+                countdown_seconds,
+            ),
             handle: Handle::current(),
             version: options.version,
             settings,
@@ -465,6 +514,10 @@ impl AppCore {
             commands: TaskTracker::new(),
             quit_wait: options.quit_wait,
             launch_at_login: options.launch_at_login,
+            power: options.power,
+            documents_dir: options.documents_dir.unwrap_or_else(paths::documents_dir),
+            extension_dir: options.extension_dir.unwrap_or_else(paths::extension_dir),
+            quit_request: CancellationToken::new(),
             events,
             waker: Mutex::new(None),
             own_clipboard_text: Mutex::new(None),
@@ -476,6 +529,9 @@ impl AppCore {
             Arc::downgrade(&core),
             manager_events,
         )));
+        // TS `init`: once, until the quit; its ticks read the settings as they are (and skip
+        // while it is off), so a settings change never restarts it
+        core.scheduler.start_every(scheduler_interval);
         // TS `init`: in the background, and called off when the app quits
         *lock(&core.tool_update) = Some({
             let tools = core.tools.clone();
@@ -510,6 +566,7 @@ impl AppCore {
             bridge: lock(&self.bridge_status).clone(),
             version: self.version.clone(),
             pending: self.pending.ids(),
+            countdown: self.scheduler.countdown(),
         }
     }
 
@@ -1117,6 +1174,38 @@ impl AppCore {
         }
     }
 
+    /// TS `cancelCountdown`: the countdown overlay's Cancel. The after-all action doesn't run.
+    pub fn cancel_countdown(&self) {
+        self.scheduler.cancel_countdown();
+    }
+
+    /// True once the scheduler's after-all action asked the app to quit.
+    pub fn quit_requested(&self) -> bool {
+        self.quit_request.is_cancelled()
+    }
+
+    /// Completes when the scheduler's after-all action asks the app to quit (TS `ui.quit()`):
+    /// the window then quits as through the tray's Quit, a `--headless` run as on Ctrl-C. The
+    /// waker runs too, so a window hidden in the tray sees it.
+    pub fn quit_request(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.quit_request.clone().cancelled_owned()
+    }
+
+    /// The after-all action, once its countdown ended: sleep and shutdown go to the power runner,
+    /// quit to [`AppCore::quit_request`].
+    fn run_after_all(&self, action: AfterAllAction) {
+        if self.quitting.is_cancelled() {
+            return;
+        }
+        match PowerAction::from_after_all(action) {
+            Some(power) => self.power.run(power),
+            None => {
+                self.quit_request.cancel();
+                self.wake();
+            }
+        }
+    }
+
     /// TS `noteOwnClipboardText`: text TurboDL puts on the clipboard itself ("Copy link") must
     /// not come back as a new download.
     pub fn note_own_clipboard_text(&self, text: &str) {
@@ -1209,6 +1298,31 @@ impl AppCore {
         .and_then(|opened| opened)
     }
 
+    /// `controller.ts` `installExtension` and the IPC handler around it: replaces
+    /// `<Documents>/TurboDL Extension` with a copy of the extension's files and opens that folder.
+    /// Answers with the folder, for the steps that tell the user to load it in the browser.
+    pub async fn install_extension(&self) -> Result<PathBuf, String> {
+        let source = self.extension_dir.clone();
+        let target = self.documents_dir.join("TurboDL Extension");
+        let copy_to = target.clone();
+        self.blocking(move || install_extension_files(&source, &copy_to))
+            .await
+            .and_then(|copied| copied)?;
+        // `shell.openPath`'s answer is not looked at: the copy is there either way
+        let opener = self.opener.clone();
+        let folder = target.clone();
+        let _ = self.blocking(move || opener.open(&folder)).await;
+        Ok(target)
+    }
+
+    /// `ipc.ts` `openReleasesPage`: the releases page in the browser.
+    pub async fn open_releases_page(&self) -> Result<(), String> {
+        let opener = self.opener.clone();
+        self.blocking(move || opener.open(Path::new(RELEASES_URL)))
+            .await
+            .and_then(|opened| opened)
+    }
+
     /// Lets the spawned commands finish (see the module's "Quitting"), stops the downloads (saved
     /// as queued, to start again with the app), writes state.json and settings.json now, closes
     /// the bridge and frees the data folder. A second call does nothing.
@@ -1218,6 +1332,8 @@ impl AppCore {
             return Ok(());
         }
         self.quitting.cancel();
+        // no after-all action while the app quits
+        self.scheduler.stop();
         let _ = tokio::time::timeout(self.quit_wait, self.commands.wait()).await;
         self.closed.store(true, Ordering::SeqCst);
         // a settings change in flight finishes (and saves) before the flush below, unless it is
@@ -1310,6 +1426,16 @@ impl AppCore {
         }
     }
 
+    /// Nothing runs or waits in the queue (when the manager says `Idle`).
+    fn manager_is_idle(&self) -> bool {
+        !self.manager.list().iter().any(|d| {
+            matches!(
+                d.record.status,
+                DownloadStatus::Queued | DownloadStatus::Downloading
+            )
+        })
+    }
+
     /// The view the manager would show for a record that just completed.
     fn completed_view(&self, record: DownloadRecord) -> DownloadView {
         if let Some(view) = self
@@ -1382,6 +1508,35 @@ fn completed_file(record: &DownloadRecord) -> Option<PathBuf> {
     file.exists().then_some(file)
 }
 
+/// The scheduler of `core`: drives the manager, reads the scheduler settings as they are, tells
+/// the UI about the countdown and runs the after-all action through the core.
+fn new_scheduler(
+    core: Weak<AppCore>,
+    manager: &Arc<DownloadManager>,
+    settings: &SharedSettings,
+    now: Option<Clock>,
+    countdown_seconds: Option<u32>,
+) -> Scheduler {
+    let settings = settings.clone();
+    let on_countdown = core.clone();
+    Scheduler::new(SchedulerOptions {
+        target: manager.clone(),
+        settings: Arc::new(move || lock(&settings).scheduler.clone()),
+        run_action: Arc::new(move |action| {
+            if let Some(core) = core.upgrade() {
+                core.run_after_all(action);
+            }
+        }),
+        on_countdown: Arc::new(move |state| {
+            if let Some(core) = on_countdown.upgrade() {
+                core.emit(CoreEvent::Countdown(state));
+            }
+        }),
+        now,
+        countdown_seconds,
+    })
+}
+
 /// Turns the manager's events into the UI's. Holds the core weakly so it never keeps it alive.
 async fn forward_events(core: Weak<AppCore>, mut events: broadcast::Receiver<ManagerEvent>) {
     loop {
@@ -1395,10 +1550,19 @@ async fn forward_events(core: Weak<AppCore>, mut events: broadcast::Receiver<Man
             Ok(ManagerEvent::Completed(record)) => {
                 CoreEvent::Completed(Box::new(core.completed_view(*record)))
             }
-            Ok(ManagerEvent::Idle) => continue,
+            Ok(ManagerEvent::Idle) => {
+                // here, not in the manager's own callback: the scheduler calls back into the
+                // manager, which then holds no lock
+                core.scheduler.on_idle();
+                continue;
+            }
             // manager events were missed: listen from now on, then send the whole state
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 events = events.resubscribe();
+                // an Idle may be among them
+                if core.manager_is_idle() {
+                    core.scheduler.on_idle();
+                }
                 core.resync_event()
             }
             Err(broadcast::error::RecvError::Closed) => break,
@@ -1407,9 +1571,135 @@ async fn forward_events(core: Weak<AppCore>, mut events: broadcast::Receiver<Man
     }
 }
 
+/// Replaces `target` with a copy of the folder `source`, which must hold a `manifest.json`.
+fn install_extension_files(source: &Path, target: &Path) -> Result<PathBuf, String> {
+    if !source.join("manifest.json").is_file() {
+        return Err(EXTENSION_NOT_FOUND.to_string());
+    }
+    // never delete the files that are to be copied, nor copy a folder into itself (endlessly);
+    // compared resolved (`..`, links, case on Windows), the paths themselves stay as given
+    let (from, to) = (resolved(source), resolved(target));
+    if from.starts_with(&to) {
+        return Err("The extension folder is inside the folder it would replace.".to_string());
+    }
+    if to.starts_with(&from) {
+        return Err("The folder it would replace is inside the extension folder.".to_string());
+    }
+    match std::fs::remove_dir_all(target) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.to_string()),
+        _ => {}
+    }
+    copy_dir(source, target).map_err(|err| err.to_string())?;
+    Ok(target.to_path_buf())
+}
+
+/// `path` resolved: its nearest existing ancestor canonicalized, then the rest (which doesn't
+/// exist yet) as written, without `.` and `..` steps.
+fn resolved(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut base = path;
+    loop {
+        if let Ok(real) = base.canonicalize() {
+            let mut out = real;
+            for part in rest.into_iter().rev() {
+                match part {
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    std::path::Component::Normal(name) => out.push(name),
+                    _ => {}
+                }
+            }
+            return out;
+        }
+        let mut components = base.components();
+        match components.next_back() {
+            Some(last) => {
+                rest.push(last);
+                base = components.as_path();
+            }
+            // nothing of it exists (a relative path in a missing folder): as written
+            None => return path.to_path_buf(),
+        }
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let to = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), to)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn extension_at(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), "{}").unwrap();
+    }
+
+    /// The source inside the folder it would replace, written so that only the resolved paths
+    /// show it (a `..` step): the files to copy must not be deleted.
+    #[test]
+    fn install_extension_refuses_a_source_inside_the_target_however_it_is_written() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("Documents").join("TurboDL Extension");
+        extension_at(&target.join("ext"));
+        let source = root
+            .path()
+            .join("Documents")
+            .join("other")
+            .join("..")
+            .join("TurboDL Extension")
+            .join("ext");
+        std::fs::create_dir_all(root.path().join("Documents").join("other")).unwrap();
+        assert_eq!(
+            install_extension_files(&source, &target).unwrap_err(),
+            "The extension folder is inside the folder it would replace."
+        );
+        assert!(target.join("ext").join("manifest.json").exists());
+    }
+
+    /// The folder to replace inside the source (it doesn't exist yet): copying would never end.
+    #[test]
+    fn install_extension_refuses_a_target_inside_the_source() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("ext");
+        extension_at(&source);
+        let target = root
+            .path()
+            .join("x")
+            .join("..")
+            .join("ext")
+            .join("sub")
+            .join("TurboDL Extension");
+        assert_eq!(
+            install_extension_files(&source, &target).unwrap_err(),
+            "The folder it would replace is inside the extension folder."
+        );
+        assert!(!source.join("sub").exists());
+        assert!(source.join("manifest.json").exists());
+    }
+
+    #[test]
+    fn install_extension_copies_between_unrelated_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("ext");
+        extension_at(&source);
+        // a target whose parent doesn't exist yet
+        let target = root.path().join("Documents").join("TurboDL Extension");
+        assert_eq!(install_extension_files(&source, &target).unwrap(), target);
+        assert!(target.join("manifest.json").exists());
+    }
 
     #[test]
     fn http_addresses() {
@@ -1459,6 +1749,18 @@ mod tests {
         let saved: Value = serde_json::from_str(&saved).unwrap();
         assert_eq!(saved["maxConcurrent"], 7);
         drop((updating, bridge));
+    }
+
+    #[test]
+    fn an_install_never_deletes_the_folder_it_copies_from() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("TurboDL Extension");
+        let source = target.join("nested");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("manifest.json"), "{}").unwrap();
+        assert!(install_extension_files(&source, &target).is_err());
+        assert!(install_extension_files(&target, &target).is_err());
+        assert!(source.join("manifest.json").is_file());
     }
 
     #[test]

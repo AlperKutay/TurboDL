@@ -2,14 +2,15 @@
 //! `.details-grid` in `styles.css`) for the topmost selected download.
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Label, Layout, Margin, RichText,
-    Sense, Stroke, vec2,
+    self, Align, Align2, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, Sense,
+    Stroke, vec2,
 };
 use turbodl_core::manager::DownloadView;
 use turbodl_core::model::DownloadStatus;
 
+use super::fonts;
 use super::model::details_text;
-use super::theme::{Palette, over, paint_gradient, palette_of};
+use super::theme::{BODY_SIZE, Palette, over, paint_gradient, palette_of};
 
 /// `.details`: `--panel`, padding 12/14 (the border is the panel's separator line).
 pub fn frame(p: &Palette) -> Frame {
@@ -47,12 +48,12 @@ fn badge_colors(status: DownloadStatus, p: &Palette) -> (Color32, Color32) {
     }
 }
 
-/// `.badge`: padding 2/8, a pill, 11px.
+/// `.badge`: padding 2/8, a pill, 11px, 600.
 fn badge(ui: &mut egui::Ui, p: &Palette, status: DownloadStatus, label: &str) {
     let (fill, color) = badge_colors(status, p);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(11.0), color);
+        .layout_no_wrap(label.to_string(), fonts::semibold(11.0), color);
     let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(16.0, 4.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter().rect_filled(rect, CornerRadius::same(99), fill);
@@ -125,10 +126,14 @@ pub fn show(ui: &mut egui::Ui, d: &DownloadView) {
             badge(ui, p, d.record.status, text.status);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add(
-                    Label::new(RichText::new(&text.filename).strong().color(p.text))
-                        .selectable(false)
-                        .truncate()
-                        .show_tooltip_when_elided(false),
+                    Label::new(
+                        RichText::new(&text.filename)
+                            .font(fonts::bold(BODY_SIZE))
+                            .color(p.text),
+                    )
+                    .selectable(false)
+                    .truncate()
+                    .show_tooltip_when_elided(false),
                 )
                 .on_hover_text(&text.filename);
             });

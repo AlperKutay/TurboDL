@@ -22,10 +22,12 @@ use turbodl_core::model::{
 };
 use url::Url;
 
+use super::confirm_window::StateIds;
+use super::fonts;
 use super::icons::{self, IconName};
 use super::modals::{ButtonKind, button, error_text, input};
 use super::model::describe_media;
-use super::theme::{paint_gradient, palette_of};
+use super::theme::{BODY_SIZE, paint_gradient, palette_of};
 use crate::core::{AppCore, Reply};
 
 /// `windows.ts` `openDialog` for a video page.
@@ -116,6 +118,8 @@ pub struct MediaForm {
     busy: bool,
     pub error: Option<String>,
     picking: bool,
+    /// The widget state this form leaves in egui's memory.
+    pub(crate) owned: StateIds,
 }
 
 impl MediaForm {
@@ -132,6 +136,7 @@ impl MediaForm {
             busy: false,
             error: None,
             picking: false,
+            owned: StateIds::default(),
         };
         if form.pending.items.is_empty() {
             form.load_formats();
@@ -442,10 +447,10 @@ fn dialog_icon(ui: &mut egui::Ui) {
     icons::image(IconName::Video, 22.0, egui::Color32::WHITE).paint_at(ui, inner);
 }
 
-/// `.dialog h2`: 13px, `--accent`, 8 below.
+/// `.dialog h2`: 13px, bold, `--accent`, 8 below.
 fn heading(ui: &mut egui::Ui, text: &str) {
     let p = palette_of(ui);
-    ui.label(RichText::new(text).size(13.0).strong().color(p.accent));
+    ui.label(RichText::new(text).font(fonts::bold(13.0)).color(p.accent));
     ui.add_space(8.0);
 }
 
@@ -481,14 +486,24 @@ fn choice(ui: &mut egui::Ui, checked: bool, main: &str, row: Option<(&str, &str,
                 None => {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     clicked |= ui
-                        .radio(checked, RichText::new(main).strong().color(p.text))
+                        .radio(
+                            checked,
+                            RichText::new(main)
+                                .font(fonts::semibold(BODY_SIZE))
+                                .color(p.text),
+                        )
                         .clicked();
                 }
                 Some((meta, short, full)) => {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         clicked |= ui
-                            .radio(checked, RichText::new(main).strong().color(p.text))
+                            .radio(
+                                checked,
+                                RichText::new(main)
+                                    .font(fonts::semibold(BODY_SIZE))
+                                    .color(p.text),
+                            )
                             .clicked();
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(RichText::new(meta).size(12.0).color(p.muted));
@@ -558,7 +573,9 @@ pub fn draw(ui: &mut egui::Ui, form: &mut MediaForm) -> Option<MediaAction> {
     if ui.input(|i| i.key_pressed(Key::Escape)) {
         action = Some(MediaAction::Cancel);
     }
-    let footer = egui::Panel::bottom(("media-actions", form.pending_id().to_string()))
+    let footer_salt = ("media-actions", form.pending_id().to_string());
+    form.owned.record(ui.scope_id().with(&footer_salt));
+    let footer = egui::Panel::bottom(footer_salt)
         .resizable(false)
         .show_separator_line(false)
         .frame(Frame::new().fill(p.panel).inner_margin(Margin {
@@ -592,11 +609,12 @@ pub fn draw(ui: &mut egui::Ui, form: &mut MediaForm) -> Option<MediaAction> {
         }))
         .show(ui, |ui| {
             let id = form.pending_id().to_string();
-            egui::ScrollArea::vertical()
+            let scroll = egui::ScrollArea::vertical()
                 .id_salt(("media-body", &id))
                 .auto_shrink([false, false])
-                .show(ui, |ui| ui.push_id(id, |ui| body(ui, form)).inner)
-                .inner
+                .show(ui, |ui| ui.push_id(id, |ui| body(ui, form)).inner);
+            form.owned.record(scroll.id);
+            scroll.inner
         })
         .inner;
     action.or(footer).or(body)
@@ -613,8 +631,7 @@ fn body(ui: &mut egui::Ui, form: &mut MediaForm) -> Option<MediaAction> {
             ui.add(
                 Label::new(
                     RichText::new(form.title())
-                        .size(16.0)
-                        .strong()
+                        .font(fonts::bold(16.0))
                         .color(p.text),
                 )
                 .wrap(),
@@ -647,13 +664,14 @@ fn body(ui: &mut egui::Ui, form: &mut MediaForm) -> Option<MediaAction> {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             browse = button(ui, "Browse…", ButtonKind::Plain, !form.is_picking());
-            input(
+            let dir = input(
                 ui,
                 &mut form.dir,
                 "",
                 ui.available_width(),
                 "Save to folder",
             );
+            form.owned.record(dir.id);
         });
     });
     ui.add_space(12.0);

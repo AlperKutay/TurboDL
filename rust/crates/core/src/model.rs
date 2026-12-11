@@ -743,3 +743,20 @@ pub struct PendingMedia {
     /// Set once yt-dlp needed the browser session for this page.
     pub use_login: bool,
 }
+
+/// What the scheduler does once its downloads are done (`AfterAll` without "none").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AfterAllAction {
+    Sleep,
+    Shutdown,
+    Quit,
+}
+
+/// The running after-all countdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CountdownState {
+    pub action: AfterAllAction,
+    pub seconds_left: u32,
+}

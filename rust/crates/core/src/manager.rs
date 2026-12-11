@@ -1,6 +1,5 @@
 //! The download list and queue: starts downloads up to `max_concurrent`, persists `state.json`
-//! and emits views of running and changed downloads. Port of `apps/desktop/src/main/manager.ts`
-//! (the scheduler methods come with the scheduler).
+//! and emits views of running and changed downloads. Port of `apps/desktop/src/main/manager.ts`.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -652,6 +651,89 @@ impl DownloadManager {
             .filter(|r| statuses.contains(&r.status))
             .map(|r| r.id.clone())
             .collect()
+    }
+
+    /// Queues every scheduled download for this cycle and flags it as the scheduler's. Returns
+    /// how many.
+    pub fn activate_scheduled(&self) -> usize {
+        let mut st = self.inner.lock();
+        let mut count = 0;
+        let State { records, dirty, .. } = &mut *st;
+        for record in records
+            .iter_mut()
+            .filter(|r| r.status == DownloadStatus::Scheduled)
+        {
+            record.status = DownloadStatus::Queued;
+            record.via_scheduler = true;
+            dirty.insert(record.id.clone());
+            count += 1;
+        }
+        if count > 0 {
+            self.inner.persist(&st);
+            self.inner.pump(&mut st);
+        }
+        count
+    }
+
+    /// The stop time: the scheduler's queued downloads go back to `scheduled`, its running ones
+    /// are paused (and, once stopped, become `scheduled` too). Waits for them to stop.
+    pub async fn suspend_scheduled(&self) {
+        let waits: Vec<(String, Done)> = {
+            let mut st = self.inner.lock();
+            let mut waits = Vec::new();
+            let State {
+                records,
+                running,
+                dirty,
+                ..
+            } = &mut *st;
+            for record in records.iter_mut().filter(|r| r.via_scheduler) {
+                if record.status == DownloadStatus::Queued {
+                    record.status = DownloadStatus::Scheduled;
+                    dirty.insert(record.id.clone());
+                }
+                if let Some(run) = running.get(&record.id) {
+                    run.task.pause();
+                    waits.push((record.id.clone(), run.done.clone()));
+                }
+            }
+            waits
+        };
+        join_all(waits.iter().map(|(_, done)| done.clone())).await;
+        let mut st = self.inner.lock();
+        for (id, _) in &waits {
+            let Some(i) = st.index(id) else {
+                continue;
+            };
+            if st.records[i].status == DownloadStatus::Paused {
+                st.records[i].status = DownloadStatus::Scheduled;
+                st.dirty.insert(id.clone());
+            }
+        }
+        self.inner.persist(&st);
+    }
+
+    /// True while a download the scheduler started is queued or running.
+    pub fn scheduler_work_remaining(&self) -> bool {
+        self.inner.lock().records.iter().any(|r| {
+            r.via_scheduler
+                && matches!(
+                    r.status,
+                    DownloadStatus::Queued | DownloadStatus::Downloading
+                )
+        })
+    }
+
+    /// Ends a scheduler cycle: downloads that are not waiting for the next one stop being the
+    /// scheduler's.
+    pub fn clear_scheduler_flags(&self) {
+        let mut st = self.inner.lock();
+        for record in &mut st.records {
+            if record.via_scheduler && record.status != DownloadStatus::Scheduled {
+                record.via_scheduler = false;
+            }
+        }
+        self.inner.persist(&st);
     }
 
     /// Re-evaluates the queue (e.g. after `max_concurrent` changed).

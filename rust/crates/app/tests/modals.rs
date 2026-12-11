@@ -244,6 +244,7 @@ fn browse_asks_one_folder_at_a_time() {
 
 #[test]
 fn a_pending_download_gets_one_window() {
+    let ctx = eframe::egui::Context::default();
     let mut windows = ConfirmWindows::default();
     // the snapshot, then PendingOpened, then a Resync list the same id
     assert!(windows.open(pending("p1", None, true)));
@@ -255,8 +256,8 @@ fn a_pending_download_gets_one_window() {
     // closed (confirmed, cancelled or its window shut): dropped at the next prune
     windows.get("p1").unwrap().lock().unwrap().close();
     assert!(windows.is_open("p1"), "until pruned");
-    assert!(windows.prune());
-    assert!(!windows.prune(), "nothing more to drop");
+    assert!(windows.prune(&ctx));
+    assert!(!windows.prune(&ctx), "nothing more to drop");
     assert_eq!(windows.ids(), ["p2"]);
 }
 
@@ -300,10 +301,84 @@ fn a_video_page_gets_one_download_video_window() {
     );
 }
 
+/// Draws the window of `id` in `ctx` for a few frames, as its viewport would.
+fn draw_window(ctx: &eframe::egui::Context, windows: &ConfirmWindows, id: &str) {
+    let window = windows.get(id).unwrap();
+    for _ in 0..3 {
+        // the output's texture deltas must be taken (egui panics on a dropped one)
+        ctx.run_ui(Default::default(), |ui| {
+            match &mut window.lock().unwrap().contents {
+                Contents::Download(form) => {
+                    turbodl_app::ui::confirm_window::draw(ui, form);
+                }
+                Contents::Media(media) => {
+                    media_window::draw(ui, &mut media.form);
+                }
+            }
+        })
+        .textures_delta
+        .clear();
+    }
+}
+
+/// Which of the window's noted widget state is in `ctx`'s memory: text fields, panels, scroll
+/// areas.
+fn state_left(ctx: &eframe::egui::Context, ids: &[eframe::egui::Id]) -> usize {
+    use eframe::egui::{PanelState, containers::scroll_area, widgets::text_edit::TextEditState};
+    ids.iter()
+        .filter(|id| {
+            TextEditState::load(ctx, **id).is_some()
+                || PanelState::load(ctx, **id).is_some()
+                || ctx.data_mut(|d| d.get_persisted::<scroll_area::State>(**id).is_some())
+        })
+        .count()
+}
+
+#[test]
+fn a_closed_windows_egui_state_is_freed_at_the_prune() {
+    let ctx = eframe::egui::Context::default();
+    turbodl_app::ui::theme::install(&ctx);
+    ctx.set_fonts(turbodl_app::ui::fonts::bundled());
+    let mut windows = ConfirmWindows::default();
+    assert!(windows.open(pending("p1", None, true)));
+    assert!(windows.open(pending("p2", None, true)));
+    assert!(windows.open_media(media("m1")));
+    for id in ["p1", "p2", "m1"] {
+        draw_window(&ctx, &windows, id);
+    }
+    let owned = |id: &str| {
+        windows
+            .get(id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .contents
+            .owned()
+            .ids()
+            .to_vec()
+    };
+    let (p1, p2, m1) = (owned("p1"), owned("p2"), owned("m1"));
+    // the name, the folder and the button panel (a video window: the folder, the buttons and
+    // the scroll area): the ids are the ones egui keeps state under
+    assert_eq!((p1.len(), p2.len(), m1.len()), (3, 3, 3));
+    assert!(p1.iter().all(|id| !p2.contains(id)), "ids are per window");
+    assert_eq!(state_left(&ctx, &p1), 3);
+    assert_eq!(state_left(&ctx, &p2), 3);
+    assert_eq!(state_left(&ctx, &m1), 3);
+
+    windows.get("p1").unwrap().lock().unwrap().close();
+    windows.get("m1").unwrap().lock().unwrap().close();
+    assert!(windows.prune(&ctx));
+    assert_eq!(state_left(&ctx, &p1), 0, "closed: freed");
+    assert_eq!(state_left(&ctx, &m1), 0, "closed: freed");
+    assert_eq!(state_left(&ctx, &p2), 3, "open: kept");
+}
+
 #[test]
 fn the_dialogs_text_has_its_glyphs_in_the_fonts() {
     let ctx = eframe::egui::Context::default();
     turbodl_app::ui::theme::install(&ctx);
+    ctx.set_fonts(turbodl_app::ui::fonts::bundled());
     ctx.run_ui(Default::default(), |_| {})
         .textures_delta
         .clear();

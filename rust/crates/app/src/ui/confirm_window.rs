@@ -26,11 +26,12 @@ use turbodl_core::format::format_size;
 use turbodl_core::manager::Mode;
 use turbodl_core::model::{Category, DecisionMode, NewDownload, PendingMedia};
 
+use super::fonts;
 use super::icons::{self, IconName};
 use super::media_window::{self, MediaAction, MediaWindow};
 use super::modals::{ButtonKind, button, error_text, input};
 use super::model::category_icon;
-use super::theme::{paint_gradient, palette_of};
+use super::theme::{BODY_SIZE, paint_gradient, palette_of};
 use crate::core::AppCore;
 use crate::pending::{DownloadDecision, PendingDownload};
 
@@ -38,6 +39,41 @@ use crate::pending::{DownloadDecision, PendingDownload};
 pub const TITLE: &str = "New download";
 pub const SIZE: [f32; 2] = [580.0, 420.0];
 pub const MIN_SIZE: [f32; 2] = [480.0, 360.0];
+
+/// The ids of the egui state a window's widgets keep in the context's memory (a text field's
+/// `TextEditState`, a panel's `PanelState`, a scroll area's state). egui never frees any of it:
+/// once the window is gone, [`Self::forget`] does.
+#[derive(Debug, Clone, Default)]
+pub struct StateIds(Vec<egui::Id>);
+
+impl StateIds {
+    /// Notes that a widget with `id` keeps state for this window.
+    pub fn record(&mut self, id: egui::Id) {
+        if !self.0.contains(&id) {
+            self.0.push(id);
+        }
+    }
+
+    pub fn ids(&self) -> &[egui::Id] {
+        &self.0
+    }
+
+    /// Removes the noted state (and the keyboard focus, if one of them has it) from `ctx`.
+    pub fn forget(&self, ctx: &egui::Context) {
+        ctx.data_mut(|data| {
+            for id in &self.0 {
+                data.remove::<egui::widgets::text_edit::TextEditState>(*id);
+                data.remove::<egui::PanelState>(*id);
+                data.remove::<egui::containers::scroll_area::State>(*id);
+            }
+        });
+        ctx.memory_mut(|memory| {
+            for id in &self.0 {
+                memory.surrender_focus(*id);
+            }
+        });
+    }
+}
 
 /// The window's form.
 #[derive(Debug, Clone)]
@@ -50,6 +86,8 @@ pub struct ConfirmForm {
     picking: bool,
     /// The name field took the keyboard (TS `autoFocus`).
     focused: bool,
+    /// The widget state this form leaves in egui's memory.
+    pub(crate) owned: StateIds,
 }
 
 impl ConfirmForm {
@@ -62,6 +100,7 @@ impl ConfirmForm {
             error: None,
             picking: false,
             focused: false,
+            owned: StateIds::default(),
         }
     }
 
@@ -176,7 +215,9 @@ pub fn draw(ui: &mut egui::Ui, form: &mut ConfirmForm) -> Option<ConfirmAction> 
     }
     // .dialog-actions: right-aligned at the bottom, 12 above, the dialog's 16 below. The ids are
     // the pending download's: egui keeps widget state by id across all windows.
-    let footer = egui::Panel::bottom(("confirm-actions", &form.pending_id))
+    let footer_salt = ("confirm-actions", form.pending_id.clone());
+    form.owned.record(ui.scope_id().with(&footer_salt));
+    let footer = egui::Panel::bottom(footer_salt)
         .resizable(false)
         .show_separator_line(false)
         .frame(Frame::new().fill(p.panel).inner_margin(Margin {
@@ -226,8 +267,7 @@ fn body(ui: &mut egui::Ui, form: &mut ConfirmForm) -> Option<ConfirmAction> {
             ui.add(
                 Label::new(
                     RichText::new("File download details")
-                        .size(16.0)
-                        .strong()
+                        .font(fonts::bold(16.0))
                         .color(p.text),
                 )
                 .wrap(),
@@ -255,6 +295,7 @@ fn body(ui: &mut egui::Ui, form: &mut ConfirmForm) -> Option<ConfirmAction> {
         ui.available_width(),
         "File name",
     );
+    form.owned.record(name.id);
     if !std::mem::replace(&mut form.focused, true) {
         name.request_focus();
     }
@@ -268,13 +309,14 @@ fn body(ui: &mut egui::Ui, form: &mut ConfirmForm) -> Option<ConfirmAction> {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             browse = button(ui, "Browse…", ButtonKind::Plain, !form.is_picking());
-            input(
+            let dir = input(
                 ui,
                 &mut form.dir,
                 "",
                 ui.available_width(),
                 "Save to folder",
             );
+            form.owned.record(dir.id);
         });
     });
     ui.add_space(14.0);
@@ -284,7 +326,11 @@ fn body(ui: &mut egui::Ui, form: &mut ConfirmForm) -> Option<ConfirmAction> {
         ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
         for (fact, value) in form.facts() {
             ui.label(RichText::new(fact).color(p.muted));
-            ui.label(RichText::new(value).strong().color(p.text));
+            ui.label(
+                RichText::new(value)
+                    .font(fonts::bold(BODY_SIZE))
+                    .color(p.text),
+            );
             ui.add_space(18.0);
         }
         ui.label(RichText::new(form.resumable_text()).color(p.muted));
@@ -308,6 +354,14 @@ impl Contents {
         match self {
             Contents::Download(_) => (TITLE, SIZE),
             Contents::Media(_) => (media_window::TITLE, media_window::SIZE),
+        }
+    }
+
+    /// The widget state this window leaves in egui's memory.
+    pub fn owned(&self) -> &StateIds {
+        match self {
+            Contents::Download(form) => &form.owned,
+            Contents::Media(media) => &media.form.owned,
         }
     }
 
@@ -414,10 +468,18 @@ impl ConfirmWindows {
             .map(|(_, window)| window.clone())
     }
 
-    /// Drops the windows that are done; `true` when any was.
-    pub fn prune(&mut self) -> bool {
+    /// Drops the windows that are done, and the widget state egui kept for them in `ctx`;
+    /// `true` when any was.
+    pub fn prune(&mut self, ctx: &egui::Context) -> bool {
         let before = self.windows.len();
-        self.windows.retain(|(_, window)| !lock(window).is_closed());
+        self.windows.retain(|(_, window)| {
+            let window = lock(window);
+            let closed = window.is_closed();
+            if closed {
+                window.contents.owned().forget(ctx);
+            }
+            !closed
+        });
         self.windows.len() != before
     }
 

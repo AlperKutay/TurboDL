@@ -13,7 +13,7 @@ use turbodl_app::ui::model::Filter;
 use turbodl_app::ui::selection::{ClickModifiers, Selection};
 use turbodl_app::ui::table::{self, Shortcut, TableInput, TableRows};
 use turbodl_app::ui::toolbar::{self, ToolbarAction};
-use turbodl_app::ui::{details, icons, theme};
+use turbodl_app::ui::{details, fonts, icons, theme};
 use turbodl_core::manager::DownloadView;
 use turbodl_core::model::{Category, DownloadKind, DownloadRecord, DownloadStatus};
 
@@ -27,6 +27,7 @@ impl Harness {
     fn new() -> Self {
         let ctx = egui::Context::default();
         theme::install(&ctx);
+        ctx.set_fonts(fonts::bundled());
         icons::install(&ctx);
         ctx.enable_accesskit();
         Self {
@@ -174,7 +175,7 @@ fn disabled_toolbar_buttons_report_nothing() {
         let mut h = Harness::new();
         let got = Cell::new(None);
         let mut draw = |ui: &mut egui::Ui| {
-            if let Some(action) = toolbar::show(ui, has_selection) {
+            if let Some(action) = toolbar::show(ui, has_selection, false) {
                 got.set(Some(action));
             }
         };
@@ -340,7 +341,7 @@ fn the_details_panel_shows_all_its_lines() {
     let shown = Cell::new(false);
     // as the window lays it out: the panel at the bottom of the central panel, the table above
     let mut draw = |ui: &mut egui::Ui| {
-        egui::Panel::top("toolbar").show(ui, |ui| toolbar::show(ui, false));
+        egui::Panel::top("toolbar").show(ui, |ui| toolbar::show(ui, false, false));
         egui::Panel::bottom("status_bar").show(ui, |ui| ui.label("Idle"));
         egui::Panel::left("sidebar")
             .exact_size(210.0)

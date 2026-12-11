@@ -53,6 +53,38 @@ fn shows_the_settings_as_the_tsx_does() {
 }
 
 #[test]
+fn the_install_box_shows_one_answer_at_a_time() {
+    use turbodl_app::ui::settings::EXTENSION_PAGES;
+    assert_eq!(
+        EXTENSION_PAGES,
+        [
+            ("chrome://extensions", "(Chrome, Brave, Vivaldi, Arc)"),
+            ("edge://extensions", "(Edge)"),
+            ("opera://extensions", "(Opera)"),
+        ]
+    );
+    let mut form = SettingsForm::new(&settings());
+    assert!(form.install_result().is_none());
+    assert!(form.start_install());
+    assert!(form.is_installing());
+    assert!(!form.start_install(), "one install at a time");
+    form.installed(Err("Extension files not found.".into()));
+    assert!(!form.is_installing());
+    assert_eq!(
+        form.install_result(),
+        Some(&Err("Extension files not found.".to_string()))
+    );
+    // a new answer replaces the last, and installing changes no setting
+    assert!(form.start_install());
+    form.installed(Ok(PathBuf::from("C:/Documents/TurboDL Extension")));
+    assert_eq!(
+        form.install_result(),
+        Some(&Ok(PathBuf::from("C:/Documents/TurboDL Extension")))
+    );
+    assert_eq!(form.save(), SaveRequest::Unchanged);
+}
+
+#[test]
 fn an_untouched_form_changes_nothing() {
     // not even the 1500-byte minimum the KB field rounds
     let mut form = SettingsForm::new(&settings());

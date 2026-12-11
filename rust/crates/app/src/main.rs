@@ -1,7 +1,15 @@
 //! `turbodl-app`: starts `AppCore` on a tokio runtime (worker threads), then runs the window and
 //! the tray on the main thread. `--hidden` starts in the tray; `--headless` runs without a window
-//! until Ctrl-C (the integration tests use it). Quitting (the tray's Quit, or closing the window
+//! until Ctrl-C (the integration tests use it). Started by a browser (`chrome-extension://…`, or
+//! Firefox's add-on id) it is the native messaging host instead (`native_host`): no lock, no
+//! window, no data folder. Registering that host with the browsers stays off until cutover
+//! (`REGISTER_NATIVE_HOST`). Quitting (the tray's Quit, or closing the window
 //! when it doesn't go to the tray) shuts the core down, which writes state.json, then exits 0.
+//!
+//! The scheduler's after-all sleep and shutdown run through [`SystemPowerRunner`], which only
+//! this file can build: tests (and the library they link) can't reach it. Debug builds,
+//! `--headless` runs and runs with `TURBODL_USER_DATA` (the test runs) get a stand-in that only
+//! says what it would have done. The after-all quit quits as the tray's Quit does.
 //!
 //! Release builds have no console, so what stops the app is also said in a message box, except
 //! in `--headless` runs. A bridge that can't bind doesn't stop the app: the window's banner says
@@ -10,13 +18,19 @@
 // a window app: no console window next to it on Windows (debug builds keep theirs for the logs)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use eframe::egui;
-use turbodl_app::autostart::{Autostart, LaunchAtLogin};
+use turbodl_app::autostart::{self, Autostart, LaunchAtLogin};
 use turbodl_app::core::{AppCore, AppPaths, StartError, StartOptions};
 use turbodl_app::instance::{self, ShowServer};
+use turbodl_app::native_host::{
+    self,
+    registration::{Hkcu, RegisterOptions, register_native_host},
+};
+use turbodl_app::power::{Platform, PowerAction, PowerCommand, PowerRunner, power_command};
 use turbodl_app::ui::{self, WindowCommand, WindowRemote, tray::Tray};
 use turbodl_app::{clipboard, notify};
 
@@ -65,8 +79,19 @@ fn fail(alert: bool, message: &str, code: i32) -> ! {
     std::process::exit(code);
 }
 
+/// Until cutover the installed Electron TurboDL owns `com.turbodl.host`: the preview must not
+/// point the browsers at itself, so `register_with_browsers` never runs.
+const REGISTER_NATIVE_HOST: bool = false; // until cutover
+
 fn main() {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let raw: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    // started by a browser: answer its one message, before any lock, window or data folder
+    if native_host::is_browser_launch(&raw) {
+        run_native_host();
+    }
     let args = match parse_args(&raw) {
         Ok(args) => args,
         Err(err) => fail(!raw.iter().any(|a| a == "--headless"), &err, 2),
@@ -82,6 +107,7 @@ fn main() {
     let options = StartOptions {
         port: args.port,
         launch_at_login: system_launch_at_login(),
+        power: power_runner(args.headless),
         ..StartOptions::default()
     };
     let paths = AppPaths::from_env();
@@ -99,6 +125,11 @@ fn main() {
         }
         Err(err) => fail(alert, &err.to_string(), 1),
     };
+    // let the extension start TurboDL; debug builds and test runs (TURBODL_USER_DATA) must not
+    // touch the real browser registration (TS: packaged, without TURBODL_USER_DATA)
+    if REGISTER_NATIVE_HOST && !cfg!(debug_assertions) && !test_run() {
+        register_with_browsers(&data_dir);
+    }
     let bridge = core.snapshot().bridge;
     if bridge.ok {
         println!("listening on 127.0.0.1:{}", bridge.port);
@@ -108,10 +139,18 @@ fn main() {
 
     let mut window_error = None;
     if args.headless {
+        let quit_request = core.quit_request();
         runtime.block_on(async {
-            if let Err(err) = tokio::signal::ctrl_c().await {
-                eprintln!("Cannot listen for Ctrl-C: {err}");
-                std::future::pending::<()>().await;
+            let ctrl_c = async {
+                if let Err(err) = tokio::signal::ctrl_c().await {
+                    eprintln!("Cannot listen for Ctrl-C: {err}");
+                    std::future::pending::<()>().await;
+                }
+            };
+            // or the scheduler's after-all quit
+            tokio::select! {
+                () = ctrl_c => {}
+                () = quit_request => {}
             }
         });
     } else {
@@ -207,10 +246,58 @@ fn install_panic_hook(data_dir: std::path::PathBuf, alert: bool) {
     }));
 }
 
+/// TS `native-host/host.cjs` as a mode of this exe: answers the browser's one message on
+/// stdin/stdout (only the answer's frame goes to stdout) and exits 0.
+fn run_native_host() -> ! {
+    #[cfg(windows)]
+    native_host::keep_std_handles();
+    let launcher = native_host::Launcher::system();
+    if let Err(err) = native_host::serve(
+        std::io::stdin(),
+        std::io::stdout(),
+        native_host::IDLE,
+        &launcher,
+    ) {
+        eprintln!("Cannot answer the browser: {err}");
+    }
+    std::process::exit(0);
+}
+
+/// TS `registerNativeHost` at start-up: the manifests under the data folder, pointing at this exe
+/// (an AppImage's file), registered with the installed browsers. Only behind
+/// [`REGISTER_NATIVE_HOST`].
+fn register_with_browsers(data_dir: &std::path::Path) {
+    let (Some(home), Ok(exe)) = (dirs::home_dir(), std::env::current_exe()) else {
+        eprintln!("Could not register the browser launcher: no home folder or exe path");
+        return;
+    };
+    let var = |name| std::env::var(name).ok();
+    let host = autostart::app_file(&exe, var("APPIMAGE").as_deref(), var("APPDIR").as_deref());
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
+    let options = RegisterOptions {
+        platform: Platform::current(),
+        user_data_dir: data_dir,
+        home_dir: &home,
+        host: &host,
+        xdg_config_home: xdg_config_home.as_deref(),
+        registry_base: "Software",
+        registry: &Hkcu,
+        only: None,
+    };
+    if let Err(err) = register_native_host(&options) {
+        eprintln!("Could not register the browser launcher: {err}");
+    }
+}
+
+/// A run with its own data folder (`TURBODL_USER_DATA`): tests and dev runs.
+fn test_run() -> bool {
+    std::env::var_os("TURBODL_USER_DATA").is_some_and(|dir| !dir.is_empty())
+}
+
 /// Launch at login under the preview's name; none for test runs (`TURBODL_USER_DATA`), which must
 /// not change the system's login items (as TS `index.ts`).
 fn system_launch_at_login() -> Option<Arc<dyn LaunchAtLogin>> {
-    if std::env::var_os("TURBODL_USER_DATA").is_some_and(|dir| !dir.is_empty()) {
+    if test_run() {
         return None;
     }
     match Autostart::system() {
@@ -219,6 +306,50 @@ fn system_launch_at_login() -> Option<Arc<dyn LaunchAtLogin>> {
             eprintln!("Could not set up launch at login: {err}");
             None
         }
+    }
+}
+
+/// Puts the machine to sleep or shuts it down with the platform's command (`power_command`),
+/// detached and without a window.
+struct SystemPowerRunner(());
+
+impl PowerRunner for SystemPowerRunner {
+    fn run(&self, action: PowerAction) {
+        let PowerCommand { program, args } = power_command(action, Platform::current());
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        }
+        // a command that can't start is ignored, like the TS runner
+        let _ = command.spawn();
+    }
+}
+
+/// Says what it would have done instead of doing it (debug builds and test runs).
+struct DryPowerRunner;
+
+impl PowerRunner for DryPowerRunner {
+    fn run(&self, action: PowerAction) {
+        eprintln!("Scheduler: not running {action:?} in a debug build or a test run");
+    }
+}
+
+/// The real power runner for the installed app only: never in a debug build, a `--headless`
+/// run or a run with its own data folder (`TURBODL_USER_DATA`: tests and dev runs).
+fn power_runner(headless: bool) -> Arc<dyn PowerRunner> {
+    if cfg!(debug_assertions) || headless || test_run() {
+        Arc::new(DryPowerRunner)
+    } else {
+        Arc::new(SystemPowerRunner(()))
     }
 }
 
@@ -248,7 +379,13 @@ fn run_window(
         ui::TITLE,
         options,
         Box::new(move |cc| {
-            let mut window = ui::MainWindow::new(cc, core, hidden, ui::system_clipboard());
+            let mut window = ui::MainWindow::new(
+                cc,
+                core,
+                hidden,
+                ui::system_clipboard(),
+                ui::fonts::system(),
+            );
             // the event loop runs by now, as the tray needs on Windows and macOS
             match Tray::create(window.remote()) {
                 Ok(tray) => window.set_tray(Box::new(tray)),

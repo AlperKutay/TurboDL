@@ -1,8 +1,4 @@
 //! Port of `apps/desktop/src/main/manager.test.ts`, plus the app-killed-mid-download check.
-//!
-//! Skipped until the scheduler slice: "keeps 'later' downloads scheduled until the scheduler
-//! activates them" (only its first half, `later_downloads_stay_scheduled`, is here) and "puts
-//! scheduler work back to 'scheduled' at the stop time".
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -324,6 +320,48 @@ async fn later_downloads_stay_scheduled() {
     let rec = s.manager.add(input("a"), Mode::Later);
     assert_eq!(rec.status, DownloadStatus::Scheduled);
     assert_eq!(s.task_count(), 0);
+    assert_eq!(s.manager.activate_scheduled(), 1);
+    assert_eq!(s.task_count(), 1);
+    assert!(s.manager.get(&rec.id).unwrap().via_scheduler);
+    assert!(s.manager.scheduler_work_remaining());
+    s.task(0).finish(DownloadStatus::Completed);
+    until(|| !s.manager.scheduler_work_remaining()).await;
+}
+
+#[tokio::test]
+async fn scheduler_work_goes_back_to_scheduled_at_the_stop_time() {
+    let s = setup(1);
+    s.manager.add(input("a"), Mode::Later);
+    s.manager.add(input("b"), Mode::Later);
+    s.manager.activate_scheduled();
+    s.manager.suspend_scheduled().await;
+    assert_eq!(s.status("id1"), Some(DownloadStatus::Scheduled));
+    assert_eq!(s.status("id2"), Some(DownloadStatus::Scheduled));
+    assert!(!s.manager.scheduler_work_remaining());
+}
+
+#[tokio::test]
+async fn clearing_the_scheduler_flags_keeps_them_on_scheduled_downloads() {
+    let s = setup(1);
+    s.manager.add(input("a"), Mode::Later);
+    s.manager.add(input("b"), Mode::Later);
+    s.manager.activate_scheduled();
+    s.manager.pause(&ids(&["id2"]));
+    s.task(0).finish(DownloadStatus::Completed);
+    until(|| s.ended("id1", DownloadStatus::Completed)).await;
+    s.manager.clear_scheduler_flags();
+    // id1 is completed and id2 paused: both lose the flag
+    assert!(!s.manager.get("id1").unwrap().via_scheduler);
+    assert!(!s.manager.get("id2").unwrap().via_scheduler);
+    s.manager.add(input("c"), Mode::Later);
+    s.manager.add(input("d"), Mode::Later);
+    s.manager.activate_scheduled();
+    s.manager.suspend_scheduled().await;
+    s.manager.clear_scheduler_flags();
+    // suspended work waits for the next cycle and stays flagged
+    assert_eq!(s.status("id3"), Some(DownloadStatus::Scheduled));
+    assert!(s.manager.get("id3").unwrap().via_scheduler);
+    assert!(s.manager.get("id4").unwrap().via_scheduler);
 }
 
 #[tokio::test]

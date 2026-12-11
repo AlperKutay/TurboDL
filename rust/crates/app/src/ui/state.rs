@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use turbodl_core::manager::DownloadView;
+use turbodl_core::model::CountdownState;
 use turbodl_core::settings::Settings;
 
 use crate::core::{BridgeStatus, CoreEvent, Snapshot};
@@ -17,6 +18,8 @@ pub struct UiState {
     pub settings: Settings,
     pub bridge: BridgeStatus,
     pub version: String,
+    /// The after-all countdown, while it runs (its overlay shows).
+    pub countdown: Option<CountdownState>,
     /// Confirmations whose window is still to be opened, oldest first.
     pending: Vec<String>,
 }
@@ -30,6 +33,7 @@ impl UiState {
             settings: snapshot.settings,
             bridge: snapshot.bridge,
             version: snapshot.version,
+            countdown: snapshot.countdown,
             pending: snapshot.pending,
         };
         state.reindex();
@@ -69,6 +73,7 @@ impl UiState {
             }
             CoreEvent::Settings(settings) => self.settings = settings,
             CoreEvent::Bridge(bridge) => self.bridge = bridge,
+            CoreEvent::Countdown(state) => self.countdown = state,
             CoreEvent::PendingOpened(id) => {
                 if !self.pending.contains(&id) {
                     self.pending.push(id);

@@ -1,11 +1,11 @@
-//! The toolbar (`Toolbar.tsx`, `.toolbar` / `.tool-button` in `styles.css`). The Scheduler button
-//! is not in this slice.
+//! The toolbar (`Toolbar.tsx`, `.toolbar` / `.tool-button` in `styles.css`).
 
 use eframe::egui::{
     self, Align, Align2, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin, RichText, Sense,
     Stroke, Vec2, vec2,
 };
 
+use super::fonts;
 use super::icons::{self, IconName};
 use super::theme::{Palette, palette_of};
 
@@ -18,6 +18,7 @@ pub enum ToolbarAction {
     Delete,
     StartAll,
     StopAll,
+    Scheduler,
     Settings,
 }
 
@@ -31,6 +32,8 @@ pub struct ToolButton {
     pub primary: bool,
     /// Disabled without a selection.
     pub needs_selection: bool,
+    /// Lit (`.active`) while the scheduler is on; a toggle for screen readers.
+    pub toggle: bool,
 }
 
 const fn button(icon: IconName, label: &'static str, action: ToolbarAction) -> ToolButton {
@@ -40,6 +43,7 @@ const fn button(icon: IconName, label: &'static str, action: ToolbarAction) -> T
         action,
         primary: false,
         needs_selection: false,
+        toggle: false,
     }
 }
 
@@ -67,12 +71,14 @@ pub const GROUPS: [&[ToolButton]; 3] = [
     ],
 ];
 
-/// The buttons after `.tool-spacer`, at the right end (no Scheduler this slice).
-pub const RIGHT: [ToolButton; 1] = [button(
-    IconName::Sliders,
-    "Settings",
-    ToolbarAction::Settings,
-)];
+/// The buttons after `.tool-spacer`, at the right end.
+pub const RIGHT: [ToolButton; 2] = [
+    ToolButton {
+        toggle: true,
+        ..button(IconName::Clock, "Scheduler", ToolbarAction::Scheduler)
+    },
+    button(IconName::Sliders, "Settings", ToolbarAction::Settings),
+];
 
 /// Every button, left to right.
 pub fn buttons() -> impl Iterator<Item = &'static ToolButton> {
@@ -83,21 +89,32 @@ pub fn buttons() -> impl Iterator<Item = &'static ToolButton> {
 }
 
 /// `.tool-button`: icon (18) over the label (11.5px), at least 64 wide, padding 6/8, radius 8.
+/// `active`: `Some` for a toggle, lit (`.active`: `--accent` on `--accent-soft`) when on.
 fn tool_button(
     ui: &mut egui::Ui,
     p: &Palette,
-    icon: IconName,
-    label: &str,
+    b: &ToolButton,
     enabled: bool,
-    primary: bool,
+    active: Option<bool>,
 ) -> bool {
-    let mut color = if primary { p.accent } else { p.text };
+    let ToolButton {
+        icon,
+        label,
+        primary,
+        ..
+    } = *b;
+    let lit = active == Some(true);
+    let mut color = if primary || lit { p.accent } else { p.text };
     if !enabled {
         color = color.gamma_multiply(0.4);
     }
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(11.5), color);
+    // `.tool-button.primary` is 600
+    let font = if primary {
+        fonts::semibold(11.5)
+    } else {
+        FontId::proportional(11.5)
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, color);
     let size = vec2(
         (galley.size().x + 16.0).max(64.0),
         6.0 + 18.0 + 3.0 + galley.size().y + 6.0,
@@ -108,11 +125,18 @@ fn tool_button(
         Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(size, sense);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    response.widget_info(|| egui::WidgetInfo {
+        selected: active,
+        ..egui::WidgetInfo::labeled(egui::Role::Button, enabled, label)
+    });
     if ui.is_rect_visible(rect) {
+        // `:hover:not(:disabled)` outranks `.active` in the CSS
         if enabled && response.hovered() {
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(8), p.panel_2);
+        } else if lit {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(8), p.accent_soft);
         }
         let icon_rect = egui::Rect::from_center_size(
             rect.center_top() + vec2(0.0, 6.0 + 9.0),
@@ -138,12 +162,16 @@ fn separator(ui: &mut egui::Ui, p: &Palette) {
     ui.add_space(6.0);
 }
 
-/// `.brand`: the mark and the name (15px, margin-right 14).
+/// `.brand`: the mark and the name (15px, 700, margin-right 14).
 fn brand(ui: &mut egui::Ui, p: &Palette) {
     let dark = ui.visuals().dark_mode;
     ui.add(icons::brand(dark));
     ui.add_space(8.0 - ui.spacing().item_spacing.x);
-    ui.label(RichText::new("TurboDL").size(15.0).strong().color(p.text));
+    ui.label(
+        RichText::new("TurboDL")
+            .font(fonts::bold(15.0))
+            .color(p.text),
+    );
     ui.add_space(14.0);
 }
 
@@ -155,13 +183,14 @@ pub fn frame(p: &Palette) -> Frame {
         .stroke(Stroke::NONE)
 }
 
-/// Draws the toolbar's contents; the button clicked, if any.
-pub fn show(ui: &mut egui::Ui, has_selection: bool) -> Option<ToolbarAction> {
+/// Draws the toolbar's contents; the button clicked, if any. `scheduler_on` lights Scheduler.
+pub fn show(ui: &mut egui::Ui, has_selection: bool, scheduler_on: bool) -> Option<ToolbarAction> {
     let p = palette_of(ui);
     let mut clicked = None;
     let mut draw = |ui: &mut egui::Ui, b: &ToolButton| {
         let enabled = has_selection || !b.needs_selection;
-        if tool_button(ui, p, b.icon, b.label, enabled, b.primary) {
+        let active = b.toggle.then_some(scheduler_on);
+        if tool_button(ui, p, b, enabled, active) {
             clicked = Some(b.action);
         }
     };

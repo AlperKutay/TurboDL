@@ -313,10 +313,11 @@ fn browse_asks_one_folder_at_a_time() {
 #[test]
 fn qualities_wrap_as_whole_boxes() {
     use eframe::egui::{self, Pos2, RawInput, Rect, Vec2, pos2};
-    use turbodl_app::ui::{icons, media_window, theme};
+    use turbodl_app::ui::{fonts, icons, media_window, theme};
 
     let ctx = egui::Context::default();
     theme::install(&ctx);
+    ctx.set_fonts(fonts::bundled());
     icons::install(&ctx);
     ctx.enable_accesskit();
     let labels = [

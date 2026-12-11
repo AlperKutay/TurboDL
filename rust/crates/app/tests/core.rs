@@ -18,9 +18,10 @@
 //!
 //! The video page cases (the media dialog, the login retry, `describe("own video engine")`) are
 //! `tests/media.rs` and, those that run the fake yt-dlp or ffmpeg,
-//! `crates/testkit/tests/app_media.rs`.
+//! `crates/testkit/tests/app_media.rs`. The scheduler (no case in `controller.test.ts`) is
+//! `tests/scheduler.rs`.
 //!
-//! Skipped (not in this slice: Instagram, extension install, Telegram, scheduler, CLI, jobs API):
+//! Skipped (not in this slice: Instagram, extension install, Telegram, CLI, jobs API):
 //! "copies the extension to Documents", `describe("Instagram links")`,
 //! `describe("Instagram Saved")`, `describe("Instagram profiles")` (with "profile lists"),
 //! `describe("Instagram highlights")`,
@@ -195,6 +196,8 @@ impl Start {
                 save_debounce: self.save_debounce,
                 quit_wait: self.quit_wait,
                 launch_at_login: self.launch_at_login,
+                documents_dir: Some(root.path().join("Documents")),
+                extension_dir: Some(root.path().join("extension-src")),
                 ..StartOptions::default()
             },
         )
@@ -1326,6 +1329,77 @@ async fn ignores_a_link_turbodl_itself_copied_until_something_else_was_copied() 
     f.pending_opened().await;
     f.core.shutdown().await.unwrap();
     server.close().await;
+}
+
+/// An extension folder as the build leaves it: a manifest, a nested folder and a script.
+fn make_extension(dir: &Path) {
+    std::fs::create_dir_all(dir.join("icons")).unwrap();
+    std::fs::write(dir.join("manifest.json"), r#"{"name":"TurboDL"}"#).unwrap();
+    std::fs::write(dir.join("background.js"), "console.log(1)").unwrap();
+    std::fs::write(dir.join("icons/16.png"), [1u8, 2, 3]).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn install_extension_copies_the_folder_into_documents_and_opens_it() {
+    let f = start(json!({})).await;
+    make_extension(&f.root.path().join("extension-src"));
+    let target = f.root.path().join("Documents/TurboDL Extension");
+    // an older install, with a file the new one doesn't have
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("stale.js"), "old").unwrap();
+
+    let installed = f.core.install_extension().await.unwrap();
+
+    assert_eq!(installed, target);
+    assert!(!target.join("stale.js").exists(), "replaced, not merged");
+    assert_eq!(
+        std::fs::read_to_string(target.join("manifest.json")).unwrap(),
+        r#"{"name":"TurboDL"}"#
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("background.js")).unwrap(),
+        "console.log(1)"
+    );
+    assert_eq!(
+        std::fs::read(target.join("icons/16.png")).unwrap(),
+        [1u8, 2, 3]
+    );
+    assert_eq!(f.opener.calls(), vec![("open", target)]);
+    f.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn install_extension_without_a_manifest_says_to_build_it_and_touches_nothing() {
+    let f = start(json!({})).await;
+    // the source folder is there but holds no manifest
+    std::fs::create_dir_all(f.root.path().join("extension-src")).unwrap();
+    let target = f.root.path().join("Documents/TurboDL Extension");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("keep.txt"), "x").unwrap();
+
+    let err = f.core.install_extension().await.unwrap_err();
+
+    assert_eq!(
+        err,
+        "Extension files not found. Build the extension first with `pnpm build`."
+    );
+    assert!(target.join("keep.txt").exists(), "the old install stays");
+    assert!(f.opener.calls().is_empty());
+    f.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_releases_page_opens_the_address() {
+    let f = start(json!({})).await;
+    f.core.open_releases_page().await.unwrap();
+    assert_eq!(
+        f.opener.calls(),
+        vec![(
+            "open",
+            PathBuf::from("https://github.com/AlperKutay/TurboDL/releases/latest")
+        )]
+    );
+    f.core.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

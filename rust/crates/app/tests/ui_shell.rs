@@ -13,7 +13,9 @@ use turbodl_app::ui::status_bar;
 use turbodl_app::ui::theme::{self, Palette};
 use turbodl_app::ui::{sidebar, toolbar};
 use turbodl_core::manager::DownloadView;
-use turbodl_core::model::{Category, DownloadKind, DownloadRecord, DownloadStatus};
+use turbodl_core::model::{
+    AfterAllAction, Category, CountdownState, DownloadKind, DownloadRecord, DownloadStatus,
+};
 use turbodl_core::settings::Settings;
 
 fn rgb(hex: u32) -> Color32 {
@@ -198,7 +200,7 @@ fn shell_icons_load_as_images() {
 }
 
 #[test]
-fn the_toolbar_is_that_of_toolbar_tsx_without_the_scheduler() {
+fn the_toolbar_is_that_of_toolbar_tsx() {
     let labels: Vec<&str> = toolbar::buttons().map(|b| b.label).collect();
     assert_eq!(
         labels,
@@ -209,9 +211,21 @@ fn the_toolbar_is_that_of_toolbar_tsx_without_the_scheduler() {
             "Delete",
             "Start all",
             "Stop all",
+            "Scheduler",
             "Settings"
         ]
     );
+    let right: Vec<&str> = toolbar::RIGHT.iter().map(|b| b.label).collect();
+    assert_eq!(right, ["Scheduler", "Settings"], "after `.tool-spacer`");
+    let scheduler = toolbar::buttons()
+        .find(|b| b.action == toolbar::ToolbarAction::Scheduler)
+        .unwrap();
+    assert_eq!(scheduler.icon, IconName::Clock);
+    let toggles: Vec<&str> = toolbar::buttons()
+        .filter(|b| b.toggle)
+        .map(|b| b.label)
+        .collect();
+    assert_eq!(toggles, ["Scheduler"], "`active={{schedulerOn}}`");
     let for_selection: Vec<&str> = toolbar::buttons()
         .filter(|b| b.needs_selection)
         .map(|b| b.label)
@@ -222,7 +236,6 @@ fn the_toolbar_is_that_of_toolbar_tsx_without_the_scheduler() {
         .map(|b| b.label)
         .collect();
     assert_eq!(primary, ["Add URL"]);
-    assert!(!shell_icons().contains(&IconName::Clock));
 }
 
 #[test]
@@ -301,6 +314,7 @@ fn snapshot(downloads: Vec<DownloadView>, pending: Vec<&str>) -> Snapshot {
         },
         version: "0.1.0".into(),
         pending: pending.into_iter().map(String::from).collect(),
+        countdown: None,
     }
 }
 
@@ -360,6 +374,24 @@ fn bridge_and_settings_events_replace_them() {
     settings.max_concurrent = 7;
     state.apply(CoreEvent::Settings(settings.clone()));
     assert_eq!(state.settings, settings);
+}
+
+#[test]
+fn countdown_events_replace_it() {
+    let mut state = UiState::new(snapshot(vec![], vec![]));
+    assert_eq!(state.countdown, None);
+    let running = CountdownState {
+        action: AfterAllAction::Sleep,
+        seconds_left: 9,
+    };
+    state.apply(CoreEvent::Countdown(Some(running)));
+    assert_eq!(state.countdown, Some(running));
+    state.apply(CoreEvent::Countdown(None));
+    assert_eq!(state.countdown, None);
+    let mut fresh = snapshot(vec![], vec![]);
+    fresh.countdown = Some(running);
+    state.apply(CoreEvent::Resync(Box::new(fresh)));
+    assert_eq!(state.countdown, Some(running));
 }
 
 #[test]

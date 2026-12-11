@@ -1,17 +1,21 @@
 //! The window (`MainWindow.tsx`): toolbar, bridge banner, sidebar, the downloads table with its
-//! details panel and context menu, the status bar and the dialogs, drawn with egui from what
-//! [`AppCore`] reports, plus a confirmation window per pending download or video page and the
-//! tray icon, whose commands (and a second launch's) come in as [`WindowCommand`]s. The UI-free
+//! details panel and context menu, the status bar, the dialogs and the scheduler's countdown,
+//! drawn with egui from what [`AppCore`] reports, plus a confirmation window per pending download
+//! or video page and the tray icon, whose commands (and a second launch's) come in as
+//! [`WindowCommand`]s. The scheduler's after-all quit takes the tray Quit's path. The UI-free
 //! parts are `model` (texts, filters), `state` (the core's state as events update it),
 //! `selection` (the table's selection rules) and the dialogs' forms.
 
 pub mod confirm_window;
 pub mod context_menu;
+pub mod countdown;
 pub mod details;
+pub mod fonts;
 pub mod icons;
 pub mod media_window;
 pub mod modals;
 pub mod model;
+pub mod scheduler;
 pub mod selection;
 pub mod settings;
 pub mod sidebar;
@@ -36,6 +40,7 @@ use modals::add_url::{self, AddUrlForm, clipboard_url};
 use modals::delete::{self, DeleteAction, DeleteForm};
 use modals::refresh_url::{self, RefreshForm};
 use model::{Counts, Filter, sidebar_counts};
+use scheduler::{SchedulerAction, SchedulerForm};
 use selection::Selection;
 use settings::{SaveRequest, SettingsAction, SettingsForm};
 use state::UiState;
@@ -121,11 +126,17 @@ enum Modal {
         reply: Option<Reply<()>>,
     },
     Refresh(RefreshForm),
+    Scheduler {
+        form: SchedulerForm,
+        reply: Option<Reply<Settings>>,
+    },
     Settings {
         form: Box<SettingsForm>,
         reply: Option<Reply<Settings>>,
         /// Browse…'s folder picker, open.
         pick: Option<mpsc::Receiver<Option<PathBuf>>>,
+        /// The extension install, running.
+        install: Option<Reply<Result<PathBuf, String>>>,
     },
 }
 
@@ -161,13 +172,16 @@ pub struct MainWindow {
 }
 
 impl MainWindow {
+    /// `fonts`: [`fonts::system`] in the app; tests pass [`fonts::bundled`], the same on every OS.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         core: Arc<AppCore>,
         hidden: bool,
         clipboard: ClipboardReader,
+        fonts: egui::FontDefinitions,
     ) -> Self {
         theme::install(&cc.egui_ctx);
+        cc.egui_ctx.set_fonts(fonts);
         icons::install(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         // the main window's pass keeps the state and declares the confirmation windows
@@ -294,6 +308,12 @@ impl MainWindow {
             ToolbarAction::Delete => self.open_delete(self.selected_ids(), false),
             ToolbarAction::StartAll => self.core.start_all(),
             ToolbarAction::StopAll => self.core.stop_all(),
+            ToolbarAction::Scheduler => {
+                self.modal = Some(Modal::Scheduler {
+                    form: SchedulerForm::new(&self.state.settings.scheduler),
+                    reply: None,
+                });
+            }
             ToolbarAction::Settings => self.open_settings(),
         }
     }
@@ -402,6 +422,7 @@ impl MainWindow {
             form: Box::new(SettingsForm::new(&self.state.settings)),
             reply: None,
             pick: None,
+            install: None,
         });
     }
 
@@ -426,7 +447,23 @@ impl MainWindow {
                 None => false,
             },
             Some(Modal::Delete { reply, .. }) => reply.as_mut().and_then(Reply::try_take).is_some(),
-            Some(Modal::Settings { form, reply, pick }) => {
+            Some(Modal::Scheduler { form, reply }) => {
+                let answered = reply.as_mut().and_then(Reply::try_take).is_some();
+                if answered {
+                    form.finish();
+                }
+                answered
+            }
+            Some(Modal::Settings {
+                form,
+                reply,
+                pick,
+                install,
+            }) => {
+                if let Some(result) = install.as_mut().and_then(Reply::try_take) {
+                    *install = None;
+                    form.installed(result);
+                }
                 if let Some(rx) = pick {
                     let answer = match rx.try_recv() {
                         Ok(folder) => Some(folder),
@@ -482,7 +519,22 @@ impl MainWindow {
                     shown.action.is_some() && form.submit(|id, url| core.refresh_url(id, url));
                 shown.close || saved
             }
-            Some(Modal::Settings { form, reply, pick }) => {
+            Some(Modal::Scheduler { form, reply }) => {
+                let shown = scheduler::show(ctx, form);
+                if shown.action == Some(SchedulerAction::Save)
+                    && let Some(patch) = form.save()
+                {
+                    *reply =
+                        Some(core.spawn(move |c| async move { c.update_settings(patch).await }));
+                }
+                shown.close
+            }
+            Some(Modal::Settings {
+                form,
+                reply,
+                pick,
+                install,
+            }) => {
                 let shown = settings::show(ctx, form, &self.state.version);
                 let mut unchanged = false;
                 match shown.action {
@@ -499,6 +551,21 @@ impl MainWindow {
                         if let Some(dir) = form.start_pick() {
                             *pick = Some(pick_folder(ctx, dir));
                         }
+                    }
+                    Some(SettingsAction::Install) => {
+                        if form.start_install() {
+                            *install = Some(
+                                core.spawn(move |c| async move { c.install_extension().await }),
+                            );
+                        }
+                    }
+                    Some(SettingsAction::CopyAddress(address)) => {
+                        // the clipboard watcher must not offer TurboDL's own copy as a download
+                        core.note_own_clipboard_text(address);
+                        ctx.copy_text(address.to_string());
+                    }
+                    Some(SettingsAction::OpenReleases) => {
+                        drop(core.spawn(move |c| async move { c.open_releases_page().await }));
                     }
                     None => {}
                 }
@@ -527,7 +594,7 @@ impl MainWindow {
             }
         }
         self.confirms.poll(ctx, &self.core);
-        changed |= self.confirms.prune();
+        changed |= self.confirms.prune(ctx);
         if changed {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint_of(ViewportId::ROOT);
@@ -550,8 +617,18 @@ impl eframe::App for MainWindow {
         if !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
             self.on_close_request(ctx);
         }
+        let counting = self.state.countdown.is_some();
         while let Some(event) = self.events.try_recv() {
             self.state.apply(event);
+        }
+        if !counting && self.state.countdown.is_some() {
+            // TS `onCountdown`'s `showMain`: the countdown can be cancelled from a window hidden
+            // in the tray too
+            self.on_command(ctx, WindowCommand::Show);
+        }
+        if !self.quitting && self.core.quit_requested() {
+            // the scheduler's after-all quit: as the tray's Quit
+            self.on_command(ctx, WindowCommand::Quit);
         }
         self.open_confirmations(ctx);
         if let Some(rx) = &self.prefill {
@@ -576,7 +653,7 @@ impl eframe::App for MainWindow {
         let p = theme::palette_of(ui);
         let ctx = ui.ctx().clone();
         self.confirms.show(&ctx, &self.core);
-        if self.modal.is_none() {
+        if self.modal.is_none() && self.state.countdown.is_none() {
             if let Some(url) = add_url::pasted_link(&ctx) {
                 self.show_add_url(url, true);
             } else if let Some(shortcut) = table::shortcut(&ctx, self.has_selection()) {
@@ -584,10 +661,11 @@ impl eframe::App for MainWindow {
             }
         }
         let has_selection = self.has_selection();
+        let scheduler_on = self.state.settings.scheduler.enabled;
         let action = egui::Panel::top("toolbar")
             .resizable(false)
             .frame(toolbar::frame(p))
-            .show(ui, |ui| toolbar::show(ui, has_selection))
+            .show(ui, |ui| toolbar::show(ui, has_selection, scheduler_on))
             .inner;
         if let Some(action) = action {
             self.on_toolbar(&ctx, action);
@@ -644,5 +722,11 @@ impl eframe::App for MainWindow {
             }
         }
         self.show_modal(&ctx);
+        // over any dialog, as it comes after them in `MainWindow.tsx`
+        if let Some(state) = self.state.countdown
+            && countdown::show(&ctx, state)
+        {
+            self.core.cancel_countdown();
+        }
     }
 }
