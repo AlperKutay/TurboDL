@@ -382,9 +382,13 @@ impl AppCore {
                 Arc::new(move || lock(&settings).clone())
             },
             {
-                let settings = settings.clone();
-                let client = client.clone();
-                Arc::new(move |record| tasks::create_task(record, &settings, &client))
+                let tasks = tasks::TaskFactory::new(
+                    settings.clone(),
+                    client.clone(),
+                    paths.data_dir.join("tools"),
+                    paths::ffmpeg_path(),
+                );
+                Arc::new(move |record| tasks.create(record))
             },
         )));
         let manager_events = manager.subscribe();

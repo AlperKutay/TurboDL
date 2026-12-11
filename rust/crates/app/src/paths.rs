@@ -22,6 +22,12 @@ pub fn downloads_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// The ffmpeg next to the executable (dev builds: the copies found walking up from it).
+pub fn ffmpeg_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    turbodl_core::media::tools::ffmpeg_path(exe.parent()?)
+}
+
 /// Core's default settings, except that downloads go to `<Downloads>/TurboDL-rust`.
 pub fn default_settings(downloads_dir: &Path) -> Settings {
     Settings {

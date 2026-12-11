@@ -298,7 +298,7 @@ fn an_unreadable_state_file_stops_the_app() {
 
 /// A video record (from a state.json the Electron app wrote) must not be fetched as a plain file.
 #[tokio::test(flavor = "multi_thread")]
-async fn video_records_end_with_an_error_without_downloading() {
+async fn video_records_run_on_the_video_engine_without_fetching_the_page() {
     let server = TestServer::start().await;
     server.set_file(
         "/watch",
@@ -307,40 +307,68 @@ async fn video_records_end_with_an_error_without_downloading() {
             ..FileSpec::new(b"<html>a video page</html>".to_vec())
         },
     );
+    server.set_file(
+        "/drm.m3u8",
+        FileSpec::new(
+            b"#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://k\"\n#EXTINF:2,\ns.ts\n#EXT-X-ENDLIST\n"
+                .to_vec(),
+        ),
+    );
     let base = tempfile::tempdir().unwrap();
     let data = data_dir_with_settings(base.path(), "");
-    let downloads: Vec<DownloadRecord> =
-        [(DownloadKind::Ytdlp, "v1"), (DownloadKind::Stream, "v2")]
-            .into_iter()
-            .map(|(kind, id)| DownloadRecord {
-                id: id.into(),
-                kind,
-                url: server.url("/watch"),
-                page_url: Some(server.url("/watch")),
-                filename: format!("{id}.mp4"),
-                dir: base.path().to_string_lossy().into_owned(),
-                category: Category::Video,
-                size: None,
-                received: 0,
-                status: DownloadStatus::Queued,
-                error: None,
-                headers: Default::default(),
-                resumable: false,
-                etag: None,
-                last_modified: None,
-                segments: Vec::new(),
-                ytdlp: Some(turbodl_core::model::YtdlpOptions {
-                    format_selector: "best".into(),
-                    audio_only: false,
-                    cookies: None,
-                    extra: Default::default(),
-                }),
-                stream: None,
-                via_scheduler: false,
-                created_at: 1,
-                completed_at: None,
-            })
-            .collect();
+    // tools already there (unusable placeholders): nothing is downloaded from GitHub
+    let exe = if cfg!(windows) { ".exe" } else { "" };
+    let tools = data.path().join("tools");
+    std::fs::create_dir_all(tools.join("deno")).unwrap();
+    std::fs::write(tools.join(format!("yt-dlp{exe}")), b"").unwrap();
+    std::fs::write(tools.join("deno").join(format!("deno{exe}")), b"").unwrap();
+    let record = |id: &str, kind: DownloadKind, stream: Option<serde_json::Value>| {
+        let mut record = DownloadRecord {
+            id: id.into(),
+            kind,
+            url: server.url("/watch"),
+            page_url: Some(server.url("/watch")),
+            filename: format!("{id}.mp4"),
+            dir: base.path().to_string_lossy().into_owned(),
+            category: Category::Video,
+            size: None,
+            received: 0,
+            status: DownloadStatus::Queued,
+            error: None,
+            headers: Default::default(),
+            resumable: false,
+            etag: None,
+            last_modified: None,
+            segments: Vec::new(),
+            ytdlp: None,
+            stream: None,
+            via_scheduler: false,
+            created_at: 1,
+            completed_at: None,
+        };
+        if kind == DownloadKind::Ytdlp {
+            record.ytdlp = Some(turbodl_core::model::YtdlpOptions {
+                format_selector: "best".into(),
+                audio_only: false,
+                cookies: None,
+                extra: Default::default(),
+            });
+        }
+        record.stream = stream.map(|s| serde_json::from_value(s).unwrap());
+        record
+    };
+    let downloads = vec![
+        record("v1", DownloadKind::Ytdlp, None),
+        record("v2", DownloadKind::Stream, None),
+        record(
+            "v3",
+            DownloadKind::Stream,
+            Some(serde_json::json!({
+                "origin": { "type": "hls", "url": server.url("/drm.m3u8"), "variant": null },
+                "output": "mp4", "tracks": []
+            })),
+        ),
+    ];
     let state = data.path().join("state.json");
     std::fs::write(
         &state,
@@ -361,21 +389,35 @@ async fn video_records_end_with_an_error_without_downloading() {
         let text = std::fs::read_to_string(&state).unwrap_or_default();
         let json: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
         records = json["downloads"].as_array().cloned().unwrap_or_default();
-        if records.len() == 2 && records.iter().all(|r| r["status"] != "queued") {
+        if records.len() == 3
+            && records
+                .iter()
+                .all(|r| r["status"] != "queued" && r["status"] != "downloading")
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     drop(app);
-    for record in &records {
-        assert_eq!(record["status"], "error", "{record}");
-        assert_eq!(
-            record["error"],
-            "Video downloads are not supported in this build yet."
-        );
-    }
-    assert_eq!(records.len(), 2);
-    assert!(server.requests().is_empty(), "nothing was fetched");
+    assert_eq!(records.len(), 3);
+    let by_id = |id: &str| records.iter().find(|r| r["id"] == id).unwrap().clone();
+    // yt-dlp's downloader ran (the placeholder can't start), not a plain file download
+    let ytdlp = by_id("v1");
+    assert_eq!(ytdlp["status"], "error", "{ytdlp}");
+    let message = ytdlp["error"].as_str().unwrap_or_default();
+    assert!(
+        !message.is_empty() && message != "Video downloads are not supported in this build yet.",
+        "{message}"
+    );
+    assert_eq!(by_id("v2")["error"], "Stream information is missing.");
+    assert_eq!(
+        by_id("v3")["error"],
+        "This stream is DRM-protected and cannot be downloaded."
+    );
+    assert!(
+        server.requests().iter().all(|r| r.path != "/watch"),
+        "the page was not fetched as a file"
+    );
     assert_eq!(
         std::fs::read_dir(base.path()).unwrap().count(),
         0,
