@@ -389,3 +389,65 @@ fn dict_arr_and_url_pick_out_objects_and_addresses() {
     assert_eq!(url(Some(&s("/relative"))), None);
     assert_eq!(url(Some(&n(1.0))), None);
 }
+
+/// The profile fixtures are arrays of documents, each a JSON text of its own: every one of them is read the same way.
+#[test]
+fn reads_every_inner_document_of_the_profile_fixtures_with_the_structure_serde_json_sees() {
+    let pages = [
+        include_str!(
+            "../../../../packages/shared/src/instagram/fixtures/instagram-profile-page.json"
+        ),
+        include_str!(
+            "../../../../packages/shared/src/instagram/fixtures/instagram-profile-loggedout.json"
+        ),
+        include_str!(
+            "../../../../packages/shared/src/instagram/fixtures/instagram-profile-locked.json"
+        ),
+    ];
+    for page in pages {
+        let documents: Vec<String> =
+            serde_json::from_str(page).expect("fixture is an array of texts");
+        assert!(!documents.is_empty());
+        for document in &documents {
+            let theirs: serde_json::Value =
+                serde_json::from_str(document).expect("document parses");
+            assert!(
+                same(&parse_document(document), &theirs),
+                "{}",
+                &document[..60.min(document.len())]
+            );
+        }
+    }
+}
+
+#[test]
+fn reads_a_generated_corpus_with_the_structure_serde_json_sees() {
+    let corpus = [
+        // nested arrays, empty and mixed
+        r#"[[],[[]],[[1,[2,[3,[4]]]],"a",null,true,false],{"a":[[{"b":[]}]]}]"#,
+        // big integers inside arrays and objects (ids past a double stay their digits)
+        r#"[12345678901234567890,9007199254740993,[3400000000000000001,[18446744073709551615]]]"#,
+        r#"{"ids":[3400000000000000001,3400000000000000002],"nested":{"pk":9007199254740993,"list":[[9007199254740993]]}}"#,
+        // escapes, including surrogate pairs, escaped quotes and backslashes
+        r#"["Aé中","😀","a\"b\\c\/d","\b\f\n\r\t","\u0000"]"#,
+        r#"{"k😀":"v😀w","emoji":"😀 ünï"}"#,
+        // numbers that stay numbers
+        r#"[0,-1,1.5,-0.25,1e3,1E-2,2.5e+10]"#,
+        // whitespace in odd places
+        " \n\t[ 1 , { \"a\" : [ 2 , 3 ] } ]\r\n",
+    ];
+    for text in corpus {
+        let theirs: serde_json::Value = serde_json::from_str(text).expect("corpus text parses");
+        assert!(same(&parse_document(text), &theirs), "{text}");
+    }
+    // generated: arrays nested to varying depths, each holding a big id and a surrogate pair
+    for depth in 1..=40 {
+        let text = format!(
+            "{}12345678901234567890,\"\\ud83d\\ude00\"{}",
+            "[1,".repeat(depth),
+            "]".repeat(depth)
+        );
+        let theirs: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(same(&parse_document(&text), &theirs), "depth {depth}");
+    }
+}

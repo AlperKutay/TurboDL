@@ -15,6 +15,11 @@ const PROFILE_PAGE: &str =
 
 const NONE: [&str; 0] = [];
 
+/// The page's documents, each its own JSON text (the fixture is an array of them).
+fn documents(fixture: &str) -> Vec<String> {
+    serde_json::from_str(fixture).unwrap()
+}
+
 #[test]
 fn reads_a_usertags_connection_by_its_shape() {
     let found = tagged_posts(&[GRAPHQL], &NONE).unwrap();
@@ -125,7 +130,7 @@ fn takes_the_last_rest_feed_and_writes_a_numeric_cursor_as_javascript_does() {
 
 #[test]
 fn is_none_for_the_profiles_own_timeline() {
-    assert_eq!(tagged_posts(&[PROFILE_PAGE], &NONE), None);
+    assert_eq!(tagged_posts(&documents(PROFILE_PAGE), &NONE), None);
 }
 
 #[test]
@@ -157,7 +162,11 @@ fn reads_an_objects_usertags_connections_in_the_order_its_keys_were_written() {
     );
     // a key naming user tags whose value has no edges list is not a connection
     assert!(!has_tagged_connection(r#"{"usertags":{"edges":{}}}"#));
-    assert!(!has_tagged_connection(PROFILE_PAGE));
+    assert!(
+        documents(PROFILE_PAGE)
+            .iter()
+            .all(|d| !has_tagged_connection(d))
+    );
 }
 
 #[test]

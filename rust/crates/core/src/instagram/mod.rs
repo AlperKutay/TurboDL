@@ -1,11 +1,25 @@
-//! Instagram: pure parsers and data (TS `packages/shared/src/instagram`), no I/O.
+//! Instagram: pure parsers and data (TS `packages/shared/src/instagram`), then the helpers and file stores around
+//! them (TS `apps/desktop/src/main/instagram`).
 
+pub mod agent;
+pub mod collections_cache;
+pub mod files;
+pub mod folders;
+pub mod item_download;
+pub mod js_json;
 pub mod json;
+pub mod ledger;
 pub mod links;
 pub mod media;
 pub mod options;
+pub mod pacer;
+pub mod partition;
+pub mod posts_request;
 pub mod profile;
+pub mod profile_index;
 pub mod profile_list;
+pub mod reports;
 pub mod saved;
+pub mod signed_out;
 pub mod tagged;
 pub mod texts;

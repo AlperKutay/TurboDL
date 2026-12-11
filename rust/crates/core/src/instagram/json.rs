@@ -345,10 +345,20 @@ fn is_decimal_literal(s: &str) -> bool {
 
 /// `JSON.parse` with the TS reviver that keeps long ids: None where it would throw.
 fn parse_json(text: &str) -> Option<Json> {
+    parse_with(text, true)
+}
+
+/// Plain `JSON.parse` (no reviver): every number a double; None where it throws.
+pub(crate) fn parse_json_plain(text: &str) -> Option<Json> {
+    parse_with(text, false)
+}
+
+fn parse_with(text: &str, long_ids: bool) -> Option<Json> {
     let mut parser = Parser {
         text,
         bytes: text.as_bytes(),
         at: 0,
+        long_ids,
     };
     parser.skip_whitespace();
     let value = parser.value(0)?;
@@ -360,6 +370,8 @@ struct Parser<'a> {
     text: &'a str,
     bytes: &'a [u8],
     at: usize,
+    /// Whether an integer past a double becomes its digits (the TS reviver) or a double.
+    long_ids: bool,
 }
 
 impl Parser<'_> {
@@ -553,7 +565,7 @@ impl Parser<'_> {
         let source = &self.text[start..self.at];
         let value: f64 = source.parse().ok()?;
         let safe = value.is_finite() && value.trunc() == value && value.abs() <= MAX_SAFE_INTEGER;
-        if integer && !safe {
+        if self.long_ids && integer && !safe {
             // an id past what a double holds keeps its digits
             return Some(Json::String(source.to_string()));
         }
