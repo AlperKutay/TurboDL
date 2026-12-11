@@ -5,6 +5,7 @@ pub mod clipboard;
 mod controller;
 pub mod core;
 pub mod crash;
+pub mod instagram_browser;
 pub mod instance;
 pub mod native_host;
 pub mod notify;

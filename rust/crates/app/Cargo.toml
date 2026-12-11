@@ -20,10 +20,14 @@ winresource = "0.1"
 aes-gcm = "0.11"
 arboard = { version = "3", default-features = false }
 async-trait = "0.1"
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# drives the installed Chrome or Edge over the DevTools protocol for Instagram's pages
+chromiumoxide = { version = "0.9.1", default-features = false }
 dirs = "6"
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "glow", "wayland", "x11"] }
 egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
+futures-util.workspace = true
 getrandom = "0.4"
 keyring = "4"
 notify-rust = "4.19.0"
@@ -34,7 +38,8 @@ rfd = "0.18"
 skrifa = { version = "0.49", default-features = false, features = ["std"] }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "net", "sync"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "net", "sync", "io-util", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 # the StatusNotifierItem backend on Linux: its own D-Bus thread, no GTK main loop to run
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
