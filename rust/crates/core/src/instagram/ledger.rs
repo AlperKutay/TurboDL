@@ -3,9 +3,11 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::hash::BuildHasher;
 use std::io;
 use std::path::PathBuf;
 
+use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -25,6 +27,31 @@ impl<T> PerKind<T> {
             InstagramMediaKind::Image => &self.image,
             InstagramMediaKind::Video => &self.video,
         }
+    }
+
+    pub fn get_mut(&mut self, kind: InstagramMediaKind) -> &mut T {
+        match kind {
+            InstagramMediaKind::Image => &mut self.image,
+            InstagramMediaKind::Video => &mut self.video,
+        }
+    }
+}
+
+/// A set of ids [`post_done`] looks in: a `HashSet`, or the insertion-ordered sets a backup run keeps (its ledger
+/// lists ids in the order they came, as the Electron app's do).
+pub trait IdSet {
+    fn has(&self, id: &str) -> bool;
+}
+
+impl<S: BuildHasher> IdSet for HashSet<String, S> {
+    fn has(&self, id: &str) -> bool {
+        self.contains(id)
+    }
+}
+
+impl<S: BuildHasher> IdSet for IndexSet<String, S> {
+    fn has(&self, id: &str) -> bool {
+        self.contains(id)
     }
 }
 
@@ -68,19 +95,19 @@ pub fn item_id<'a>(post: &'a SavedPost, item: &'a InstagramItem) -> &'a str {
 /// A post is done for `kinds` when it is among the done posts of each of them, or every one of its items of those
 /// kinds is saved; a post with items but none of those kinds has nothing to save and is done. A post with no items
 /// never is.
-pub fn post_done(
+pub fn post_done<D: IdSet, S: IdSet>(
     post: &SavedPost,
     kinds: &[InstagramMediaKind],
-    done: &PerKind<HashSet<String>>,
-    saved: &HashSet<String>,
+    done: &PerKind<D>,
+    saved: &S,
 ) -> bool {
-    if !kinds.is_empty() && kinds.iter().all(|k| done.get(*k).contains(&post.id)) {
+    if !kinds.is_empty() && kinds.iter().all(|k| done.get(*k).has(&post.id)) {
         return true;
     }
     !post.items.is_empty()
         && wanted_items(post, kinds)
             .iter()
-            .all(|item| saved.contains(item_id(post, item)))
+            .all(|item| saved.has(item_id(post, item)))
 }
 
 /// Only after a complete pass for each kind asked, with nothing left failed, may a run stop at the first page it

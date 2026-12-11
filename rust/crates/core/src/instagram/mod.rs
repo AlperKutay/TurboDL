@@ -2,6 +2,8 @@
 //! them (TS `apps/desktop/src/main/instagram`).
 
 pub mod agent;
+pub mod backup;
+pub mod backups;
 pub mod collections_cache;
 pub mod fetch_media;
 pub mod files;

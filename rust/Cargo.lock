@@ -4454,6 +4454,7 @@ dependencies = [
  "bytes",
  "cbc",
  "chrono",
+ "fastrand",
  "futures-util",
  "hyper-util",
  "indexmap",
