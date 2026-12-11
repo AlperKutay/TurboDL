@@ -1,5 +1,7 @@
 //! Media detection helpers (TS `packages/shared/src/media.ts`).
 
+pub mod tools;
+
 use url::Url;
 
 use crate::categories::{extension_from_mime, get_extension};
