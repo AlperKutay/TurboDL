@@ -221,12 +221,37 @@ impl From<StreamOrigin> for Value {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// `video`, `audio` or `av`; any other string a newer build writes is kept as `Other` and
+/// written back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
 pub enum TrackRole {
     Video,
     Audio,
     Av,
+    Other(String),
+}
+
+impl From<String> for TrackRole {
+    fn from(s: String) -> Self {
+        match s.as_str() {
+            "video" => Self::Video,
+            "audio" => Self::Audio,
+            "av" => Self::Av,
+            _ => Self::Other(s),
+        }
+    }
+}
+
+impl From<TrackRole> for String {
+    fn from(r: TrackRole) -> Self {
+        match r {
+            TrackRole::Video => "video".into(),
+            TrackRole::Audio => "audio".into(),
+            TrackRole::Av => "av".into(),
+            TrackRole::Other(s) => s,
+        }
+    }
 }
 
 /// Progress of a fragmented track.
@@ -259,11 +284,33 @@ pub struct StreamTrackState {
     pub extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// `mp4` or `mp3`; any other string a newer build writes is kept as `Other` and written back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
 pub enum StreamOutput {
     Mp4,
     Mp3,
+    Other(String),
+}
+
+impl From<String> for StreamOutput {
+    fn from(s: String) -> Self {
+        match s.as_str() {
+            "mp4" => Self::Mp4,
+            "mp3" => Self::Mp3,
+            _ => Self::Other(s),
+        }
+    }
+}
+
+impl From<StreamOutput> for String {
+    fn from(o: StreamOutput) -> Self {
+        match o {
+            StreamOutput::Mp4 => "mp4".into(),
+            StreamOutput::Mp3 => "mp3".into(),
+            StreamOutput::Other(s) => s,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -271,7 +318,8 @@ pub enum StreamOutput {
 pub struct StreamInfo {
     pub origin: StreamOrigin,
     pub output: StreamOutput,
-    /// Filled on the first start.
+    /// Filled on the first start (absent until then).
+    #[serde(default)]
     pub tracks: Vec<StreamTrackState>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,

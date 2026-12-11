@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use turbodl_core::model::{
     DownloadRecord, FormatsResult, MediaChoice, MediaDecision, PendingMedia, StateFile,
-    StreamOrigin, TrackRole,
+    StreamOrigin, StreamOutput, TrackRole,
 };
 
 fn round_trip<T: Serialize + DeserializeOwned>(input: Value) -> T {
@@ -129,6 +129,31 @@ fn stream_record_with_every_track_shape() {
     assert_eq!(stream.tracks[2].frag.as_ref().unwrap().done, 17);
     assert!(stream.extra.contains_key("streamFuture"));
     assert!(stream.tracks[0].extra.contains_key("trackFuture"));
+}
+
+#[test]
+fn unknown_output_and_role_survive() {
+    let input = record(json!({
+        "stream": {
+            "origin": {"type": "hls", "url": "u", "variant": null},
+            "output": "mkv",
+            "tracks": [{"id": "s1", "role": "subtitle", "ext": "vtt", "done": true,
+                        "file": record(json!({"id": "inner"}))}]
+        }
+    }));
+    let rec: DownloadRecord = round_trip(input);
+    let stream = rec.stream.unwrap();
+    assert_eq!(stream.output, StreamOutput::Other("mkv".into()));
+    assert_eq!(stream.tracks[0].role, TrackRole::Other("subtitle".into()));
+}
+
+#[test]
+fn missing_tracks_default_to_empty() {
+    let rec: DownloadRecord = serde_json::from_value(record(json!({
+        "stream": {"origin": {"type": "hls", "url": "u", "variant": null}, "output": "mp4"}
+    })))
+    .unwrap();
+    assert!(rec.stream.unwrap().tracks.is_empty());
 }
 
 #[test]
