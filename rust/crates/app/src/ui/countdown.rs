@@ -7,6 +7,7 @@ use eframe::egui::{
 };
 use turbodl_core::model::{AfterAllAction, CountdownState};
 
+use super::fonts;
 use super::modals::{BACKDROP, ButtonKind, button};
 use super::theme::palette;
 
@@ -54,9 +55,13 @@ pub fn show(ctx: &egui::Context, state: CountdownState) -> bool {
                     ui.vertical_centered(|ui| {
                         // the body's `h2`: 1.5em of 13px, bold, 0.83em above and below
                         ui.add_space(16.0);
-                        ui.label(egui::RichText::new(TITLE).size(19.5).strong().color(p.text));
+                        ui.label(
+                            egui::RichText::new(TITLE)
+                                .font(fonts::bold(19.5))
+                                .color(p.text),
+                        );
                         ui.add_space(16.0 + 15.0);
-                        // `.countdown-text` (15px) with the seconds in `strong` (22px, --danger)
+                        // `.countdown-text` (15px) with the seconds in `strong` (22px, bold, --danger)
                         let mut job = LayoutJob {
                             halign: Align::Center,
                             ..Default::default()
@@ -76,7 +81,7 @@ pub fn show(ctx: &egui::Context, state: CountdownState) -> bool {
                             &state.seconds_left.to_string(),
                             0.0,
                             TextFormat {
-                                font_id: FontId::proportional(22.0),
+                                font_id: fonts::bold(22.0),
                                 color: p.danger,
                                 ..plain.clone()
                             },

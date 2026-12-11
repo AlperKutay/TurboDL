@@ -26,6 +26,7 @@ use turbodl_core::format::format_size;
 use turbodl_core::manager::Mode;
 use turbodl_core::model::{Category, DecisionMode, NewDownload, PendingMedia};
 
+use super::fonts;
 use super::icons::{self, IconName};
 use super::media_window::{self, MediaAction, MediaWindow};
 use super::modals::{ButtonKind, button, error_text, input};
@@ -226,8 +227,7 @@ fn body(ui: &mut egui::Ui, form: &mut ConfirmForm) -> Option<ConfirmAction> {
             ui.add(
                 Label::new(
                     RichText::new("File download details")
-                        .size(16.0)
-                        .strong()
+                        .font(fonts::bold(16.0))
                         .color(p.text),
                 )
                 .wrap(),
@@ -284,7 +284,7 @@ fn body(ui: &mut egui::Ui, form: &mut ConfirmForm) -> Option<ConfirmAction> {
         ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
         for (fact, value) in form.facts() {
             ui.label(RichText::new(fact).color(p.muted));
-            ui.label(RichText::new(value).strong().color(p.text));
+            ui.label(RichText::new(value).font(fonts::bold(13.0)).color(p.text));
             ui.add_space(18.0);
         }
         ui.label(RichText::new(form.resumable_text()).color(p.muted));

@@ -13,7 +13,7 @@ use turbodl_app::ui::model::Filter;
 use turbodl_app::ui::selection::{ClickModifiers, Selection};
 use turbodl_app::ui::table::{self, Shortcut, TableInput, TableRows};
 use turbodl_app::ui::toolbar::{self, ToolbarAction};
-use turbodl_app::ui::{details, icons, theme};
+use turbodl_app::ui::{details, fonts, icons, theme};
 use turbodl_core::manager::DownloadView;
 use turbodl_core::model::{Category, DownloadKind, DownloadRecord, DownloadStatus};
 
@@ -27,6 +27,7 @@ impl Harness {
     fn new() -> Self {
         let ctx = egui::Context::default();
         theme::install(&ctx);
+        fonts::install(&ctx);
         icons::install(&ctx);
         ctx.enable_accesskit();
         Self {

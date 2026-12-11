@@ -14,6 +14,7 @@ use eframe::egui::{self, Align, CornerRadius, Frame, Layout, Margin, RichText, S
 use serde_json::{Map, Value};
 use turbodl_core::settings::Settings;
 
+use super::fonts;
 use super::modals::{
     self, ButtonKind, Shown, button, check, error_text, field_label, input, link_button, text_area,
     two_columns,
@@ -305,11 +306,11 @@ pub fn show(ctx: &egui::Context, form: &mut SettingsForm, version: &str) -> Show
     )
 }
 
-/// `.modal-body h3`: 13px, `--accent`, 14 above and 10 below.
+/// `.modal-body h3`: 13px, bold, `--accent`, 14 above and 10 below.
 fn heading(ui: &mut egui::Ui, text: &str) {
     let p = palette_of(ui);
     ui.add_space(14.0);
-    ui.label(RichText::new(text).size(13.0).strong().color(p.accent));
+    ui.label(RichText::new(text).font(fonts::bold(13.0)).color(p.accent));
     ui.add_space(10.0);
 }
 

@@ -22,6 +22,7 @@ use turbodl_core::model::{
 };
 use url::Url;
 
+use super::fonts;
 use super::icons::{self, IconName};
 use super::modals::{ButtonKind, button, error_text, input};
 use super::model::describe_media;
@@ -442,10 +443,10 @@ fn dialog_icon(ui: &mut egui::Ui) {
     icons::image(IconName::Video, 22.0, egui::Color32::WHITE).paint_at(ui, inner);
 }
 
-/// `.dialog h2`: 13px, `--accent`, 8 below.
+/// `.dialog h2`: 13px, bold, `--accent`, 8 below.
 fn heading(ui: &mut egui::Ui, text: &str) {
     let p = palette_of(ui);
-    ui.label(RichText::new(text).size(13.0).strong().color(p.accent));
+    ui.label(RichText::new(text).font(fonts::bold(13.0)).color(p.accent));
     ui.add_space(8.0);
 }
 
@@ -481,14 +482,24 @@ fn choice(ui: &mut egui::Ui, checked: bool, main: &str, row: Option<(&str, &str,
                 None => {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     clicked |= ui
-                        .radio(checked, RichText::new(main).strong().color(p.text))
+                        .radio(
+                            checked,
+                            RichText::new(main)
+                                .font(fonts::semibold(13.0))
+                                .color(p.text),
+                        )
                         .clicked();
                 }
                 Some((meta, short, full)) => {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         clicked |= ui
-                            .radio(checked, RichText::new(main).strong().color(p.text))
+                            .radio(
+                                checked,
+                                RichText::new(main)
+                                    .font(fonts::semibold(13.0))
+                                    .color(p.text),
+                            )
                             .clicked();
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(RichText::new(meta).size(12.0).color(p.muted));
@@ -613,8 +624,7 @@ fn body(ui: &mut egui::Ui, form: &mut MediaForm) -> Option<MediaAction> {
             ui.add(
                 Label::new(
                     RichText::new(form.title())
-                        .size(16.0)
-                        .strong()
+                        .font(fonts::bold(16.0))
                         .color(p.text),
                 )
                 .wrap(),

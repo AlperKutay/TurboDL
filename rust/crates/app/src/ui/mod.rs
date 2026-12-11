@@ -10,6 +10,7 @@ pub mod confirm_window;
 pub mod context_menu;
 pub mod countdown;
 pub mod details;
+pub mod fonts;
 pub mod icons;
 pub mod media_window;
 pub mod modals;
@@ -178,6 +179,7 @@ impl MainWindow {
         clipboard: ClipboardReader,
     ) -> Self {
         theme::install(&cc.egui_ctx);
+        fonts::install(&cc.egui_ctx);
         icons::install(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         // the main window's pass keeps the state and declares the confirmation windows

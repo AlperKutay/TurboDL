@@ -5,6 +5,7 @@ use eframe::egui::{
     Stroke, Vec2, vec2,
 };
 
+use super::fonts;
 use super::icons::{self, IconName};
 use super::theme::{Palette, palette_of};
 
@@ -107,9 +108,13 @@ fn tool_button(
     if !enabled {
         color = color.gamma_multiply(0.4);
     }
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(11.5), color);
+    // `.tool-button.primary` is 600
+    let font = if primary {
+        fonts::semibold(11.5)
+    } else {
+        FontId::proportional(11.5)
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, color);
     let size = vec2(
         (galley.size().x + 16.0).max(64.0),
         6.0 + 18.0 + 3.0 + galley.size().y + 6.0,
@@ -157,12 +162,16 @@ fn separator(ui: &mut egui::Ui, p: &Palette) {
     ui.add_space(6.0);
 }
 
-/// `.brand`: the mark and the name (15px, margin-right 14).
+/// `.brand`: the mark and the name (15px, 700, margin-right 14).
 fn brand(ui: &mut egui::Ui, p: &Palette) {
     let dark = ui.visuals().dark_mode;
     ui.add(icons::brand(dark));
     ui.add_space(8.0 - ui.spacing().item_spacing.x);
-    ui.label(RichText::new("TurboDL").size(15.0).strong().color(p.text));
+    ui.label(
+        RichText::new("TurboDL")
+            .font(fonts::bold(15.0))
+            .color(p.text),
+    );
     ui.add_space(14.0);
 }
 

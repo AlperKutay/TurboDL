@@ -11,6 +11,7 @@ use eframe::egui::{
     RichText, Sense, Stroke, TextEdit, vec2,
 };
 
+use super::fonts;
 use super::icons::{self, IconName};
 use super::theme::{Palette, palette_of};
 
@@ -71,7 +72,7 @@ pub fn show_sized<S, A>(
                 })
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(title).size(16.0).strong().color(p.text));
+                        ui.label(RichText::new(title).font(fonts::bold(16.0)).color(p.text));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             close = close_button(ui, p);
                         });
