@@ -24,6 +24,7 @@ pub mod profile_list;
 pub mod reports;
 pub mod saved;
 pub mod saved_client;
+pub mod session;
 pub mod signed_out;
 pub mod tagged;
 pub mod texts;

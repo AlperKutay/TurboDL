@@ -17,6 +17,7 @@ path = "src/main.rs"
 winresource = "0.1"
 
 [dependencies]
+aes-gcm = "0.11"
 arboard = { version = "3", default-features = false }
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -24,6 +25,7 @@ dirs = "6"
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "glow", "wayland", "x11"] }
 egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
 getrandom = "0.4"
+keyring = "4"
 notify-rust = "4.19.0"
 opener = { version = "0.9", features = ["reveal"] }
 pollster = "0.4"

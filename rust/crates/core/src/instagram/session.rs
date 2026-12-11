@@ -1,0 +1,309 @@
+//! The Instagram session TurboDL reads pages with (TS `main/instagram/session.ts`): the browser's cookies (from the
+//! extension's cookie jars) or those of a sign-in in TurboDL. On disk only encrypted by the system; in memory only
+//! when it can't encrypt.
+//!
+//! The file (`instagram-session.bin`) holds the Rust app's own format, whatever `Crypt` writes: it is **not** the
+//! Electron app's Chromium os_crypt blob, and neither app can read the other's file.
+
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::model::BrowserCookie;
+
+/// The system's secret store as the session needs it (Electron's `safeStorage` in the TS).
+pub trait Crypt: Send + Sync {
+    fn available(&self) -> bool;
+    fn encrypt(&self, plain: &[u8]) -> io::Result<Vec<u8>>;
+    fn decrypt(&self, sealed: &[u8]) -> io::Result<Vec<u8>>;
+}
+
+fn is_instagram(domain: &str) -> bool {
+    let host = domain.trim_start_matches('.').to_lowercase();
+    host == "instagram.com" || host.ends_with(".instagram.com")
+}
+
+pub struct InstagramSession {
+    file: PathBuf,
+    crypt: Arc<dyn Crypt>,
+    jar: Vec<BrowserCookie>,
+}
+
+impl InstagramSession {
+    pub fn new(file: PathBuf, crypt: Arc<dyn Crypt>) -> Self {
+        Self {
+            file,
+            crypt,
+            jar: Vec::new(),
+        }
+    }
+
+    /// Reads what was kept; a missing or unreadable file is no session.
+    pub fn load(&mut self) {
+        self.jar = Vec::new();
+        if !self.file.exists() || !self.crypt.available() {
+            return;
+        }
+        let Ok(sealed) = fs::read(&self.file) else {
+            return;
+        };
+        let Ok(plain) = self.crypt.decrypt(&sealed) else {
+            return;
+        };
+        let Ok(serde_json::Value::Array(rows)) =
+            serde_json::from_slice::<serde_json::Value>(&plain)
+        else {
+            return;
+        };
+        // like the TS: rows that are not cookies (no string name and domain) are dropped, not fatal
+        self.jar = rows
+            .into_iter()
+            .filter_map(|row| serde_json::from_value(row).ok())
+            .collect();
+    }
+
+    pub fn cookies(&self) -> Vec<BrowserCookie> {
+        self.jar.clone()
+    }
+
+    /// A `sessionid` that hasn't expired, at the real time.
+    pub fn signed_in(&self) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64());
+        self.signed_in_at(now)
+    }
+
+    /// A `sessionid` that hasn't expired at `now_unix_secs`.
+    pub fn signed_in_at(&self, now_unix_secs: f64) -> bool {
+        self.jar.iter().any(|c| {
+            c.name == "sessionid"
+                && !c.value.is_empty()
+                && (c.expires == 0.0 || c.expires > now_unix_secs)
+        })
+    }
+
+    /// Takes a jar's Instagram cookies when they hold a session; a jar without one leaves the kept session alone.
+    /// The session is kept in memory even when writing it to disk fails (that error is returned).
+    pub fn take(&mut self, jar: &[BrowserCookie]) -> io::Result<bool> {
+        let mine: Vec<BrowserCookie> = jar
+            .iter()
+            .filter(|c| is_instagram(&c.domain))
+            .cloned()
+            .collect();
+        if !mine
+            .iter()
+            .any(|c| c.name == "sessionid" && !c.value.is_empty())
+        {
+            return Ok(false);
+        }
+        self.jar = mine;
+        self.save()?;
+        Ok(true)
+    }
+
+    /// Forgets the session, in memory and on disk.
+    pub fn clear(&mut self) {
+        self.jar = Vec::new();
+        let _ = fs::remove_file(&self.file);
+    }
+
+    fn save(&self) -> io::Result<()> {
+        if !self.crypt.available() {
+            return Ok(());
+        }
+        if let Some(dir) = self.file.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let json = serde_json::to_vec(&self.jar).map_err(io::Error::other)?;
+        let sealed = self.crypt.encrypt(&json)?;
+        let tmp = self.file.with_extension("bin.tmp");
+        fs::write(&tmp, sealed)?;
+        fs::rename(&tmp, &self.file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reversible and unreadable enough to show the file never holds the cookies as written.
+    struct Xor(bool);
+    impl Crypt for Xor {
+        fn available(&self) -> bool {
+            self.0
+        }
+        fn encrypt(&self, plain: &[u8]) -> io::Result<Vec<u8>> {
+            Ok(plain.iter().map(|b| b ^ 0x5a).collect())
+        }
+        fn decrypt(&self, sealed: &[u8]) -> io::Result<Vec<u8>> {
+            self.encrypt(sealed)
+        }
+    }
+
+    fn cookie(name: &str, value: &str, domain: &str, expires: f64) -> BrowserCookie {
+        BrowserCookie {
+            domain: domain.into(),
+            host_only: false,
+            path: "/".into(),
+            secure: true,
+            expires,
+            name: name.into(),
+            value: value.into(),
+            http_only: None,
+            same_site: None,
+        }
+    }
+    fn ig(name: &str, value: &str) -> BrowserCookie {
+        cookie(name, value, ".instagram.com", 0.0)
+    }
+    fn session_cookie() -> BrowserCookie {
+        ig("sessionid", "secret-session-value")
+    }
+
+    fn fixture(available: bool) -> (tempfile::TempDir, PathBuf, InstagramSession) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("instagram-session.bin");
+        let session = InstagramSession::new(file.clone(), Arc::new(Xor(available)));
+        (dir, file, session)
+    }
+
+    #[test]
+    fn keeps_only_instagrams_cookies_from_a_jar() {
+        let (_d, _f, mut s) = fixture(true);
+        let jar = [
+            session_cookie(),
+            cookie("csrftoken", "c", "www.instagram.com", 0.0),
+            cookie("SID", "g", ".google.com", 0.0),
+            cookie("x", "y", "notinstagram.com", 0.0),
+        ];
+        assert!(s.take(&jar).unwrap());
+        let names: Vec<String> = s.cookies().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["sessionid", "csrftoken"]);
+        assert!(s.signed_in());
+    }
+
+    #[test]
+    fn keeps_a_working_session_when_a_jar_comes_without_sessionid() {
+        let (_d, _f, mut s) = fixture(true);
+        s.take(&[session_cookie(), ig("csrftoken", "c")]).unwrap();
+        assert!(!s.take(&[ig("csrftoken", "other"), ig("mid", "m")]).unwrap());
+        assert!(!s.take(&[ig("sessionid", "")]).unwrap());
+        let kept = s
+            .cookies()
+            .into_iter()
+            .find(|c| c.name == "csrftoken")
+            .unwrap();
+        assert_eq!(kept.value, "c");
+        assert!(s.signed_in());
+    }
+
+    #[test]
+    fn keeps_the_cookies_encrypted_on_disk_and_reads_them_back() {
+        let (_d, file, mut s) = fixture(true);
+        s.take(&[session_cookie()]).unwrap();
+        let on_disk = fs::read(&file).unwrap();
+        assert!(!String::from_utf8_lossy(&on_disk).contains("secret-session-value"));
+        let mut again = InstagramSession::new(file, Arc::new(Xor(true)));
+        again.load();
+        assert!(again.signed_in());
+        assert_eq!(again.cookies()[0].value, "secret-session-value");
+    }
+
+    #[test]
+    fn keeps_them_in_memory_only_when_the_system_cant_encrypt() {
+        let (_d, file, mut s) = fixture(false);
+        assert!(s.take(&[session_cookie()]).unwrap());
+        assert!(s.signed_in());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn counts_an_expired_session_as_signed_out() {
+        let (_d, _f, mut s) = fixture(true);
+        s.take(&[cookie("sessionid", "v", ".instagram.com", 1_000_000.0)])
+            .unwrap();
+        assert!(!s.signed_in_at(2_000_000_000.0));
+        assert!(s.signed_in_at(500_000.0));
+    }
+
+    #[test]
+    fn reads_a_broken_file_as_signed_out() {
+        let (_d, file, mut s) = fixture(true);
+        fs::write(&file, b"not ours").unwrap();
+        s.load();
+        assert!(!s.signed_in());
+        assert!(s.cookies().is_empty());
+    }
+
+    #[test]
+    fn reads_a_file_that_does_not_decrypt_as_signed_out() {
+        struct Refuses;
+        impl Crypt for Refuses {
+            fn available(&self) -> bool {
+                true
+            }
+            fn encrypt(&self, plain: &[u8]) -> io::Result<Vec<u8>> {
+                Ok(plain.to_vec())
+            }
+            fn decrypt(&self, _: &[u8]) -> io::Result<Vec<u8>> {
+                Err(io::Error::other("the key is gone"))
+            }
+        }
+        let (_d, file, mut s) = fixture(true);
+        s.take(&[session_cookie()]).unwrap();
+        let mut lost = InstagramSession::new(file, Arc::new(Refuses));
+        lost.load();
+        assert!(!lost.signed_in());
+    }
+
+    #[test]
+    fn drops_rows_that_are_not_cookies_when_loading() {
+        let (_d, file, mut s) = fixture(true);
+        let rows = serde_json::json!([
+            {"name": 5, "domain": ".instagram.com"},
+            {"domain": ".instagram.com"},
+            "junk",
+            serde_json::to_value(session_cookie()).unwrap()
+        ]);
+        fs::write(
+            &file,
+            Xor(true).encrypt(rows.to_string().as_bytes()).unwrap(),
+        )
+        .unwrap();
+        s.load();
+        assert_eq!(s.cookies().len(), 1);
+        assert!(s.signed_in());
+    }
+
+    #[test]
+    fn load_without_encryption_reads_nothing() {
+        let (_d, file, mut s) = fixture(true);
+        s.take(&[session_cookie()]).unwrap();
+        let mut off = InstagramSession::new(file, Arc::new(Xor(false)));
+        off.load();
+        assert!(!off.signed_in());
+    }
+
+    #[test]
+    fn forgets_everything_on_clear() {
+        let (_d, file, mut s) = fixture(true);
+        s.take(&[session_cookie()]).unwrap();
+        assert!(file.exists());
+        s.clear();
+        assert!(!s.signed_in());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_session_in_memory_and_reports_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // the "file" is a directory: the rename fails
+        let blocked = dir.path().join("blocked.bin");
+        fs::create_dir(&blocked).unwrap();
+        let mut s = InstagramSession::new(blocked, Arc::new(Xor(true)));
+        assert!(s.take(&[session_cookie()]).is_err());
+        assert!(s.signed_in());
+    }
+}
