@@ -31,7 +31,7 @@ pub enum Json {
 pub type JsonObject = IndexMap<String, Json>;
 
 /// Nesting deeper than this does not parse.
-pub const MAX_DEPTH: usize = 512;
+pub const MAX_DEPTH: usize = 256;
 
 /// The largest integer a double holds exactly (`Number.MAX_SAFE_INTEGER`).
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;

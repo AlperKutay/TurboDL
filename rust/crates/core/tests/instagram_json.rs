@@ -235,7 +235,7 @@ fn gives_up_on_documents_nested_past_the_limit() {
 }
 
 #[test]
-fn reads_and_searches_the_deepest_document_it_takes_on_a_one_megabyte_stack() {
+fn reads_and_searches_the_deepest_document_it_takes_on_half_a_megabyte_of_stack() {
     let nested = |levels: usize| {
         format!(
             "{}{{}}{}",
@@ -244,7 +244,7 @@ fn reads_and_searches_the_deepest_document_it_takes_on_a_one_megabyte_stack() {
         )
     };
     std::thread::Builder::new()
-        .stack_size(1 << 20)
+        .stack_size(1 << 19)
         .spawn(move || {
             let deepest = parse_documents(&[nested(MAX_DEPTH + 1)]);
             assert_eq!(objects_in(&deepest, |_| true).len(), MAX_DEPTH + 1);
