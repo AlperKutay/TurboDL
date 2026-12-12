@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Align, Layout, RichText, Stroke, vec2};
-use turbodl_core::instagram::backup::BackupView;
 use turbodl_core::instagram::backups::BackupPlan;
 use turbodl_core::instagram::options::ProfileSaveOptions;
 use turbodl_core::instagram::profile::Highlight;
@@ -17,14 +16,14 @@ use super::grid::{self, PressPreview, Tile};
 use super::options_confirm::{OptionsConfirm, OptionsEvent};
 use super::pictures::Pictures;
 use super::post_grid::{self, PICK_BAR_HEIGHT};
-use super::profile_posts::{PlanOf, Resumes, SideEvent, ask_confirm, read_plan};
+use super::profile_posts::{PlanOf, Resumes, SideContext, SideEvent, ask_confirm, read_plan};
+use super::profile_view::SLOW_DOWN;
 use super::state::highlight::{HighlightsRead, read_highlights, toggle_pick, unopened_error};
 use crate::core::{AppCore, Reply};
 use crate::ui::modals::{ButtonKind, button, link_button_enabled};
 use crate::ui::theme::palette_of;
 
 pub const NONE: &str = "No highlights";
-const SLOW_DOWN: &str = "Instagram asked TurboDL to slow down. Try again later.";
 
 /// How Next ended: the picker opened (or why not), or the reading stopped short.
 #[derive(Debug)]
@@ -148,19 +147,16 @@ impl ProfileHighlights {
         }));
     }
 
-    /// Draws the side. `backing_up`: a backup runs, or the screen's goes on between its parts; `busy`: a sign-in is
-    /// going on.
-    #[allow(clippy::too_many_arguments)]
-    pub fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        core: &Arc<AppCore>,
-        pictures: &Pictures,
-        backup: Option<&BackupView>,
-        backing_up: bool,
-        save_options: ProfileSaveOptions,
-        busy: bool,
-    ) -> Option<SideEvent> {
+    /// Draws the side: its backup button and dialog, the tiles and the pick bar (or the reading's).
+    pub fn show(&mut self, ui: &mut egui::Ui, cx: &SideContext) -> Option<SideEvent> {
+        let SideContext {
+            core,
+            pictures,
+            backup,
+            backing_up,
+            save_options,
+            busy,
+        } = *cx;
         self.poll(save_options);
         let p = palette_of(ui);
         if self.highlights.is_empty() {

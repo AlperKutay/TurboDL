@@ -101,6 +101,20 @@ pub enum SideEvent {
     SignIn,
 }
 
+/// What the profile's screen draws a side (Posts or Highlights) with.
+pub struct SideContext<'a> {
+    pub core: &'a Arc<AppCore>,
+    pub pictures: &'a Pictures,
+    /// The running or last backup.
+    pub backup: Option<&'a BackupView>,
+    /// A backup runs, or the screen's goes on between its parts.
+    pub backing_up: bool,
+    /// What the backups' dialogs start from.
+    pub save_options: ProfileSaveOptions,
+    /// A sign-in is going on.
+    pub busy: bool,
+}
+
 /// The Posts side's state.
 pub struct ProfilePosts {
     username: String,
@@ -154,19 +168,16 @@ impl ProfilePosts {
         }
     }
 
-    /// Draws the side: its backup button and dialog, the grid and the pick bar. `backing_up`: a backup runs, or the
-    /// screen's goes on between its parts; `busy`: a sign-in is going on.
-    #[allow(clippy::too_many_arguments)]
-    pub fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        core: &Arc<AppCore>,
-        pictures: &Pictures,
-        backup: Option<&BackupView>,
-        backing_up: bool,
-        save_options: ProfileSaveOptions,
-        busy: bool,
-    ) -> Option<SideEvent> {
+    /// Draws the side: its backup button and dialog, the grid and the pick bar.
+    pub fn show(&mut self, ui: &mut egui::Ui, cx: &SideContext) -> Option<SideEvent> {
+        let SideContext {
+            core,
+            pictures,
+            backup,
+            backing_up,
+            save_options,
+            busy,
+        } = *cx;
         self.poll(save_options);
         let mut event = None;
         let username = &self.username;

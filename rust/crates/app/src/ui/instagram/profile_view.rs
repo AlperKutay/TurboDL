@@ -18,7 +18,7 @@ use super::backup::BackupPanel;
 use super::grid::paint_cover;
 use super::pictures::{COVER, Pictures};
 use super::profile_highlights::ProfileHighlights;
-use super::profile_posts::{ProfilePosts, SideEvent};
+use super::profile_posts::{ProfilePosts, SideContext, SideEvent};
 use super::save_options::from_settings;
 use super::state::grouped;
 use crate::core::{AppCore, Reply};
@@ -30,7 +30,8 @@ use crate::ui::theme::{BODY_SIZE, palette_of};
 pub const READING: &str = "Reading Instagram…";
 pub const SIGN_IN_PROMPT: &str = "Sign in to Instagram to see this profile's posts.";
 pub const PRIVATE: &str = "This account is private";
-const SLOW_DOWN: &str = "Instagram asked TurboDL to slow down. Try again later.";
+/// The profile's and its highlights' reads (TS `ProfileView.tsx`'s words, not core's).
+pub const SLOW_DOWN: &str = "Instagram asked TurboDL to slow down. Try again later.";
 
 /// The two sides of a profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,28 +244,18 @@ impl ProfileScreen {
             }
         });
         // a backup runs, or the screen's goes on between its parts: no other starts
-        let backing_up = backup.is_some_and(|b| b.state == BackupState::Running)
-            || screen.is_some_and(|s| s.state == ScreenBackupState::Running);
-        let save_options = from_settings(&state.settings.instagram_save);
+        let cx = SideContext {
+            core,
+            pictures,
+            backup,
+            backing_up: backup.is_some_and(|b| b.state == BackupState::Running)
+                || screen.is_some_and(|s| s.state == ScreenBackupState::Running),
+            save_options: from_settings(&state.settings.instagram_save),
+            busy: self.busy,
+        };
         let event = match self.tab {
-            Tab::Posts => loaded.posts.show(
-                ui,
-                core,
-                pictures,
-                backup,
-                backing_up,
-                save_options,
-                self.busy,
-            ),
-            Tab::Highlights => loaded.highlights.show(
-                ui,
-                core,
-                pictures,
-                backup,
-                backing_up,
-                save_options,
-                self.busy,
-            ),
+            Tab::Posts => loaded.posts.show(ui, &cx),
+            Tab::Highlights => loaded.highlights.show(ui, &cx),
         };
         if sign_in || event == Some(SideEvent::SignIn) {
             self.start_sign_in(core);
