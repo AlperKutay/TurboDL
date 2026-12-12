@@ -168,12 +168,33 @@ impl State {
         self.backup_source.as_ref().is_some_and(|b| same(b, source))
     }
 
-    /// Lets go of the open profile's page: the page to close, unless a running backup uses it (closed when the
-    /// backup ends instead).
+    /// Whether a backup holds `source`: the running one's page, or a racing backup's whose end wasn't seen yet.
+    fn is_kept(&self, source: &Arc<dyn ProfileSource>) -> bool {
+        self.is_backup(source) || self.replaced.iter().any(|r| same(r, source))
+    }
+
+    /// Whether anyone still holds `source` (the screen or a backup): its last holder closes it, once.
+    fn is_held(&self, source: &Arc<dyn ProfileSource>) -> bool {
+        self.is_current(source) || self.is_kept(source)
+    }
+
+    /// Lets go of the open profile's page: the page to close, unless a backup holds it (closed when that backup
+    /// ends instead).
     fn release(&mut self) -> Option<Arc<dyn ProfileSource>> {
         let source = self.current.take()?.source;
-        (!self.is_backup(&source)).then_some(source)
+        (!self.is_kept(&source)).then_some(source)
     }
+}
+
+/// `pages` without the ones met before (one page held in two places is closed once).
+fn once<T: ?Sized>(pages: impl IntoIterator<Item = Arc<T>>) -> Vec<Arc<T>> {
+    let mut seen: Vec<Arc<T>> = Vec::new();
+    for page in pages {
+        if !seen.iter().any(|s| same(s, &page)) {
+            seen.push(page);
+        }
+    }
+    seen
 }
 
 struct Inner {
@@ -547,10 +568,10 @@ impl ProfileService {
             )
         };
         let closer = &inner.reads.closer;
-        for page in released.into_iter().chain(backup).chain(replaced) {
+        for page in once(released.into_iter().chain(backup).chain(replaced)) {
             drop(closer.close_profile(page));
         }
-        for tagged in tagged.into_iter().chain(replaced_tagged) {
+        for tagged in once(tagged.into_iter().chain(replaced_tagged)) {
             drop(closer.close_tagged(tagged));
         }
     }
@@ -950,10 +971,7 @@ impl Inner {
     /// Closes a page `page_for` opened only for a backup that isn't using it; the screen's and a running backup's
     /// stay. The close goes on off-thread.
     fn let_go(&self, source: &Arc<dyn ProfileSource>) {
-        let close = {
-            let state = self.state();
-            !state.is_current(source) && !state.is_backup(source)
-        };
+        let close = !self.state().is_held(source);
         if close {
             drop(self.reads.closer.close_profile(source.clone()));
         }
@@ -975,7 +993,8 @@ impl Inner {
         }
         state.backup_source = None;
         if !state.is_current(source) {
-            return true;
+            // a racing backup may hold it still: its end closes it then
+            return !state.is_held(source);
         }
         if source.limited()
             && self.reads.signed_in()
@@ -1023,7 +1042,7 @@ impl Inner {
             let closing = {
                 let mut state = inner.state();
                 if take_out(&mut state.replaced, &source) {
-                    !state.is_current(&source) && !state.is_backup(&source)
+                    !state.is_held(&source)
                 } else {
                     inner.backup_ended(&mut state, &source)
                 }
@@ -1062,6 +1081,15 @@ impl Inner {
                     }
                     state.tagged_source = None;
                 }
+                // still held elsewhere: its last holder closes it
+                let held = state
+                    .tagged_source
+                    .as_ref()
+                    .is_some_and(|t| same(t, &tagged))
+                    || state.replaced_tagged.iter().any(|t| same(t, &tagged));
+                if held {
+                    return;
+                }
             }
             reads.closer.close_tagged(tagged).await;
         });
@@ -1071,10 +1099,10 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     //! The service's own state where no public path reaches it deterministically: two backups keeping pages in the
-    //! same moment, which only threads racing can bring about.
+    //! same moment, which only threads racing can bring about, and what the screen does with such a page meanwhile.
 
     use std::path::Path;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use async_trait::async_trait;
@@ -1088,19 +1116,38 @@ mod tests {
     use crate::instagram::ledger::LedgerStore;
     use crate::instagram::links::InstagramLink;
     use crate::instagram::pacer::SystemClock;
+    use crate::instagram::saved::SavedError;
     use crate::instagram::session::{Crypt, InstagramSession};
     use crate::model::BrowserCookie;
 
-    /// A page that counts its closes.
+    /// A page that counts its closes; its profile loads unless told to fail.
     #[derive(Default)]
     struct Page {
         closes: AtomicUsize,
+        fails: AtomicBool,
+    }
+
+    impl Page {
+        fn closes(&self) -> usize {
+            self.closes.load(Ordering::SeqCst)
+        }
     }
 
     #[async_trait]
     impl ProfileSource for Page {
         async fn profile(&self) -> Result<InstagramProfile, SourceError> {
-            Err("unused".into())
+            if self.fails.load(Ordering::SeqCst) {
+                return Err(Box::new(SavedError::new(SavedErrorKind::BadAnswer)));
+            }
+            Ok(InstagramProfile {
+                id: "1".into(),
+                username: "someone".into(),
+                full_name: String::new(),
+                is_private: false,
+                following: false,
+                picture: None,
+                post_count: None,
+            })
         }
         fn highlights(&self) -> Vec<Highlight> {
             Vec::new()
@@ -1129,10 +1176,34 @@ mod tests {
         }
     }
 
-    struct NoPages;
+    /// A tagged page that counts its closes.
+    #[derive(Default)]
+    struct Tagged {
+        closes: AtomicUsize,
+    }
 
     #[async_trait]
-    impl ProfilePages for NoPages {
+    impl TaggedSource for Tagged {
+        async fn load(&self) -> Result<(), SourceError> {
+            Ok(())
+        }
+        async fn page(
+            &self,
+            _cursor: Option<&str>,
+            _cancel: Option<&CancellationToken>,
+        ) -> Result<SavedPage, SavedError> {
+            Err(SavedError::new(SavedErrorKind::BadAnswer))
+        }
+        fn close(&self) {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Pages whose profiles load; tagged pages that load.
+    struct Pages;
+
+    #[async_trait]
+    impl ProfilePages for Pages {
         fn open(&self, _username: &str, _cookies: Vec<BrowserCookie>) -> Arc<dyn ProfileSource> {
             Arc::new(Page::default())
         }
@@ -1141,7 +1212,7 @@ mod tests {
             _username: &str,
             _cookies: Vec<BrowserCookie>,
         ) -> Arc<dyn TaggedSource> {
-            unreachable!("no tagged page here")
+            Arc::new(Tagged::default())
         }
         async fn find(
             &self,
@@ -1198,10 +1269,67 @@ mod tests {
         }
     }
 
-    fn service(dir: &Path) -> (ProfileService, Backups) {
+    struct Rig {
+        service: ProfileService,
+        backups: Backups,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Rig {
+        fn inner(&self) -> &Arc<Inner> {
+            &self.service.inner
+        }
+
+        /// Another backup is running: one that pages until stopped.
+        async fn running(&self) {
+            let target = BackupTarget::new("profile-1", BackupKind::Profile, "other", "dl");
+            let again: Again = Arc::new(|| async { StartResult::Ok }.boxed());
+            let started = self
+                .backups
+                .start(target, Arc::new(Endless), again, None)
+                .await;
+            assert!(started.is_ok());
+        }
+
+        /// The service's own tasks (the backups' ends seen) have run, and the closes they began are done.
+        async fn settle(&self) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.service.pages_closed().await;
+        }
+
+        /// The running backup stops, and its end is seen.
+        async fn stop(&self) {
+            self.backups.stop().await;
+            self.settle().await;
+        }
+
+        /// The screen shows `page` as `key`'s profile.
+        fn show(&self, key: &str, page: &Arc<Page>) {
+            let source: Arc<dyn ProfileSource> = page.clone();
+            self.inner().state().current = Some(Current {
+                key: key.into(),
+                source,
+                stale: false,
+            });
+        }
+
+        /// The running backup kept `others` (the screen's page); then this one's backup kept a page of its own before
+        /// the other's end was seen, so `others` is in `replaced`.
+        fn kept_in_a_race(&self, others: &Arc<Page>) -> Arc<Page> {
+            let inner = self.inner();
+            inner.keep_until_settled(others.clone(), "sample.user".into());
+            let ours = Arc::new(Page::default());
+            inner.keep_until_settled(ours.clone(), "x".into());
+            assert_eq!(inner.state().replaced.len(), 1);
+            ours
+        }
+    }
+
+    fn rig() -> Rig {
+        let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(SystemClock::new());
         let pacer = Arc::new(InstagramPacer::new(clock.clone()));
-        let ledgers = LedgerStore::new(dir.join("instagram-backups"));
+        let ledgers = LedgerStore::new(dir.path().join("instagram-backups"));
         let backups = Backups::new(BackupsDeps {
             ledgers: Arc::new(ledgers.clone()),
             fetch: Arc::new(NoFetch),
@@ -1221,53 +1349,117 @@ mod tests {
         });
         let service = ProfileService::new(ProfileServiceDeps {
             session: Arc::new(std::sync::RwLock::new(InstagramSession::new(
-                dir.join("instagram-session.bin"),
+                dir.path().join("instagram-session.bin"),
                 Arc::new(NoStore),
             ))),
-            pages: Arc::new(NoPages),
+            pages: Arc::new(Pages),
             by_account: Arc::new(|| true),
             pacer,
             backups: backups.clone(),
-            index: ProfileIndex::new(dir.join("instagram-profiles.json"), ledgers),
+            index: ProfileIndex::new(dir.path().join("instagram-profiles.json"), ledgers),
             base_dir: Arc::new(|| PathBuf::from("dl")),
             now: Arc::new(|| 0),
             lane,
         });
-        (service, backups)
+        Rig {
+            service,
+            backups,
+            _dir: dir,
+        }
     }
 
     #[tokio::test]
     async fn closes_a_page_another_backup_kept_only_once_that_backup_has_ended() {
         // another thread's backup started and kept its page after this one's start ended (this run was over at once)
         // and before this one kept its own: the other's page is still in use until the other ends
-        let dir = tempfile::tempdir().unwrap();
-        let (service, backups) = service(dir.path());
-        let inner = &service.inner;
-        let target = BackupTarget::new("profile-1", BackupKind::Profile, "other", dir.path());
-        let again: Again = Arc::new(|| async { StartResult::Ok }.boxed());
-        assert!(
-            backups
-                .start(target, Arc::new(Endless), again, None)
-                .await
-                .is_ok()
-        );
+        let rig = rig();
+        rig.running().await;
         let others = Arc::new(Page::default());
-        inner.keep_until_settled(others.clone(), "other".into());
-        let ours = Arc::new(Page::default());
-        inner.keep_until_settled(ours.clone(), "sample.user".into());
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        service.pages_closed().await;
-        assert_eq!(others.closes.load(Ordering::SeqCst), 0);
+        let ours = rig.kept_in_a_race(&others);
+        rig.settle().await;
+        assert_eq!(others.closes(), 0);
         // once the other ends, its page goes, as does this one's
-        backups.stop().await;
-        for _ in 0..200 {
-            service.pages_closed().await;
-            if others.closes.load(Ordering::SeqCst) == 1 && ours.closes.load(Ordering::SeqCst) == 1
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        rig.stop().await;
+        assert_eq!((others.closes(), ours.closes()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn keeps_a_racing_backups_page_the_screen_closes_until_that_backup_ends() {
+        let rig = rig();
+        rig.running().await;
+        let others = Arc::new(Page::default());
+        rig.show("sample.user", &others);
+        let ours = rig.kept_in_a_race(&others);
+        rig.service.close("sample.user");
+        rig.settle().await;
+        assert_eq!(others.closes(), 0);
+        rig.stop().await;
+        assert_eq!((others.closes(), ours.closes()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn keeps_a_racing_backups_page_when_the_screen_opens_another_profile_until_that_backup_ends()
+     {
+        let rig = rig();
+        rig.running().await;
+        let others = Arc::new(Page::default());
+        rig.show("sample.user", &others);
+        let ours = rig.kept_in_a_race(&others);
+        assert!(matches!(
+            rig.service.load("other.user").await,
+            ProfileResult::Profile { .. }
+        ));
+        rig.settle().await;
+        assert_eq!(others.closes(), 0);
+        rig.stop().await;
+        assert_eq!((others.closes(), ours.closes()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn keeps_a_racing_backups_page_whose_load_on_the_screen_failed_until_that_backup_ends() {
+        let rig = rig();
+        rig.running().await;
+        let others = Arc::new(Page::default());
+        rig.show("sample.user", &others);
+        let ours = rig.kept_in_a_race(&others);
+        others.fails.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            rig.service.load("sample.user").await,
+            ProfileResult::Failed { .. }
+        ));
+        rig.settle().await;
+        assert_eq!(others.closes(), 0);
+        rig.stop().await;
+        assert_eq!((others.closes(), ours.closes()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn closes_every_page_exactly_once_when_the_app_quits_mid_race() {
+        let rig = rig();
+        rig.running().await;
+        let others = Arc::new(Page::default());
+        rig.show("sample.user", &others);
+        let ours = rig.kept_in_a_race(&others);
+        rig.service.close_all();
+        rig.settle().await;
+        assert_eq!((others.closes(), ours.closes()), (1, 1));
+        rig.stop().await;
+        assert_eq!((others.closes(), ours.closes()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn closes_a_tagged_page_another_backup_kept_only_once_that_backup_has_ended() {
+        let rig = rig();
+        rig.running().await;
+        let inner = rig.inner();
+        let others = Arc::new(Tagged::default());
+        inner.keep_tagged_until_settled(others.clone());
+        let ours = Arc::new(Tagged::default());
+        inner.keep_tagged_until_settled(ours.clone());
+        assert_eq!(inner.state().replaced_tagged.len(), 1);
+        rig.settle().await;
+        assert_eq!(others.closes.load(Ordering::SeqCst), 0);
+        rig.stop().await;
         assert_eq!(others.closes.load(Ordering::SeqCst), 1);
         assert_eq!(ours.closes.load(Ordering::SeqCst), 1);
     }
