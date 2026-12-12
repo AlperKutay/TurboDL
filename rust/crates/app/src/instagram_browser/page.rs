@@ -201,6 +201,8 @@ impl CdpPage {
     }
 
     async fn open(&self, url: &str) -> Result<(), String> {
+        // passed on as it is: the profile service tells "no browser installed" (`NO_BROWSER`, which ends a backup, a
+        // list or picks) from every other failure to open (a page that showed nothing) by this exact text
         let executable = self.shared.executable()?;
         // every early way out below drops the browser (kill, wait, remove its profile: up to 15 s) off this thread
         let chrome = OffThread::new(
@@ -821,6 +823,7 @@ impl PageDriver for CdpPage {
         if self.inner().closed.load(Ordering::SeqCst) {
             return Ok(());
         }
+        // its error unchanged: `NO_BROWSER` must reach the finder word for word (see `open`)
         self.open(url).await
     }
 

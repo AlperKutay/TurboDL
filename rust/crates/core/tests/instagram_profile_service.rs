@@ -481,7 +481,7 @@ async fn opens_no_tagged_page_of_a_private_profile_or_while_instagrams_slow_down
 }
 
 #[tokio::test]
-async fn paces_the_tagged_page_after_the_profiles_and_continues_a_tagged_backup() {
+async fn continues_a_tagged_backup_through_a_tagged_page_of_its_own() {
     let rig = signed_in(with_tagged(Ok(vec![vec![photo_post("t1")]])));
     let gate = rig.cdn.hold();
     assert!(
