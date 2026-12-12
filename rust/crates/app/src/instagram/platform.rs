@@ -207,6 +207,43 @@ impl ProfilePages for NoPages {
     }
 }
 
+/// What `NoInstagram`'s transports answer: nothing reaches the network.
+pub const NOT_READ: &str = "Instagram isn't read in this run.";
+
+/// Without Instagram: no request goes out.
+struct Refuses;
+
+#[async_trait]
+impl HttpGet for Refuses {
+    async fn get(
+        &self,
+        _url: &str,
+        _headers: &turbodl_core::engine::http::Headers,
+        _cancel: &CancellationToken,
+    ) -> Result<
+        turbodl_core::instagram::saved_client::HttpAnswer,
+        turbodl_core::engine::http::EngineError,
+    > {
+        Err(turbodl_core::engine::http::EngineError::Other(
+            NOT_READ.into(),
+        ))
+    }
+}
+
+#[async_trait]
+impl MediaFetch for Refuses {
+    async fn fetch(
+        &self,
+        _url: &str,
+        _file: &Path,
+        _headers: &turbodl_core::engine::http::Headers,
+        _progress: &(dyn Fn(f64) + Send + Sync),
+        _cancel: &CancellationToken,
+    ) -> Result<(), SourceError> {
+        Err(NOT_READ.into())
+    }
+}
+
 /// Without Instagram: the sign-in window is closed at once.
 struct NoSignIn;
 
@@ -222,7 +259,8 @@ impl SignInWindow for NoSignIn {
 }
 
 /// Reads nothing of Instagram (TS `NO_INSTAGRAM`): links find nothing, sign-in gives nothing, the session stays in
-/// memory. What `StartOptions` holds unless the app (or a test) brings a platform.
+/// memory, and no request reaches the network (Saved's REST calls and the CDN fetches fail with [`NOT_READ`]).
+/// What `StartOptions` holds unless the app (or a test) brings a platform.
 pub struct NoInstagram;
 
 impl InstagramPlatform for NoInstagram {
@@ -236,6 +274,14 @@ impl InstagramPlatform for NoInstagram {
 
     fn crypt(&self) -> Arc<dyn Crypt> {
         Arc::new(MemoryCrypt)
+    }
+
+    fn get(&self) -> Box<dyn HttpGet> {
+        Box::new(Refuses)
+    }
+
+    fn fetch(&self) -> Arc<dyn MediaFetch> {
+        Arc::new(Refuses)
     }
 }
 
@@ -349,24 +395,33 @@ impl BrowserPlatform {
     }
 }
 
-/// What a run reads Instagram with (TS `index.ts`): the installed Chrome or Edge and the OS keyring. A test run
-/// (`TURBODL_USER_DATA`, `test_run`) never uses the keyring (its entry is per OS user, not per data folder: such a
-/// run's sign-out would forget the installed app's key) and may stand Instagram in with the demo
-/// (`TURBODL_INSTAGRAM_DEMO_BASE`, signed in unless `TURBODL_INSTAGRAM_DEMO_SIGNED_OUT=1`) or point the pages at a
-/// stand-in site (`TURBODL_INSTAGRAM_SITE`). `TURBODL_INSTAGRAM_REPORTS` keeps what a post's page held when nothing
-/// was found. `var` reads the environment.
-pub fn for_run(
-    data_dir: &Path,
-    test_run: bool,
-    var: impl Fn(&str) -> Option<String>,
-) -> Arc<dyn InstagramPlatform> {
+/// What a run reads Instagram with (TS `index.ts`), decided before anything is built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunPlan {
+    /// Test runs only: the demo (`TURBODL_INSTAGRAM_DEMO_BASE`), signed in unless `TURBODL_INSTAGRAM_DEMO_SIGNED_OUT=1`.
+    Demo { base: String, signed_out: bool },
+    /// The installed Chrome or Edge; the OS keyring when `keyring`, a stand-in site in test runs only.
+    Browser {
+        keyring: bool,
+        test_site: Option<String>,
+        reports_dir: Option<PathBuf>,
+    },
+}
+
+/// The plan of a run: the installed Chrome or Edge and the OS keyring. A test run (`TURBODL_USER_DATA`, `test_run`)
+/// never uses the keyring (its entry is per OS user, not per data folder: such a run's sign-out would forget the
+/// installed app's key) and may stand Instagram in with the demo (`TURBODL_INSTAGRAM_DEMO_BASE`) or point the pages
+/// at a stand-in site (`TURBODL_INSTAGRAM_SITE`); a normal run ignores both. `TURBODL_INSTAGRAM_REPORTS` keeps what
+/// a post's page held when nothing was found. `var` reads the environment; an empty value is none.
+pub fn run_plan(test_run: bool, var: impl Fn(&str) -> Option<String>) -> RunPlan {
     let var = |name: &str| var(name).filter(|v| !v.is_empty());
     if test_run && let Some(base) = var("TURBODL_INSTAGRAM_DEMO_BASE") {
-        let signed_out = var("TURBODL_INSTAGRAM_DEMO_SIGNED_OUT").as_deref() == Some("1");
-        return Arc::new(super::demo::DemoPlatform::new(&base, signed_out));
+        return RunPlan::Demo {
+            base,
+            signed_out: var("TURBODL_INSTAGRAM_DEMO_SIGNED_OUT").as_deref() == Some("1"),
+        };
     }
-    Arc::new(BrowserPlatform::new(BrowserPlatformOptions {
-        data_dir: data_dir.to_path_buf(),
+    RunPlan::Browser {
         keyring: !test_run,
         test_site: if test_run {
             var("TURBODL_INSTAGRAM_SITE")
@@ -374,7 +429,38 @@ pub fn for_run(
             None
         },
         reports_dir: var("TURBODL_INSTAGRAM_REPORTS").map(PathBuf::from),
-    }))
+    }
+}
+
+impl RunPlan {
+    /// What to say at start when the session is kept in memory only because this is a test run.
+    pub fn memory_only_note(&self) -> Option<&'static str> {
+        match self {
+            RunPlan::Browser { keyring: true, .. } => None,
+            _ => Some(
+                "A test run (TURBODL_USER_DATA): the Instagram session is kept in memory only, never in the system keyring.",
+            ),
+        }
+    }
+
+    /// The platform the plan says (only a normal run's holds the keyring).
+    pub fn platform(self, data_dir: &Path) -> Arc<dyn InstagramPlatform> {
+        match self {
+            RunPlan::Demo { base, signed_out } => {
+                Arc::new(super::demo::DemoPlatform::new(&base, signed_out))
+            }
+            RunPlan::Browser {
+                keyring,
+                test_site,
+                reports_dir,
+            } => Arc::new(BrowserPlatform::new(BrowserPlatformOptions {
+                data_dir: data_dir.to_path_buf(),
+                keyring,
+                test_site,
+                reports_dir,
+            })),
+        }
+    }
 }
 
 /// `<data dir>/instagram-reports`: the tagged pages' reports.
@@ -426,16 +512,86 @@ impl InstagramPlatform for BrowserPlatform {
 mod tests {
     use super::*;
 
-    /// Only test runs are asked here: a normal run's platform holds the OS keyring, which tests never touch.
-    fn test_run_with(vars: &[(&str, &str)]) -> Arc<dyn InstagramPlatform> {
+    fn plan_with(test_run: bool, vars: &[(&str, &str)]) -> RunPlan {
         let vars: Vec<(String, String)> = vars
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        let dir = tempfile::tempdir().unwrap();
-        for_run(dir.path(), true, move |name| {
+        run_plan(test_run, move |name| {
             vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
         })
+    }
+
+    /// Only test runs' platforms are built here: a normal run's holds the OS keyring, which tests never touch.
+    fn test_run_with(vars: &[(&str, &str)]) -> Arc<dyn InstagramPlatform> {
+        let dir = tempfile::tempdir().unwrap();
+        plan_with(true, vars).platform(dir.path())
+    }
+
+    /// The plan alone (no keyring built): a normal run keeps the session in the keyring and reads Instagram itself,
+    /// whatever test variables are set; a test run never uses the keyring, and says so.
+    #[test]
+    fn only_a_normal_run_plans_the_keyring() {
+        let all = [
+            ("TURBODL_INSTAGRAM_DEMO_BASE", "http://127.0.0.1:9"),
+            ("TURBODL_INSTAGRAM_SITE", "http://127.0.0.1:8"),
+            ("TURBODL_INSTAGRAM_REPORTS", "reports"),
+        ];
+        let normal = plan_with(false, &all);
+        assert_eq!(
+            normal,
+            RunPlan::Browser {
+                keyring: true,
+                test_site: None,
+                reports_dir: Some(PathBuf::from("reports")),
+            }
+        );
+        assert_eq!(normal.memory_only_note(), None);
+        assert_eq!(
+            plan_with(true, &all[1..]),
+            RunPlan::Browser {
+                keyring: false,
+                test_site: Some("http://127.0.0.1:8".into()),
+                reports_dir: Some(PathBuf::from("reports")),
+            }
+        );
+        let demo = plan_with(true, &all);
+        assert_eq!(
+            demo,
+            RunPlan::Demo {
+                base: "http://127.0.0.1:9".into(),
+                signed_out: false,
+            }
+        );
+        assert!(demo.memory_only_note().is_some());
+        assert!(plan_with(true, &[]).memory_only_note().is_some());
+    }
+
+    /// Without Instagram nothing reaches the network: no test can ever ask instagram.com anything.
+    #[tokio::test]
+    async fn without_instagram_nothing_is_asked_of_the_network() {
+        let get = NoInstagram.get();
+        let asked = get
+            .get(
+                "https://www.instagram.com/api/v1/feed/saved/posts/",
+                &Default::default(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(asked.unwrap_err().to_string(), NOT_READ);
+        let dir = tempfile::tempdir().unwrap();
+        let fetched = NoInstagram
+            .fetch()
+            .fetch(
+                "https://scontent.cdninstagram.com/a.jpg",
+                &dir.path().join("a.jpg"),
+                &Default::default(),
+                &|_| {},
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(fetched.unwrap_err().to_string(), NOT_READ);
+        assert!(!dir.path().join("a.jpg").exists());
     }
 
     #[test]

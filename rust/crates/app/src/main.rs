@@ -105,14 +105,17 @@ fn main() {
         Err(err) => fail(alert, &format!("Cannot start the runtime: {err}"), 1),
     };
     let paths = AppPaths::from_env();
+    // test runs (TURBODL_USER_DATA) never get the keyring, and say so
+    let plan =
+        turbodl_app::instagram::platform::run_plan(test_run(), |name| std::env::var(name).ok());
+    if let Some(note) = plan.memory_only_note() {
+        eprintln!("{note}");
+    }
     let options = StartOptions {
         port: args.port,
         launch_at_login: system_launch_at_login(),
         power: power_runner(args.headless),
-        // test runs (TURBODL_USER_DATA) never get the keyring (`for_run`)
-        instagram: turbodl_app::instagram::platform::for_run(&paths.data_dir, test_run(), |name| {
-            std::env::var(name).ok()
-        }),
+        instagram: plan.platform(&paths.data_dir),
         ..StartOptions::default()
     };
     let data_dir = paths.data_dir.clone();
