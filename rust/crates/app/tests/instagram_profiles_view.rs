@@ -6,7 +6,7 @@ mod ig_shell;
 
 use std::time::{Duration, Instant};
 
-use eframe::egui::{Event, FullOutput, Key};
+use eframe::egui::{Event, FullOutput, Key, Rect, Vec2};
 use ig_shell::{Shell, has, has_text, nodes, top};
 use turbodl_core::instagram::options::{DEFAULT_SAVE_OPTIONS, ProfileSaveOptions};
 
@@ -44,6 +44,24 @@ fn back_up(s: &Shell, username: &str) {
         assert!(Instant::now() < deadline, "{username}'s backup within 10 s");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A backed-up profile's row: the widest node named after it (the row; its @name label is inside it).
+fn row_of(out: &FullOutput, username: &str) -> Rect {
+    nodes(out, &format!("@{username}"))
+        .into_iter()
+        .map(|n| n.rect)
+        .max_by(|a, b| a.width().total_cmp(&b.width()))
+        .unwrap_or_else(|| panic!("no row of @{username}"))
+}
+
+/// The Remove beside `row`.
+fn remove_beside(out: &FullOutput, row: Rect) -> Rect {
+    nodes(out, "Remove")
+        .into_iter()
+        .map(|n| n.rect)
+        .find(|r| r.center().y > row.min.y && r.center().y < row.max.y && r.min.x > row.max.x)
+        .unwrap_or_else(|| panic!("no Remove beside {row:?}"))
 }
 
 /// Types `text` into the field.
@@ -156,19 +174,64 @@ fn backed_up_profiles_are_listed_newest_run_first_and_removed_after_asking() {
         line.min.x > names.max.x,
         "line at {line:?}, names at {names:?}"
     );
+    // the rows line up, each Remove centred beside its row
+    let (person, plain) = (row_of(&out, "demo.person"), row_of(&out, "demo.plain"));
+    assert!(
+        (person.min.x - plain.min.x).abs() < 0.5,
+        "{person:?} {plain:?}"
+    );
+    assert!(
+        (person.max.x - plain.max.x).abs() < 0.5,
+        "{person:?} {plain:?}"
+    );
+    for row in [person, plain] {
+        let remove = remove_beside(&out, row);
+        assert!(
+            (remove.center().y - row.center().y).abs() < 1.5,
+            "{remove:?} beside {row:?}"
+        );
+        assert!(remove.min.x > row.max.x, "{remove:?} beside {row:?}");
+    }
     // demo.person's Remove asks first; Cancel leaves it
-    let person = top(&out, "@demo.person").rect;
-    let remove = |out: &FullOutput| {
-        nodes(out, "Remove")
-            .into_iter()
-            .find(|n| (n.rect.center().y - person.center().y).abs() < person.height() / 2.0)
-            .expect("demo.person's Remove")
-            .rect
-            .center()
-    };
+    let remove = |out: &FullOutput| remove_beside(out, row_of(out, "demo.person")).center();
     s.click(remove(&out));
     let out = s.frame(vec![]);
     assert!(has_text(&out, ASK_REMOVE));
+    // the question sits beside its row, which keeps its place and at least half the room
+    let asking = row_of(&out, "demo.person");
+    assert!((asking.min.x - person.min.x).abs() < 0.5, "{asking:?}");
+    assert!(
+        asking.width() >= person.width() / 2.0,
+        "{asking:?} from {person:?}"
+    );
+    let question = top(&out, ASK_REMOVE).rect;
+    assert!(
+        question.min.x > asking.max.x,
+        "{question:?} beside {asking:?}"
+    );
+    assert!(question.max.x <= 1120.0, "{question:?}");
+    assert!(
+        (question.center().y - asking.center().y).abs() < asking.height() / 2.0,
+        "{question:?} beside {asking:?}"
+    );
+    assert_eq!(row_of(&out, "demo.plain"), plain, "the other row stays");
+    // a narrow window: the question wraps rather than squeeze the row
+    s.size = Vec2::new(760.0, 700.0);
+    s.frame(vec![]);
+    let out = s.frame(vec![]);
+    let narrow = row_of(&out, "demo.person");
+    let room = row_of(&out, "demo.plain").width()
+        + remove_beside(&out, row_of(&out, "demo.plain")).width();
+    assert!(narrow.width() >= room / 2.0, "{narrow:?} of {room}");
+    let question = top(&out, ASK_REMOVE).rect;
+    assert!(
+        question.min.x > narrow.max.x && question.max.x <= 760.0,
+        "{question:?}"
+    );
+    assert!(question.height() > 20.0, "wrapped: {question:?}");
+    s.size = Vec2::new(1120.0, 700.0);
+    s.frame(vec![]);
+    let out = s.frame(vec![]);
     s.click_on(&out, "Cancel");
     let out = s.frame(vec![]);
     assert!(!has_text(&out, ASK_REMOVE));

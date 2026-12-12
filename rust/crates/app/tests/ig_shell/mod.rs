@@ -537,6 +537,8 @@ pub struct Shell {
     window: MainWindow,
     frame: eframe::Frame,
     pub ctx: egui::Context,
+    /// The window's size (1120×700 unless a test makes it another).
+    pub size: Vec2,
     time: f64,
 }
 
@@ -605,11 +607,12 @@ impl Shell {
             window,
             frame: eframe::Frame::_new_kittest(),
             ctx,
+            size: Vec2::new(1120.0, 700.0),
             time: 0.0,
         }
     }
 
-    /// One frame of a 1120×700 window with these events, 50 ms after the last.
+    /// One frame of the window (`size`) with these events, 50 ms after the last.
     pub fn frame(&mut self, events: Vec<Event>) -> FullOutput {
         self.frame_with(events, false)
     }
@@ -619,7 +622,7 @@ impl Shell {
     pub fn frame_with(&mut self, events: Vec<Event>, close: bool) -> FullOutput {
         self.time += 0.05;
         let mut input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 700.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.time),
             events,
             ..Default::default()

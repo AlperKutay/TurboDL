@@ -217,7 +217,9 @@ impl ProfileList {
         open
     }
 
-    /// An entry's row (opens its profile) and its Remove, or the question Remove asks.
+    /// An entry's row (opens its profile) and, centred beside it, its Remove or the question Remove asks (`li`: a
+    /// flex row, `align-items: center`, gap 12). The row takes what its side leaves; the question wraps rather than
+    /// leave it less than half (the row's `flex: 1` keeps its content's width in CSS).
     fn entry(
         &mut self,
         ui: &mut egui::Ui,
@@ -225,51 +227,124 @@ impl ProfileList {
         pictures: &Pictures,
         entry: &ProfileEntry,
     ) -> Option<String> {
-        let p = palette_of(ui);
+        let asking = self.removing.as_deref() == Some(entry.id.as_str());
+        let full = ui.available_width();
+        let side = if asking {
+            Question::width(ui).min((full - ROW_GAP) / 2.0)
+        } else {
+            text_width(ui, "Remove")
+        };
         let mut open = None;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.removing.as_deref() == Some(entry.id.as_str()) {
-                    // .profile-remove
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if link_button(ui, "Cancel") {
-                        self.removing = None;
-                    }
-                    if link_button(ui, "Remove") && self.remove.is_none() {
+        let size = vec2(full, ROW_HEIGHT);
+        ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = ROW_GAP;
+            if profile_row(ui, pictures, entry, full - ROW_GAP - side) {
+                open = Some(entry.username.clone());
+            }
+            if !asking {
+                if link_button(ui, "Remove") {
+                    self.removing = Some(entry.id.clone());
+                }
+            } else {
+                match Question::show(ui, side) {
+                    Some(true) if self.remove.is_none() => {
                         let id = entry.id.clone();
                         self.remove =
                             Some(core.spawn(move |c| async move {
                                 c.remove_instagram_profile(&id).await
                             }));
                     }
-                    ui.label(RichText::new(ASK_REMOVE).color(p.text));
-                } else if link_button(ui, "Remove") {
-                    self.removing = Some(entry.id.clone());
+                    Some(false) => self.removing = None,
+                    _ => {}
                 }
-                if profile_row(ui, pictures, entry) {
-                    open = Some(entry.username.clone());
-                }
-            });
+            }
         });
         open
     }
 }
 
-/// `.profile-row`: the picture (56, round), @username over the full name, and how much was saved when, at the right.
-/// True when clicked.
-fn profile_row(ui: &mut egui::Ui, pictures: &Pictures, entry: &ProfileEntry) -> bool {
+/// A `.profile-row`'s height: its picture, padding and border.
+const ROW_HEIGHT: f32 = 56.0 + 2.0 * 8.0 + 2.0;
+/// `.profile-list li`'s gap.
+const ROW_GAP: f32 = 12.0;
+/// `.profile-remove`: the gap between its words and links.
+const QUESTION_GAP: f32 = 4.0;
+
+/// How wide `text` is in the body font, on one line.
+fn text_width(ui: &egui::Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, egui::Color32::WHITE))
+        .size()
+        .x
+}
+
+/// `.profile-remove`: "Remove from the list? … Remove Cancel".
+struct Question;
+
+impl Question {
+    /// Its width on one line.
+    fn width(ui: &egui::Ui) -> f32 {
+        text_width(ui, ASK_REMOVE)
+            + text_width(ui, "Remove")
+            + text_width(ui, "Cancel")
+            + 2.0 * QUESTION_GAP
+    }
+
+    /// Draws it in `width`, centred on the row: on one line when it fits, else its words wrapped over its links.
+    /// `Some(true)`: Remove; `Some(false)`: Cancel.
+    fn show(ui: &mut egui::Ui, width: f32) -> Option<bool> {
+        let p = palette_of(ui);
+        let one_line = Self::width(ui) <= width + 0.5;
+        let words = egui::WidgetText::from(RichText::new(ASK_REMOVE).color(p.text)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Wrap),
+            width,
+            egui::TextStyle::Body,
+        );
+        let line = ui.text_style_height(&egui::TextStyle::Body);
+        let height = if one_line {
+            line
+        } else {
+            words.size().y + ui.spacing().item_spacing.y + line
+        };
+        let mut answer = None;
+        let links = |ui: &mut egui::Ui, answer: &mut Option<bool>| {
+            if link_button(ui, "Remove") {
+                *answer = Some(true);
+            }
+            if link_button(ui, "Cancel") {
+                *answer = Some(false);
+            }
+        };
+        ui.allocate_ui_with_layout(vec2(width, height), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(width);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = QUESTION_GAP;
+                ui.add(Label::new(words));
+                if !one_line {
+                    ui.end_row();
+                }
+                links(ui, &mut answer);
+            });
+        });
+        answer
+    }
+}
+
+/// `.profile-row`, `width` wide: the picture (56, round), @username over the full name, and how much was saved when,
+/// at the right. True when clicked.
+fn profile_row(ui: &mut egui::Ui, pictures: &Pictures, entry: &ProfileEntry, width: f32) -> bool {
     let p = palette_of(ui);
-    let width = ui.available_width();
     let shown = Frame::new()
         .fill(p.panel)
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.set_width(width - 20.0);
-            // left to right, whatever the row it sits in (its Remove is laid out from the right)
-            let size = vec2(width - 20.0, 56.0);
+            // inside the padding and the border
+            let inner = width - 2.0 * 10.0 - 2.0;
+            ui.set_width(inner);
+            let size = vec2(inner, 56.0);
             ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 let (rect, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
