@@ -677,6 +677,10 @@ mod tests {
     struct Cdn {
         holds: bool,
         seen: Mutex<Vec<Headers>>,
+        /// The core, set once it started: a held fetch, as its run is stopped, says how the list stood then.
+        probe: std::sync::OnceLock<Weak<AppCore>>,
+        /// The list's state each time a held fetch's run was stopped.
+        list_at_stop: Mutex<Vec<Option<ListState>>>,
     }
 
     #[async_trait::async_trait]
@@ -692,6 +696,10 @@ mod tests {
             lock(&self.seen).push(headers.clone());
             if self.holds {
                 cancel.cancelled().await;
+                if let Some(core) = self.probe.get().and_then(Weak::upgrade) {
+                    let state = core.instagram.lists.view().map(|l| l.state);
+                    lock(&self.list_at_stop).push(state);
+                }
                 return Err("Cancelled.".into());
             }
             std::fs::write(file, b"item").map_err(Into::into)
@@ -885,6 +893,7 @@ mod tests {
         let platform = CountedDemo::new(cdn.clone(), Agent::default());
         let pages = platform.pages.clone();
         let core = start(root.path(), Arc::new(platform)).await;
+        cdn.probe.set(Arc::downgrade(&core)).unwrap();
         let started = core
             .instagram
             .screen
@@ -903,19 +912,29 @@ mod tests {
                 true,
             )
             .unwrap();
-        for _ in 0..500 {
-            if lists.view().is_some_and(|l| {
+        // TS: the backup from the screen runs (its fetch held), the list's first profile waits its turn
+        use turbodl_core::instagram::profile_list::ListRowState;
+        let waiting_its_turn = || {
+            lists.view().is_some_and(|l| {
                 l.state == ListState::Running
-                    && l.rows[0].state
-                        == turbodl_core::instagram::profile_list::ListRowState::Running
+                    && l.index == 0
+                    && l.rows.iter().map(|r| r.state).collect::<Vec<_>>()
+                        == [ListRowState::Running, ListRowState::Waiting]
             }) && !lock(&cdn.seen).is_empty()
-            {
-                break;
-            }
+        };
+        let mut tries = 0;
+        while !waiting_its_turn() {
+            tries += 1;
+            assert!(
+                tries < 500,
+                "the list's first profile never ran: {:?}",
+                lists.view()
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
         core.shutdown().await.unwrap();
+        // the list had stopped when the backup was: its stop came first
+        assert_eq!(*lock(&cdn.list_at_stop), [Some(ListState::Stopped)]);
         let file = root.path().join("user").join("instagram-profile-list.json");
         let kept: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
