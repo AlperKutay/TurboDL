@@ -13,6 +13,7 @@ use ig_shell::{Refusal, Shell, has, has_text, nodes, numbered, top};
 use turbodl_app::instagram::view::InstagramFindResult;
 use turbodl_app::ui::instagram::save_options::SIGNED_OUT_PACE;
 use turbodl_core::instagram::driver::NO_BROWSER;
+use turbodl_core::instagram::finder::FindOutcome;
 use turbodl_core::instagram::options::ProfileSaveOptions;
 use turbodl_core::settings::SaveOptions;
 
@@ -103,6 +104,26 @@ fn picked_posts_open_in_the_picker_in_pick_order() {
 }
 
 #[test]
+fn posts_seen_signed_out_are_read_before_their_picker_and_no_browser_says_so() {
+    let mut s = Shell::start(true);
+    open(&mut s, "demo.public");
+    let out = s.until("its posts", |out| !numbered(out, "Post").is_empty());
+    s.click(numbered(&out, "Post")[&1].rect.center());
+    let out = s.frame(vec![]);
+    // each picked post is read from its own page: the bar says so meanwhile
+    s.ig.finder.gate.hold();
+    *s.ig.finder.answer.lock().unwrap() = Some(FindOutcome::Failed(NO_BROWSER.into()));
+    s.click_on(&out, "Next (1)");
+    let out = s.until("the reading", |out| has(out, "Reading the picked posts…"));
+    assert!(top(&out, "Next (1)").disabled);
+    s.ig.finder.gate.open();
+    let out = s.until("why", |out| has_text(out, NO_BROWSER));
+    assert!(!has(&out, "Reading the picked posts…"));
+    assert!(has(&out, "Next (1)"), "the pick stays");
+    assert!(s.core.snapshot().pending.is_empty(), "no picker");
+}
+
+#[test]
 fn the_highlights_keep_their_own_picks_and_are_read_one_at_a_time_before_their_picker_opens() {
     let mut s = Shell::start(false);
     open(&mut s, "demo.person");
@@ -181,7 +202,7 @@ fn cancel_stops_reading_the_highlights_and_opens_no_picker() {
 }
 
 #[test]
-fn reading_highlights_says_when_instagram_signed_turbodl_out_or_asked_to_slow_down() {
+fn reading_highlights_says_when_instagram_signed_turbodl_out() {
     let mut s = Shell::start(false);
     open(&mut s, "demo.expired");
     let out = s.frame(vec![]);
