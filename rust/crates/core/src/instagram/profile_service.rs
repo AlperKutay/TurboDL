@@ -133,6 +133,10 @@ struct State {
     backup_key: String,
     /// The tagged page a running backup pages through; closed when the backup ends.
     tagged_source: Option<Arc<dyn TaggedSource>>,
+    /// Pages a backup kept that a later backup's page replaced before the earlier one's end was seen (threads
+    /// racing): each is closed when its own backup's end is seen, as it may still be in use until then.
+    replaced: Vec<Arc<dyn ProfileSource>>,
+    replaced_tagged: Vec<Arc<dyn TaggedSource>>,
     profiles: HashMap<String, InstagramProfile>,
     /// Each profile's highlights tray, as its page listed it.
     trays: HashMap<String, Vec<Highlight>>,
@@ -140,6 +144,17 @@ struct State {
     stories: HashMap<String, Option<Vec<InstagramItem>>>,
     posts: HashMap<String, SavedPost>,
     samples: HashMap<String, Vec<SavedPost>>,
+}
+
+/// Takes `page` out of `pages`: whether it was there.
+fn take_out<T: ?Sized>(pages: &mut Vec<Arc<T>>, page: &Arc<T>) -> bool {
+    match pages.iter().position(|p| same(p, page)) {
+        Some(at) => {
+            pages.remove(at);
+            true
+        }
+        None => false,
+    }
 }
 
 impl State {
@@ -521,22 +536,21 @@ impl ProfileService {
     /// Every page the service holds goes (the app quits): the screen's, and a running backup's.
     pub fn close_all(&self) {
         let inner = &self.inner;
-        let (released, backup, tagged) = {
+        let (released, backup, tagged, replaced, replaced_tagged) = {
             let mut state = inner.state();
             (
                 state.release(),
                 state.backup_source.take(),
                 state.tagged_source.take(),
+                std::mem::take(&mut state.replaced),
+                std::mem::take(&mut state.replaced_tagged),
             )
         };
         let closer = &inner.reads.closer;
-        if let Some(released) = released {
-            drop(closer.close_profile(released));
+        for page in released.into_iter().chain(backup).chain(replaced) {
+            drop(closer.close_profile(page));
         }
-        if let Some(backup) = backup {
-            drop(closer.close_profile(backup));
-        }
-        if let Some(tagged) = tagged {
+        for tagged in tagged.into_iter().chain(replaced_tagged) {
             drop(closer.close_tagged(tagged));
         }
     }
@@ -986,16 +1000,16 @@ impl Inner {
     /// A running backup's page stays open until the backup ends; the screen's, seen signed out before a sign-in
     /// meanwhile, is then let go at its next load.
     fn keep_until_settled(self: &Arc<Self>, source: Arc<dyn ProfileSource>, key: String) {
-        let closer = &self.reads.closer;
-        let earlier = {
+        {
             let mut state = self.state();
-            let earlier = state.backup_source.replace(source.clone());
+            // another backup's page whose end wasn't seen yet (only threads racing get here: starts see an ended
+            // backup's page first): that backup may still run, so its own end closes the page
+            if let Some(earlier) = state.backup_source.replace(source.clone())
+                && !same(&earlier, &source)
+            {
+                state.replaced.push(earlier);
+            }
             state.backup_key = key;
-            // an earlier backup's page whose end wasn't seen yet: that backup has settled (this one started)
-            earlier.filter(|e| !same(e, &source) && !state.is_current(e))
-        };
-        if let Some(earlier) = earlier {
-            drop(closer.close_profile(earlier));
         }
         let settled = self.backups.settled();
         let weak = Arc::downgrade(self);
@@ -1006,7 +1020,14 @@ impl Inner {
                 reads.closer.close_profile(source).await;
                 return;
             };
-            let closing = inner.backup_ended(&mut inner.state(), &source);
+            let closing = {
+                let mut state = inner.state();
+                if take_out(&mut state.replaced, &source) {
+                    !state.is_current(&source) && !state.is_backup(&source)
+                } else {
+                    inner.backup_ended(&mut state, &source)
+                }
+            };
             if closing {
                 reads.closer.close_profile(source).await;
             }
@@ -1015,14 +1036,14 @@ impl Inner {
 
     /// A running tagged backup's page stays open until the backup ends.
     fn keep_tagged_until_settled(self: &Arc<Self>, tagged: Arc<dyn TaggedSource>) {
-        let closer = &self.reads.closer;
-        let earlier = self
-            .state()
-            .tagged_source
-            .replace(tagged.clone())
-            .filter(|e| !same(e, &tagged));
-        if let Some(earlier) = earlier {
-            drop(closer.close_tagged(earlier));
+        {
+            let mut state = self.state();
+            // another tagged backup's page whose end wasn't seen yet: its own end closes it
+            if let Some(earlier) = state.tagged_source.replace(tagged.clone())
+                && !same(&earlier, &tagged)
+            {
+                state.replaced_tagged.push(earlier);
+            }
         }
         let settled = self.backups.settled();
         let weak = Arc::downgrade(self);
@@ -1031,16 +1052,223 @@ impl Inner {
             settled.await;
             if let Some(inner) = weak.upgrade() {
                 let mut state = inner.state();
-                if !state
-                    .tagged_source
-                    .as_ref()
-                    .is_some_and(|t| same(t, &tagged))
-                {
-                    return;
+                if !take_out(&mut state.replaced_tagged, &tagged) {
+                    if !state
+                        .tagged_source
+                        .as_ref()
+                        .is_some_and(|t| same(t, &tagged))
+                    {
+                        return;
+                    }
+                    state.tagged_source = None;
                 }
-                state.tagged_source = None;
             }
             reads.closer.close_tagged(tagged).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The service's own state where no public path reaches it deterministically: two backups keeping pages in the
+    //! same moment, which only threads racing can bring about.
+
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::engine::http::Headers;
+    use crate::instagram::backup::MediaFetch;
+    use crate::instagram::backups::BackupsDeps;
+    use crate::instagram::finder::FindOutcome;
+    use crate::instagram::lane::LaneDeps;
+    use crate::instagram::ledger::LedgerStore;
+    use crate::instagram::links::InstagramLink;
+    use crate::instagram::pacer::SystemClock;
+    use crate::instagram::session::{Crypt, InstagramSession};
+    use crate::model::BrowserCookie;
+
+    /// A page that counts its closes.
+    #[derive(Default)]
+    struct Page {
+        closes: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ProfileSource for Page {
+        async fn profile(&self) -> Result<InstagramProfile, SourceError> {
+            Err("unused".into())
+        }
+        fn highlights(&self) -> Vec<Highlight> {
+            Vec::new()
+        }
+        fn limited(&self) -> bool {
+            false
+        }
+        fn tray_cursor(&self) -> Option<String> {
+            None
+        }
+        async fn page(
+            &self,
+            _cursor: Option<&str>,
+            _cancel: Option<&CancellationToken>,
+        ) -> Result<SavedPage, SourceError> {
+            Err("unused".into())
+        }
+        async fn more_highlights(
+            &self,
+            _cancel: Option<&CancellationToken>,
+        ) -> Result<Option<Vec<Highlight>>, SourceError> {
+            Ok(None)
+        }
+        fn close(&self) {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct NoPages;
+
+    #[async_trait]
+    impl ProfilePages for NoPages {
+        fn open(&self, _username: &str, _cookies: Vec<BrowserCookie>) -> Arc<dyn ProfileSource> {
+            Arc::new(Page::default())
+        }
+        fn open_tagged(
+            &self,
+            _username: &str,
+            _cookies: Vec<BrowserCookie>,
+        ) -> Arc<dyn TaggedSource> {
+            unreachable!("no tagged page here")
+        }
+        async fn find(
+            &self,
+            _link: &InstagramLink,
+            _cookies: Vec<BrowserCookie>,
+            _cancel: Option<&CancellationToken>,
+        ) -> FindOutcome {
+            FindOutcome::Nothing
+        }
+    }
+
+    struct NoStore;
+
+    impl Crypt for NoStore {
+        fn available(&self) -> bool {
+            false
+        }
+        fn encrypt(&self, plain: &[u8]) -> io::Result<Vec<u8>> {
+            Ok(plain.to_vec())
+        }
+        fn decrypt(&self, sealed: &[u8]) -> io::Result<Vec<u8>> {
+            Ok(sealed.to_vec())
+        }
+    }
+
+    struct NoFetch;
+
+    #[async_trait]
+    impl MediaFetch for NoFetch {
+        async fn fetch(
+            &self,
+            _url: &str,
+            _file: &Path,
+            _headers: &Headers,
+            _progress: &(dyn Fn(f64) + Send + Sync),
+            _cancel: &CancellationToken,
+        ) -> Result<(), SourceError> {
+            Err("unused".into())
+        }
+    }
+
+    /// A listing that answers nothing until its run is stopped.
+    struct Endless;
+
+    #[async_trait]
+    impl PageSource for Endless {
+        async fn page(
+            &self,
+            _cursor: Option<String>,
+            cancel: &CancellationToken,
+        ) -> Result<SavedPage, SourceError> {
+            cancel.cancelled().await;
+            Err("Cancelled.".into())
+        }
+    }
+
+    fn service(dir: &Path) -> (ProfileService, Backups) {
+        let clock = Arc::new(SystemClock::new());
+        let pacer = Arc::new(InstagramPacer::new(clock.clone()));
+        let ledgers = LedgerStore::new(dir.join("instagram-backups"));
+        let backups = Backups::new(BackupsDeps {
+            ledgers: Arc::new(ledgers.clone()),
+            fetch: Arc::new(NoFetch),
+            clock: clock.clone(),
+            headers: Arc::new(Headers::new),
+            held: Arc::new(|| false),
+            on_backup: Arc::new(|_| {}),
+        });
+        let lane = InstagramLane::new(LaneDeps {
+            clock,
+            random: Arc::new(|| 0.5),
+            held: Arc::new(|| false),
+            settled: Arc::new({
+                let backups = backups.clone();
+                move || backups.settled().boxed()
+            }),
+        });
+        let service = ProfileService::new(ProfileServiceDeps {
+            session: Arc::new(std::sync::RwLock::new(InstagramSession::new(
+                dir.join("instagram-session.bin"),
+                Arc::new(NoStore),
+            ))),
+            pages: Arc::new(NoPages),
+            by_account: Arc::new(|| true),
+            pacer,
+            backups: backups.clone(),
+            index: ProfileIndex::new(dir.join("instagram-profiles.json"), ledgers),
+            base_dir: Arc::new(|| PathBuf::from("dl")),
+            now: Arc::new(|| 0),
+            lane,
+        });
+        (service, backups)
+    }
+
+    #[tokio::test]
+    async fn closes_a_page_another_backup_kept_only_once_that_backup_has_ended() {
+        // another thread's backup started and kept its page after this one's start ended (this run was over at once)
+        // and before this one kept its own: the other's page is still in use until the other ends
+        let dir = tempfile::tempdir().unwrap();
+        let (service, backups) = service(dir.path());
+        let inner = &service.inner;
+        let target = BackupTarget::new("profile-1", BackupKind::Profile, "other", dir.path());
+        let again: Again = Arc::new(|| async { StartResult::Ok }.boxed());
+        assert!(
+            backups
+                .start(target, Arc::new(Endless), again, None)
+                .await
+                .is_ok()
+        );
+        let others = Arc::new(Page::default());
+        inner.keep_until_settled(others.clone(), "other".into());
+        let ours = Arc::new(Page::default());
+        inner.keep_until_settled(ours.clone(), "sample.user".into());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        service.pages_closed().await;
+        assert_eq!(others.closes.load(Ordering::SeqCst), 0);
+        // once the other ends, its page goes, as does this one's
+        backups.stop().await;
+        for _ in 0..200 {
+            service.pages_closed().await;
+            if others.closes.load(Ordering::SeqCst) == 1 && ours.closes.load(Ordering::SeqCst) == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(others.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(ours.closes.load(Ordering::SeqCst), 1);
     }
 }
