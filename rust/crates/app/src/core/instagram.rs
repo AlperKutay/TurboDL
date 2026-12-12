@@ -1,0 +1,584 @@
+//! `AppCore`'s Instagram half (TS `controller.ts`: the constructor's Instagram wiring, `shutdown`'s Instagram steps,
+//! and the commands built on them). The services are built once, as the app starts, from the
+//! [`InstagramPlatform`]; what they tell the app (a backup's view, the screen's backup, the profile list) reaches the
+//! core through a `Weak<AppCore>`, so no service keeps the core (or itself) alive.
+//!
+//! # Threads
+//!
+//! Keyring calls (loading the session, saving one taken, forgetting it) run on the blocking threads; nothing here
+//! starts a browser while the app starts (a browser launch waits for the start sweep, which runs after `start`).
+//! Jobs are created only on runtime tasks (their runner runs its first steps in `Jobs::create`).
+
+use std::collections::HashMap;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+use std::time::Duration;
+
+use futures_util::FutureExt;
+use turbodl_core::engine::http::Headers;
+use turbodl_core::instagram::backup::BackupView;
+use turbodl_core::instagram::backups::{Backups, BackupsDeps};
+use turbodl_core::instagram::driver::SignInWindow;
+use turbodl_core::instagram::lane::{InstagramLane, LaneDeps};
+use turbodl_core::instagram::ledger::LedgerStore;
+use turbodl_core::instagram::links::parse_instagram_link;
+use turbodl_core::instagram::pacer::InstagramPacer;
+use turbodl_core::instagram::profile_index::ProfileIndex;
+use turbodl_core::instagram::profile_list::ProfileListView;
+use turbodl_core::instagram::profile_service::{ProfileService, ProfileServiceDeps};
+use turbodl_core::instagram::saved_service::{
+    InstagramAccount, SavedService, SavedServiceDeps, SessionGate, SharedSession,
+};
+use turbodl_core::instagram::session::InstagramSession;
+use turbodl_core::jobs::instagram_job::{InstagramJobDeps, run_instagram_job};
+use turbodl_core::jobs::job_record::{JobOutcome, JobRecord};
+use turbodl_core::jobs::list_jobs::{ListDeps, ProfileListFile};
+use turbodl_core::jobs::model::JobReason;
+use turbodl_core::jobs::profile_lists::ProfileLists;
+use turbodl_core::jobs::registry::{Jobs, JobsOptions};
+use turbodl_core::jobs::screen_job::{ScreenBackupView, ScreenBackups, ScreenBackupsDeps};
+use turbodl_core::manager::DownloadManager;
+use turbodl_core::model::BrowserCookie;
+
+use super::{AppCore, CoreEvent, QUITTING, lock};
+use crate::instagram::platform::InstagramPlatform;
+use crate::instagram::view::InstagramState;
+use crate::settings_io::SharedSettings;
+
+/// The session's file in the data folder: the Rust app's own sealed format (see `InstagramSession`), never the
+/// Electron app's.
+pub(crate) const SESSION_FILE: &str = "instagram-session.bin";
+/// TS `shutdown`: how long the quit waits for the list to stop, and then for a backup's item in flight.
+const QUIT_STEP: Duration = Duration::from_secs(3);
+/// TS `runJob`: what a job of an address TurboDL doesn't read answers (this build runs Instagram's jobs only).
+const NOT_INSTAGRAM: &str =
+    "TurboDL opens Instagram posts, reels, stories, highlights, profiles and Saved.";
+
+/// The session as loaded at start, off the runtime's threads (it may ask the keyring).
+pub(crate) struct LoadedSession {
+    session: InstagramSession,
+    memory_only: bool,
+}
+
+/// Loads the kept session on the blocking threads. A session that can't be read (a lost key, a keyring that
+/// failed for a moment, a damaged file) starts signed out, and says why on stderr.
+pub(crate) async fn load_session(
+    data_dir: &Path,
+    platform: &dyn InstagramPlatform,
+) -> LoadedSession {
+    let crypt = platform.crypt();
+    let mut session = InstagramSession::new(data_dir.join(SESSION_FILE), crypt.clone());
+    let work = move || {
+        if let Err(err) = session.load() {
+            eprintln!(
+                "The kept Instagram session could not be read, so TurboDL starts signed out: {err}"
+            );
+        }
+        LoadedSession {
+            memory_only: !crypt.available(),
+            session,
+        }
+    };
+    match tokio::task::spawn_blocking(work).await {
+        Ok(loaded) => loaded,
+        Err(err) => std::panic::resume_unwind(err.into_panic()),
+    }
+}
+
+/// What the Instagram services tell the core through.
+type Core = Weak<AppCore>;
+
+/// The app's Instagram parts (TS controller fields): the session and its writers' gate, the account's backup slot,
+/// the Saved and profile services, the profile list and the screens' backups. The account's one pace and read slot
+/// (lane), and the jobs, live in the services that use them.
+pub(crate) struct Instagram {
+    pub(crate) session: SharedSession,
+    pub(crate) writer: SessionGate,
+    pub(crate) sign_in_window: Arc<dyn SignInWindow>,
+    pub(crate) backups: Backups,
+    pub(crate) saved: SavedService,
+    pub(crate) profiles: ProfileService,
+    pub(crate) screen: ScreenBackups,
+    pub(crate) lists: ProfileLists,
+    pub(crate) list_file: Arc<ProfileListFile>,
+    /// What the windows show of the session, kept here so the UI thread never waits on the session's lock (a
+    /// sign-in holds it while the keyring saves).
+    signed_in: AtomicBool,
+    memory_only: bool,
+    /// What each open picker was shown and where its page landed.
+    pickers: Mutex<Pickers>,
+}
+
+/// The open pickers' state, by pending id (TS `instagramItems`, `instagramChecks`, `instagramSearches`).
+#[derive(Default)]
+struct Pickers {
+    /// The check page each picker's page landed on (its sign-in opens there).
+    checks: HashMap<String, String>,
+}
+
+/// What [`Instagram::new`] is built from.
+pub(crate) struct Wiring<'a> {
+    pub me: Core,
+    pub platform: &'a dyn InstagramPlatform,
+    pub loaded: LoadedSession,
+    pub data_dir: &'a Path,
+    pub settings: SharedSettings,
+    pub manager: Arc<DownloadManager>,
+}
+
+impl Instagram {
+    /// TS controller constructor, Instagram's part. Must run on the runtime the core uses (the profile list's file
+    /// is read here and its runs are spawned there).
+    pub(crate) fn new(w: Wiring<'_>) -> Self {
+        let Wiring {
+            me,
+            platform,
+            loaded,
+            data_dir,
+            settings,
+            manager,
+        } = w;
+        let signed_in = loaded.session.signed_in();
+        let session: SharedSession = Arc::new(RwLock::new(loaded.session));
+        let writer = SessionGate::default();
+        let clock = platform.clock();
+        let agent = platform.agent();
+        let pacer = Arc::new(InstagramPacer::new(clock.clone()));
+        let held = {
+            let pacer = pacer.clone();
+            Arc::new(move || pacer.held())
+        };
+        let ledgers = LedgerStore::new(data_dir.join("instagram-backups"));
+        let backups = Backups::new(BackupsDeps {
+            ledgers: Arc::new(ledgers.clone()),
+            fetch: platform.fetch(),
+            clock: clock.clone(),
+            headers: Arc::new({
+                let agent = agent.clone();
+                move || cdn_headers(&agent.known())
+            }),
+            held: held.clone(),
+            on_backup: Arc::new({
+                let me = me.clone();
+                move |view: &BackupView| {
+                    if let Some(core) = me.upgrade() {
+                        core.instagram_backup_changed(view);
+                    }
+                }
+            }),
+        });
+        let lane = InstagramLane::new(LaneDeps {
+            clock: clock.clone(),
+            random: Arc::new(fastrand::f64),
+            held,
+            // through the core, never the backups themselves: their last run's page source holds the lane
+            settled: Arc::new({
+                let me = me.clone();
+                move || match me.upgrade() {
+                    Some(core) => core.instagram.backups.settled().boxed(),
+                    None => async {}.boxed(),
+                }
+            }),
+        });
+        let base_dir = {
+            let settings = settings.clone();
+            Arc::new(move || std::path::PathBuf::from(&lock(&settings).base_dir))
+        };
+        let now_ms = {
+            let now = platform.wall_clock();
+            Arc::new(move || now())
+        };
+        let saved = SavedService::new(SavedServiceDeps {
+            session: session.clone(),
+            writer: writer.clone(),
+            agent: agent.clone(),
+            get: platform.get(),
+            collections: platform.collections(),
+            sign_out: platform.sign_out(),
+            user_data_dir: data_dir.to_path_buf(),
+            base_dir: base_dir.clone(),
+            pacer: pacer.clone(),
+            backups: backups.clone(),
+        });
+        let pages = platform.pages();
+        let profiles = ProfileService::new(ProfileServiceDeps {
+            session: session.clone(),
+            pages: pages.clone(),
+            by_account: Arc::new({
+                let settings = settings.clone();
+                move || lock(&settings).instagram_by_account
+            }),
+            pacer: pacer.clone(),
+            backups: backups.clone(),
+            index: ProfileIndex::new(data_dir.join("instagram-profiles.json"), ledgers),
+            base_dir,
+            now: now_ms.clone(),
+            lane: lane.clone(),
+        });
+        let job_deps = InstagramJobDeps {
+            session: session.clone(),
+            find: Arc::new({
+                let (pages, session) = (pages.clone(), session.clone());
+                move |link, cancel| {
+                    let pages = pages.clone();
+                    let cookies = read(&session).cookies();
+                    async move { pages.find(&link, cookies, Some(&cancel)).await }.boxed()
+                }
+            }),
+            profiles: profiles.clone(),
+            saved: saved.clone(),
+            backups: backups.clone(),
+            pacer: pacer.clone(),
+            lane: lane.clone(),
+            manager,
+            settings: Arc::new({
+                let settings = settings.clone();
+                move || lock(&settings).clone()
+            }),
+            agent: agent.clone(),
+        };
+        let jobs = Jobs::new(JobsOptions {
+            now: Some(now_ms.clone()),
+            ..JobsOptions::new(Arc::new(move |job: JobRecord| {
+                let deps = job_deps.clone();
+                async move {
+                    match parse_instagram_link(&job.request().url) {
+                        Some(link) => run_instagram_job(job, link, deps).await,
+                        None => job.end(JobOutcome::failed(JobReason::Unsupported, NOT_INSTAGRAM)),
+                    }
+                }
+                .boxed()
+            }))
+        });
+        let screen = ScreenBackups::new(ScreenBackupsDeps {
+            jobs: jobs.clone(),
+            backups: backups.clone(),
+            lane: lane.clone(),
+            session: session.clone(),
+            profiles: profiles.clone(),
+            saved: saved.clone(),
+            tell: Arc::new({
+                let me = me.clone();
+                move |view: Option<&ScreenBackupView>| {
+                    if let Some(core) = me.upgrade() {
+                        core.screen_backup_told(view);
+                    }
+                }
+            }),
+        });
+        let list_file = Arc::new(ProfileListFile::new(data_dir));
+        // its waits hold nothing of the account's: no pace, no read slot, no backup slot
+        let lists = ProfileLists::new(Arc::new(ListDeps {
+            jobs: jobs.clone(),
+            file: list_file.clone(),
+            profiles: profiles.clone(),
+            now: Some(now_ms),
+            on_change: Arc::new({
+                let me = me.clone();
+                move |list: Option<&ProfileListView>| {
+                    if let Some(core) = me.upgrade() {
+                        core.profile_list_changed(list);
+                    }
+                }
+            }),
+            notify: Arc::new(move |text: &str| {
+                if let Some(core) = me.upgrade() {
+                    core.profile_list_notice(text);
+                }
+            }),
+        }));
+        Self {
+            session,
+            writer,
+            sign_in_window: platform.sign_in_window(),
+            backups,
+            saved,
+            profiles,
+            screen,
+            lists,
+            list_file,
+            signed_in: AtomicBool::new(signed_in),
+            memory_only: loaded.memory_only,
+            pickers: Mutex::default(),
+        }
+    }
+
+    fn pickers(&self) -> MutexGuard<'_, Pickers> {
+        self.pickers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The check page the picker's page landed on.
+    fn check_of(&self, pending_id: &str) -> Option<String> {
+        self.pickers().checks.get(pending_id).cloned()
+    }
+
+    /// Keeps whether a session is kept; true when that changed.
+    fn set_signed_in(&self, signed_in: bool) -> bool {
+        self.signed_in.swap(signed_in, Ordering::SeqCst) != signed_in
+    }
+
+    /// What the windows show of the session (never waits on the session's lock).
+    pub(crate) fn state(&self) -> InstagramState {
+        InstagramState {
+            signed_in: self.signed_in.load(Ordering::SeqCst),
+            memory_only: self.memory_only,
+        }
+    }
+
+    /// TS `shutdown`'s Instagram steps, in its order: the list first (the profile it is at comes back as waiting,
+    /// not as an outcome of the quit), then a backup's item in flight (it removes its temporary file), each for at
+    /// most 3 s; then every page the profiles hold, and the closes under way (a page still closing when the runtime
+    /// goes is torn down when dropped).
+    pub(crate) async fn shut_down(&self) {
+        let _ = tokio::time::timeout(QUIT_STEP, self.lists.stop()).await;
+        let _ = tokio::time::timeout(QUIT_STEP, self.backups.stop()).await;
+        self.profiles.close_all();
+        let _ = tokio::time::timeout(QUIT_STEP, self.profiles.pages_closed()).await;
+    }
+
+    /// The list's last change on disk now (an unfinished list shows as stopped at the next start).
+    pub(crate) fn flush_list(&self) -> io::Result<()> {
+        self.list_file.flush()
+    }
+}
+
+/// What Instagram's CDN gets with every backup fetch (TS `Backups.deps.headers`): the agent once it is known.
+fn cdn_headers(agent: &str) -> Headers {
+    let mut headers = Headers::new();
+    headers.insert("Referer".into(), "https://www.instagram.com/".into());
+    if !agent.is_empty() {
+        headers.insert("User-Agent".into(), agent.into());
+    }
+    headers
+}
+
+/// The session, read (a writer holds it only while it saves).
+pub(crate) fn read(session: &SharedSession) -> std::sync::RwLockReadGuard<'_, InstagramSession> {
+    session.read().unwrap_or_else(|e| e.into_inner())
+}
+
+impl AppCore {
+    /// Takes `jar`'s Instagram cookies as the session when they hold one (TS `instagramSession.take`): a sign-in's,
+    /// or a browser's that came with a link. Saved on the blocking threads (the keyring may be asked) under the
+    /// writers' gate, so it never lands between a sign-out's clear and its forgetting the key. A session that
+    /// couldn't be saved is kept in memory all the same (said on stderr). True when the jar held a session.
+    pub(crate) async fn take_instagram_session(&self, jar: Vec<BrowserCookie>) -> bool {
+        let (session, writer) = (
+            self.instagram.session.clone(),
+            self.instagram.writer.clone(),
+        );
+        let taken = self
+            .blocking(move || {
+                let _writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+                let mut session = session.write().unwrap_or_else(|e| e.into_inner());
+                let taken = session.take(&jar);
+                (taken, session.signed_in())
+            })
+            .await;
+        let (taken, signed_in) = match taken {
+            Ok((Ok(taken), signed_in)) => (taken, signed_in),
+            Ok((Err(err), signed_in)) => {
+                eprintln!(
+                    "The Instagram session is kept until TurboDL quits: it couldn't be saved: {err}"
+                );
+                (true, signed_in)
+            }
+            // the runtime is shutting down
+            Err(_) => return false,
+        };
+        self.instagram_session_changed(signed_in);
+        taken
+    }
+
+    /// TS `instagramSignIn`: Instagram's own sign-in in a window, on the check page the picker `pending_id`'s page
+    /// landed on if any (else the sign-in page); its cookies become the session, and a profile seen signed out on
+    /// the screen is opened afresh with it. `Ok(false)` when the window was closed first (or its cookies held no
+    /// session); `Err` with the reason when no window could be opened (no browser), or when the app quits meanwhile
+    /// (the window closes then).
+    pub async fn instagram_sign_in(&self, pending_id: Option<&str>) -> Result<bool, String> {
+        let at = pending_id.and_then(|id| self.instagram.check_of(id));
+        let cookies = read(&self.instagram.session).cookies();
+        let window = self.instagram.sign_in_window.clone();
+        let signed = tokio::select! {
+            biased;
+            () = self.quitting.cancelled() => return Err(QUITTING.to_string()),
+            signed = window.sign_in(at.as_deref(), &cookies) => signed?,
+        };
+        let Some(jar) = signed else {
+            return Ok(false);
+        };
+        if !self.take_instagram_session(jar).await {
+            return Ok(false);
+        }
+        self.instagram.profiles.reopen_signed_in();
+        Ok(true)
+    }
+
+    /// TS `instagramAccount`: whether a session is kept and, when Instagram says, the account's username (asked
+    /// once per session).
+    pub async fn instagram_account(&self) -> InstagramAccount {
+        let account = self.instagram.saved.account_info().await;
+        // a session that expired since it was taken shows as gone
+        let signed_in = read(&self.instagram.session).signed_in();
+        self.instagram_session_changed(signed_in);
+        account
+    }
+
+    /// TS `instagramSignOut`: stops the backup going on (once its item in flight is dropped), forgets the session
+    /// (memory, its file, and its key in the keyring, a sign-in waiting meanwhile), the account and what was served.
+    /// Every step runs; `Err` says what couldn't be removed (a file, the key).
+    pub async fn instagram_sign_out(&self) -> Result<(), String> {
+        let cleared = self.instagram.saved.sign_out().await;
+        let signed_in = read(&self.instagram.session).signed_in();
+        self.instagram_session_changed(signed_in);
+        cleared.map_err(|err| err.to_string())
+    }
+
+    /// Tells the windows when the session came or went.
+    pub(crate) fn instagram_session_changed(&self, signed_in: bool) {
+        if self.instagram.set_signed_in(signed_in) {
+            self.emit(CoreEvent::Instagram(self.instagram.state()));
+        }
+    }
+
+    /// Every view of the backup going on (the backups' `on_backup`): the screens' backup hears of it (a backup that
+    /// isn't its job's makes its ended one old news). The `instagramBackup` event comes with the backup commands.
+    fn instagram_backup_changed(&self, view: &BackupView) {
+        self.instagram.screen.backup_changed(Some(view));
+    }
+
+    /// The screens' backup changed (`ScreenBackups`' `tell`, called with its state locked: must not call back into
+    /// it). The `screenBackup` event comes with the backup commands.
+    fn screen_backup_told(&self, _view: Option<&ScreenBackupView>) {}
+
+    /// The profile list changed (called with the list's lock released, in order; may read or stop the list, never
+    /// start, continue or close it). The `profileList` event, and the bot's seam, come with the list commands.
+    fn profile_list_changed(&self, _list: Option<&ProfileListView>) {}
+
+    /// The list finished, or stopped by itself (same rules as `profile_list_changed`). Its notification comes with
+    /// the list commands.
+    fn profile_list_notice(&self, _text: &str) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use turbodl_core::instagram::options::DEFAULT_SAVE_OPTIONS;
+    use turbodl_core::instagram::profile_list::{ListState, ListWait};
+    use turbodl_core::jobs::profile_lists::ListStart;
+    use turbodl_testkit::{FileSpec, TestServer};
+
+    use super::*;
+    use crate::core::{AppPaths, NoOpener, StartOptions};
+    use crate::instagram::demo::DemoPlatform;
+    use crate::instagram::platform::NoInstagram;
+
+    async fn start(root: &Path, platform: Arc<dyn InstagramPlatform>) -> Arc<AppCore> {
+        let data = root.join("user");
+        std::fs::create_dir_all(&data).unwrap();
+        let settings = serde_json::json!({ "baseDir": root.join("dl").to_string_lossy() });
+        std::fs::write(data.join("settings.json"), settings.to_string()).unwrap();
+        AppCore::start(
+            AppPaths {
+                data_dir: data,
+                downloads_dir: root.join("Downloads"),
+            },
+            StartOptions {
+                port: Some(0),
+                opener: Arc::new(NoOpener),
+                instagram: platform,
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The files still being written (`.turbodl`) under `dir`.
+    fn unfinished(dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return found;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                found.extend(unfinished(&path));
+            } else if path.to_string_lossy().ends_with(".turbodl") {
+                found.push(path);
+            }
+        }
+        found
+    }
+
+    /// TS "writes the list's last change when the app quits": a change still waiting for its debounced write is on
+    /// disk once the quit is done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quitting_writes_the_profile_lists_last_change() {
+        let root = tempfile::tempdir().unwrap();
+        let core = start(root.path(), Arc::new(NoInstagram)).await;
+        let lists = &core.instagram.lists;
+        lists
+            .begin(
+                ListStart {
+                    name: "friends.txt".into(),
+                    usernames: vec!["someone".into()],
+                    options: DEFAULT_SAVE_OPTIONS,
+                    wait: ListWait { min: 1, max: 2 },
+                },
+                false,
+            )
+            .unwrap();
+        let mut view = None;
+        for _ in 0..500 {
+            view = lists.view().filter(|l| l.state == ListState::Finished);
+            if view.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let view = view.expect("the list didn't finish");
+        core.shutdown().await.unwrap();
+        let file = root.path().join("user").join("instagram-profile-list.json");
+        let kept: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        assert_eq!(kept, serde_json::to_value(&view).unwrap());
+    }
+
+    /// TS "waits, when quitting, for a backup's item in flight to be dropped": its temporary file is gone once the
+    /// quit is done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quitting_waits_for_a_backups_item_in_flight() {
+        let server = TestServer::start().await;
+        for n in 0..3 {
+            server.set_file(
+                &format!("/ig/{n}.png"),
+                FileSpec {
+                    content_type: Some("image/png".into()),
+                    throttle_bytes_per_sec: Some(20_000),
+                    ..FileSpec::new(vec![7u8; 400_000])
+                },
+            );
+        }
+        let root = tempfile::tempdir().unwrap();
+        let demo = DemoPlatform::new(&server.url(""), false);
+        let core = start(root.path(), Arc::new(demo)).await;
+        core.instagram.saved.collections(true).await;
+        let started = core.instagram.screen.start_saved_backup("demo-trips").await;
+        assert!(started.is_ok(), "{started:?}");
+        let dl = root.path().join("dl");
+        for _ in 0..500 {
+            if !unfinished(&dl).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!unfinished(&dl).is_empty(), "no item was in flight");
+        core.shutdown().await.unwrap();
+        assert_eq!(unfinished(&dl), Vec::<PathBuf>::new());
+        assert!(!core.instagram.backups.is_running());
+    }
+}

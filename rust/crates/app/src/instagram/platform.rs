@@ -32,6 +32,7 @@ use turbodl_core::instagram::saved_service::{CollectionsSource, PageCollections,
 use turbodl_core::instagram::session::Crypt;
 use turbodl_core::instagram::signed_out::operation_ids;
 use turbodl_core::instagram::tagged_feed::{TaggedFeedOptions, TaggedSource};
+use turbodl_core::jobs::job_record::JobClock;
 use turbodl_core::model::BrowserCookie;
 
 use crate::instagram_browser::{BrowserOptions, CdpBrowser, profiles_root};
@@ -68,9 +69,9 @@ pub trait InstagramPlatform: Send + Sync {
     fn clock(&self) -> Arc<dyn PaceClock> {
         Arc::new(SystemClock::new())
     }
-    /// Epoch ms (TS `now`, as the Profiles list, the jobs and the profile list read it).
-    fn now_ms(&self) -> i64 {
-        epoch_ms()
+    /// Epoch ms (TS `now`, as the Profiles list, the jobs and the profile list read it; the pace has its own clock).
+    fn wall_clock(&self) -> JobClock {
+        Arc::new(epoch_ms)
     }
     /// Forgets the session in what the hidden pages keep (TS `signOut`).
     fn sign_out(&self) -> SignOutHook {

@@ -5020,6 +5020,7 @@ dependencies = [
  "dirs",
  "eframe",
  "egui_extras",
+ "fastrand",
  "futures-util",
  "getrandom 0.4.4",
  "keyring",

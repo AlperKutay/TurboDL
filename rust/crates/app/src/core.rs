@@ -92,10 +92,14 @@ use turbodl_core::scheduler::{self, Clock, Scheduler, SchedulerOptions};
 use turbodl_core::settings::{Settings, merge_settings};
 use turbodl_core::store::JsonStore;
 
+mod instagram;
+
 use crate::autostart::LaunchAtLogin;
 use crate::controller::{
     BridgeAdapter, build_headers, category_dir, is_instagram_page, item_headers, without_cookie,
 };
+use crate::instagram::platform::{InstagramPlatform, NoInstagram};
+use crate::instagram::view::InstagramState;
 use crate::paths;
 use crate::pending::{DownloadDecision, PendingDownload, PendingList};
 use crate::power::{PowerAction, PowerRunner, RecordingPowerRunner};
@@ -204,6 +208,9 @@ pub struct StartOptions {
     pub documents_dir: Option<PathBuf>,
     /// The extension's files to copy; the build's own (see [`paths::extension_dir`]) when `None`.
     pub extension_dir: Option<PathBuf>,
+    /// What Instagram is read with (TS `instagram`). The default reads nothing and keeps the session in memory
+    /// (TS `NO_INSTAGRAM`): only `main` brings the real browser and the keyring, so tests never touch either.
+    pub instagram: Arc<dyn InstagramPlatform>,
 }
 
 impl Default for StartOptions {
@@ -223,6 +230,7 @@ impl Default for StartOptions {
             countdown_seconds: None,
             documents_dir: None,
             extension_dir: None,
+            instagram: Arc::new(NoInstagram),
         }
     }
 }
@@ -271,6 +279,8 @@ pub struct Snapshot {
     pub pending: Vec<String>,
     /// The scheduler's after-all countdown, while it runs.
     pub countdown: Option<CountdownState>,
+    /// The Instagram session as the windows show it.
+    pub instagram: InstagramState,
 }
 
 /// What changed (TS `AppEvent`, this slice's part, plus `openPending`).
@@ -287,6 +297,8 @@ pub enum CoreEvent {
     /// The after-all countdown went on a second, began (`Some`), or ended or was cancelled
     /// (`None`).
     Countdown(Option<CountdownState>),
+    /// The Instagram session changed: a sign-in, a sign-out, or a browser's session taken with a link.
+    Instagram(InstagramState),
     /// Events were missed: this state replaces what the UI holds.
     Resync(Box<Snapshot>),
 }
@@ -394,6 +406,8 @@ pub struct AppCore {
     /// Held until `shutdown` (or drop): two copies on one data folder would run the same downloads
     /// into the same files and overwrite each other's state.json.
     instance_lock: Mutex<Option<File>>,
+    /// Instagram's session, services, jobs and profile list (`core/instagram.rs`).
+    instagram: instagram::Instagram,
     me: Weak<AppCore>,
 }
 
@@ -483,7 +497,18 @@ impl AppCore {
         let scheduler_clock = options.scheduler_clock;
         let countdown_seconds = options.countdown_seconds;
         let scheduler_interval = options.scheduler_interval;
+        let platform = options.instagram;
+        // the kept session, read on the blocking threads (it may ask the keyring); TS reads it in the constructor
+        let session = instagram::load_session(&paths.data_dir, platform.as_ref()).await;
         let core = Arc::new_cyclic(|me| AppCore {
+            instagram: instagram::Instagram::new(instagram::Wiring {
+                me: me.clone(),
+                platform: platform.as_ref(),
+                loaded: session,
+                data_dir: &paths.data_dir,
+                settings: settings.clone(),
+                manager: manager.clone(),
+            }),
             scheduler: new_scheduler(
                 me.clone(),
                 &manager,
@@ -529,6 +554,10 @@ impl AppCore {
             Arc::downgrade(&core),
             manager_events,
         )));
+        // demo and stand-in runs start signed in (TS `index.ts`), before the bridge listens
+        if let Some(jar) = platform.start_session() {
+            core.take_instagram_session(jar).await;
+        }
         // TS `init`: once, until the quit; its ticks read the settings as they are (and skip
         // while it is off), so a settings change never restarts it
         core.scheduler.start_every(scheduler_interval);
@@ -567,6 +596,7 @@ impl AppCore {
             version: self.version.clone(),
             pending: self.pending.ids(),
             countdown: self.scheduler.countdown(),
+            instagram: self.instagram.state(),
         }
     }
 
@@ -1323,9 +1353,11 @@ impl AppCore {
             .and_then(|opened| opened)
     }
 
-    /// Lets the spawned commands finish (see the module's "Quitting"), stops the downloads (saved
-    /// as queued, to start again with the app), writes state.json and settings.json now, closes
-    /// the bridge and frees the data folder. A second call does nothing.
+    /// Lets the spawned commands finish (see the module's "Quitting"), stops the profile list and
+    /// the Instagram backup (each for at most 3 s) and closes the profiles' pages, stops the
+    /// downloads (saved as queued, to start again with the app), writes state.json, settings.json
+    /// and the profile list now, closes the bridge and frees the data folder. A second call does
+    /// nothing.
     pub async fn shutdown(&self) -> io::Result<()> {
         // closing the tracker is atomic: only the first call goes on
         if !self.commands.close() {
@@ -1344,8 +1376,14 @@ impl AppCore {
         let _no_more_changes = tokio::time::timeout_at(deadline, self.updating.lock())
             .await
             .ok();
+        // TS: the profile list, then a backup's item in flight, then the profiles' pages
+        self.instagram.shut_down().await;
         let state = self.manager.shutdown().await;
         let settings = self.settings_file.flush();
+        // an unfinished list shows as stopped when the app starts again
+        if let Err(err) = self.instagram.flush_list() {
+            eprintln!("Could not write the profile list: {err}");
+        }
         // a free lock is taken even past the deadline (the lock is polled first); a rebind
         // stuck with it keeps the old bridge, which closes when the core is dropped
         if let Ok(mut slot) = tokio::time::timeout_at(deadline, self.bridge.lock()).await

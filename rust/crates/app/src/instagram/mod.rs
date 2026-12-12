@@ -2,3 +2,4 @@
 
 pub mod demo;
 pub mod platform;
+pub mod view;

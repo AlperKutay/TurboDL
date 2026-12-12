@@ -315,6 +315,7 @@ fn snapshot(downloads: Vec<DownloadView>, pending: Vec<&str>) -> Snapshot {
         version: "0.1.0".into(),
         pending: pending.into_iter().map(String::from).collect(),
         countdown: None,
+        instagram: Default::default(),
     }
 }
 

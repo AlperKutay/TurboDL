@@ -7,6 +7,7 @@ use turbodl_core::model::CountdownState;
 use turbodl_core::settings::Settings;
 
 use crate::core::{BridgeStatus, CoreEvent, Snapshot};
+use crate::instagram::view::InstagramState;
 
 pub struct UiState {
     /// In the order the core reported them; [`Self::get`] finds one by id through `index`.
@@ -20,6 +21,8 @@ pub struct UiState {
     pub version: String,
     /// The after-all countdown, while it runs (its overlay shows).
     pub countdown: Option<CountdownState>,
+    /// The Instagram session: signed in, and whether it is kept in memory only.
+    pub instagram: InstagramState,
     /// Confirmations whose window is still to be opened, oldest first.
     pending: Vec<String>,
 }
@@ -34,6 +37,7 @@ impl UiState {
             bridge: snapshot.bridge,
             version: snapshot.version,
             countdown: snapshot.countdown,
+            instagram: snapshot.instagram,
             pending: snapshot.pending,
         };
         state.reindex();
@@ -74,6 +78,7 @@ impl UiState {
             CoreEvent::Settings(settings) => self.settings = settings,
             CoreEvent::Bridge(bridge) => self.bridge = bridge,
             CoreEvent::Countdown(state) => self.countdown = state,
+            CoreEvent::Instagram(state) => self.instagram = state,
             CoreEvent::PendingOpened(id) => {
                 if !self.pending.contains(&id) {
                     self.pending.push(id);

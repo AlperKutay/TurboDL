@@ -25,6 +25,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # drives the installed Chrome or Edge over the DevTools protocol for Instagram's pages
 chromiumoxide = { version = "0.9.1", default-features = false }
 dirs = "6"
+# the read slot's random pause
+fastrand = "2"
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "glow", "wayland", "x11"] }
 egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
 futures-util.workspace = true
