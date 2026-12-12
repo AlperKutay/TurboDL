@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use chrono::NaiveDate;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+use turbodl_core::instagram::driver::NO_BROWSER;
 use turbodl_core::instagram::finder::FindOutcome;
 use turbodl_core::instagram::links::InstagramLink;
 use turbodl_core::instagram::media::{InstagramItem, InstagramMediaKind, PostDetails};
@@ -22,6 +23,9 @@ use turbodl_core::instagram::saved::{SavedError, SavedErrorKind, SavedPage, Save
 use turbodl_core::instagram::saved_service::SavedPageResult;
 
 use instagram_profiles_rig::*;
+
+/// A page that failed to open this once (the browser was slow to start).
+const SLOW_START: &str = "The browser didn't start in time.";
 
 const DONE: PostListOutcome = PostListOutcome::Done {
     sign_in_only: 0,
@@ -1322,27 +1326,48 @@ async fn throws_signed_out_holding_nothing_when_a_posts_page_lands_on_sign_in_wi
 }
 
 #[tokio::test]
-async fn says_why_when_a_page_couldnt_be_opened_at_all() {
-    // a post's page: the finder's reason
-    let rig = signed_out(vec![], vec![covers(&["C1"])]);
-    rig.fake.tweaks().find = Some(Arc::new(|_, _| {
-        FindOutcome::Failed("No Chrome or Edge was found.".into())
-    }));
+async fn ends_with_the_reason_when_no_browser_is_installed() {
+    // no page will ever open: the list ends, saying why
+    let rig = signed_out(pages_on(&[("C1", 20)]), vec![covers(&["C1", "C2"])]);
+    rig.fake.tweaks().find = Some(Arc::new(|_, _| FindOutcome::Failed(NO_BROWSER.into())));
     let listed = list(&rig, Ask::default()).await;
+    assert!(listed.posts.is_empty());
     assert_eq!(
         listed.outcome,
         PostListOutcome::Refused {
-            error: "No Chrome or Edge was found.".into(),
+            error: NO_BROWSER.into(),
             reason: ListReason::Error
         }
     );
+    assert_eq!(rig.fake.read(), ["C1"]);
     let err = rig
         .service
         .read_post_info("C1", &CancellationToken::new())
         .await
         .unwrap_err();
-    assert_eq!(err.to_string(), "No Chrome or Edge was found.");
+    assert_eq!(err.to_string(), NO_BROWSER);
     assert!(!rig.pacer.held());
+}
+
+#[tokio::test]
+async fn counts_a_post_whose_page_failed_to_open_otherwise_as_one_that_showed_nothing() {
+    // a browser slow to start this once: as a page that showed nothing, read once more, then counted empty
+    let rig = signed_out(
+        pages_on(&[("C1", 20), ("C2", 19), ("C3", 18)]),
+        vec![covers(&["C1", "C2", "C3"])],
+    );
+    answering(&rig, "C2", FindOutcome::Failed(SLOW_START.into()));
+    let listed = list(&rig, Ask::default()).await;
+    assert_eq!(listed.codes(), ["C1", "C3"]);
+    assert_eq!(listed.outcome, done(0, 1));
+    assert_eq!(rig.fake.read(), ["C1", "C2", "C2", "C3"]);
+    assert_eq!(
+        rig.service
+            .read_post_info("C2", &CancellationToken::new())
+            .await
+            .unwrap(),
+        PostRead::Nothing
+    );
 }
 
 #[tokio::test]

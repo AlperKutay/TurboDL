@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use super::backup::SourceError;
-use super::driver::CANCELLED;
+use super::driver::{CANCELLED, NO_BROWSER};
 use super::finder::FindOutcome;
 use super::lane::InstagramLane;
 use super::links::InstagramLink;
@@ -65,8 +65,8 @@ impl Listing for dyn TaggedSource {
     }
 }
 
-/// No page could be opened at all (no browser, say): the reason, for the user. Unlike a page that showed nothing
-/// or couldn't be read, it ends what asked for the page (picks too).
+/// No page can be opened at all: no browser is installed ([`NO_BROWSER`]). Unlike a page that showed nothing, failed
+/// to open once or couldn't be read, it ends what asked for the page (a backup, a list, picks), saying why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageNotOpened(pub String);
 
@@ -274,7 +274,8 @@ impl Reads {
     }
 
     /// A link's page through the finder: a sign-in landing is the login wall without a session (a slow-down) and
-    /// the session's end with one; a page that couldn't be opened fails with the reason ([`PageNotOpened`]).
+    /// the session's end with one. With no browser installed it fails with the reason ([`PageNotOpened`]); a page
+    /// that failed to open otherwise showed nothing.
     async fn find(
         &self,
         link: InstagramLink,
@@ -286,7 +287,13 @@ impl Reads {
             } else {
                 SavedErrorKind::RateLimited
             })),
-            FindOutcome::Failed(message) => Err(Box::new(PageNotOpened(message))),
+            // no browser: no page will ever open, so what asked ends, saying why
+            FindOutcome::Failed(message) if message == NO_BROWSER => {
+                Err(Box::new(PageNotOpened(message)))
+            }
+            // a page that failed to open this once (a browser slow to start, say) counts as one that showed
+            // nothing, as a page that never showed anything does in the TS
+            FindOutcome::Failed(_) => Ok(FindOutcome::Nothing),
             found => Ok(found),
         }
     }

@@ -16,6 +16,7 @@ use turbodl_core::instagram::backup::{BackupKind, BackupState, BackupView, Sourc
 use turbodl_core::instagram::backups::{
     BACKUP_RUNNING, BackupWatcher, NOTHING_TO_CONTINUE, StartReason, StartResult,
 };
+use turbodl_core::instagram::driver::NO_BROWSER;
 use turbodl_core::instagram::finder::FindOutcome;
 use turbodl_core::instagram::links::InstagramLink;
 use turbodl_core::instagram::media::{InstagramItem, InstagramMediaKind};
@@ -1054,16 +1055,23 @@ async fn answers_no_part_of_the_picks_when_instagram_pushes_back_partway() {
     assert!(!rig.pacer.held());
 }
 
-#[tokio::test]
-async fn answers_no_part_of_the_picks_and_says_why_when_no_page_could_be_opened() {
-    // a post that can't be read is left out, but no page at all (the browser gone) ends the picks with its reason
-    let rig = signed_out_with(public_profile(), own(), listing(), one_tray());
-    rig.fake.tweaks().find = Some(Arc::new(|link, found| match link {
-        InstagramLink::Post { code } if code == "C2" => {
-            FindOutcome::Failed("No Chrome or Edge was found.".into())
-        }
+/// The post's or highlight's page with this key fails to open, saying `why`.
+fn fails_to_open(rig: &Rig, key: &'static str, why: &'static str) {
+    rig.fake.tweaks().find = Some(Arc::new(move |link, found| match link {
+        InstagramLink::Post { code } if code == key => FindOutcome::Failed(why.into()),
+        InstagramLink::Highlight { id } if id == key => FindOutcome::Failed(why.into()),
         _ => found,
     }));
+}
+
+/// A page that failed to open this once (the browser was slow to start).
+const SLOW_START: &str = "The browser didn't start in time.";
+
+#[tokio::test]
+async fn answers_no_part_of_the_picks_and_says_why_when_no_browser_is_installed() {
+    // no page will ever open: the picks end with the reason
+    let rig = signed_out_with(public_profile(), own(), listing(), one_tray());
+    fails_to_open(&rig, "C2", NO_BROWSER);
     rig.service.load("sample.user").await;
     rig.service.page("sample.user", None).await;
     let err = rig
@@ -1071,9 +1079,80 @@ async fn answers_no_part_of_the_picks_and_says_why_when_no_page_could_be_opened(
         .read_picks(&ids(&["p1", "p2"]))
         .await
         .unwrap_err();
-    assert_eq!(err.to_string(), "No Chrome or Edge was found.");
+    assert_eq!(err.to_string(), NO_BROWSER);
     assert_eq!(kind(&err), None);
     assert!(!rig.pacer.held());
+}
+
+#[tokio::test]
+async fn leaves_out_a_picked_post_whose_page_failed_to_open_otherwise() {
+    let rig = signed_out_with(public_profile(), own(), listing(), one_tray());
+    fails_to_open(&rig, "C2", SLOW_START);
+    rig.service.load("sample.user").await;
+    rig.service.page("sample.user", None).await;
+    let picked = rig.service.read_picks(&ids(&["p1", "p2"])).await.unwrap();
+    assert_eq!(media_ids(&picked), ["a", "b"]);
+}
+
+#[tokio::test]
+async fn ends_a_signed_out_backup_with_the_reason_when_no_browser_is_installed() {
+    let rig = signed_out_backup();
+    fails_to_open(&rig, "C2", NO_BROWSER);
+    assert!(rig.service.start_backup("sample.user", KINDS).await.is_ok());
+    let view = rig.backup_ends().await;
+    assert_eq!(
+        (view.state, view.done, view.error.as_deref()),
+        (BackupState::Failed, 1, Some(NO_BROWSER))
+    );
+    assert_eq!(rig.fake.read(), ["C1", "C2"]);
+}
+
+#[tokio::test]
+async fn counts_a_post_whose_page_failed_to_open_otherwise_as_failed_and_goes_on() {
+    let rig = signed_out_backup();
+    fails_to_open(&rig, "C2", SLOW_START);
+    assert!(rig.service.start_backup("sample.user", KINDS).await.is_ok());
+    let view = rig.backup_ends().await;
+    assert_eq!(
+        (view.state, view.done, view.failed, view.error),
+        (BackupState::Finished, 2, 1, None)
+    );
+    assert_eq!(rig.fake.read(), ["C1", "C2", "C3"]);
+}
+
+#[tokio::test]
+async fn ends_a_highlights_backup_with_the_reason_when_no_browser_is_installed() {
+    let rig = highlights_open(&[(H2, stories(&["s1"])), (H3, stories(&["s3"]))]).await;
+    fails_to_open(&rig, H3, NO_BROWSER);
+    assert!(
+        rig.service
+            .start_highlights_backup("sample.user", KINDS)
+            .await
+            .is_ok()
+    );
+    let view = rig.backup_ends().await;
+    assert_eq!(
+        (view.state, view.done, view.error.as_deref()),
+        (BackupState::Failed, 1, Some(NO_BROWSER))
+    );
+}
+
+#[tokio::test]
+async fn counts_a_highlight_whose_page_failed_to_open_otherwise_as_failed_and_goes_on() {
+    let rig = highlights_open(&[(H2, stories(&["s1"])), (H3, stories(&["s3"]))]).await;
+    fails_to_open(&rig, H2, SLOW_START);
+    assert!(
+        rig.service
+            .start_highlights_backup("sample.user", KINDS)
+            .await
+            .is_ok()
+    );
+    let view = rig.backup_ends().await;
+    assert_eq!(
+        (view.state, view.done, view.failed, view.error),
+        (BackupState::Finished, 1, 1, None)
+    );
+    assert_eq!(rig.fake.read(), [H2, H3]);
 }
 
 #[tokio::test]
@@ -1624,17 +1703,21 @@ async fn closes_the_screens_old_page_when_a_dropped_load_left_it_open() {
 }
 
 #[tokio::test]
-async fn says_why_when_no_page_could_be_opened() {
+async fn says_why_when_no_browser_is_installed_and_shows_nothing_for_a_page_that_failed_to_open_otherwise()
+ {
     let rig = signed_in(profiles(vec![sample()]));
-    rig.fake.tweaks().find = Some(Arc::new(|_, _| {
-        FindOutcome::Failed("No Chrome or Edge was found.".into())
-    }));
     rig.service.load("sample.user").await;
+    fails_to_open(&rig, H2, NO_BROWSER);
     assert_eq!(
         rig.service.load_highlight(H2).await,
         HighlightResult::Failed {
-            message: "No Chrome or Edge was found.".into()
+            message: NO_BROWSER.into()
         }
+    );
+    fails_to_open(&rig, H2, SLOW_START);
+    assert_eq!(
+        rig.service.load_highlight(H2).await,
+        HighlightResult::Nothing
     );
 }
 

@@ -23,6 +23,12 @@ pub struct Answer {
 /// A signed-out query called off.
 pub const CANCELLED: &str = "Cancelled.";
 
+/// Why no page could be opened when neither browser is installed: then no page ever opens, so what asked for one
+/// (a backup, a list, picks) ends with it, where a page that failed to open for another reason counts as showing
+/// nothing. The app's browser code fails with exactly this text.
+pub const NO_BROWSER: &str =
+    "TurboDL reads Instagram through Google Chrome or Microsoft Edge, and neither is installed.";
+
 /// Tells the page's own paging request (its posts, or its tagged posts) from the rest by the request and its
 /// answer: `posts_request` or `tagged_request`.
 pub type PagingMatcher = fn(&SentRequest, &str) -> Option<PagingRequest>;

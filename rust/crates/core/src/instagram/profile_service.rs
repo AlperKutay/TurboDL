@@ -290,10 +290,10 @@ impl ProfileService {
     }
 
     /// The picked posts' items, in pick order; a post known only by its cover (seen signed out) is read from its
-    /// own page first, and left out when it shows nothing or can't be read. Posts never served are left out. Fails
-    /// with `SavedError(rateLimited)` while Instagram's slow-down holds or when a post's page lands on its login
-    /// wall, `SavedError(signedOut)` when the session expired, and with the reason ([`PageNotOpened`]) when no page
-    /// could be opened (no browser, say): no part of the picks is answered then.
+    /// own page first, and left out when it shows nothing, fails to open or can't be read. Posts never served are
+    /// left out. Fails with `SavedError(rateLimited)` while Instagram's slow-down holds or when a post's page lands
+    /// on its login wall, `SavedError(signedOut)` when the session expired, and with the reason ([`PageNotOpened`])
+    /// when no browser is installed: no part of the picks is answered then.
     pub async fn read_picks(&self, post_ids: &[String]) -> Result<Vec<InstagramItem>, SourceError> {
         let inner = &self.inner;
         let mut items = Vec::new();
@@ -340,8 +340,8 @@ impl ProfileService {
     /// One post or reel link as a list sends a post, read from its own page in the jobs' read slot (taken here, as
     /// `list_posts` does) and the account's pace. Fails with `SavedError(rateLimited)` while Instagram's slow-down
     /// holds and when the page lands on the login wall (the hold starts then), `SavedError(signedOut)` when the
-    /// session expired, "Cancelled." when `cancel` fires first, and the reason in words when no page could be
-    /// opened.
+    /// session expired, "Cancelled." when `cancel` fires first, and the reason ([`PageNotOpened`]) when no browser
+    /// is installed; a page that failed to open otherwise showed nothing.
     pub async fn read_post_info(
         &self,
         code: &str,

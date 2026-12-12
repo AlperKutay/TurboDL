@@ -3,9 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// Neither browser is installed.
-pub const NO_BROWSER: &str =
-    "TurboDL reads Instagram through Google Chrome or Microsoft Edge, and neither is installed.";
+/// Neither browser is installed: core's text, which the profile service tells apart from other open failures.
+pub use turbodl_core::instagram::driver::NO_BROWSER;
 
 /// The places Chrome and Edge install to on this system, Chrome first.
 fn candidates() -> Vec<PathBuf> {

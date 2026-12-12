@@ -135,11 +135,17 @@ pub(crate) struct Shared {
 impl Shared {
     /// The browser to run.
     pub(crate) fn executable(&self) -> Result<PathBuf, String> {
-        self.executable
-            .clone()
-            .or_else(locate::find_browser)
-            .ok_or_else(|| locate::NO_BROWSER.to_string())
+        executable_or_why(self.executable.clone(), locate::find_browser)
     }
+}
+
+/// The browser set, else the installed one, else why there is none ([`locate::NO_BROWSER`]).
+fn executable_or_why(
+    set: Option<PathBuf>,
+    installed: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    set.or_else(installed)
+        .ok_or_else(|| locate::NO_BROWSER.to_string())
 }
 
 /// Opens hidden Instagram pages and the sign-in window in the installed Chrome or Edge. The app makes one per run
@@ -205,6 +211,23 @@ impl SignInWindow for CdpBrowser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_no_browser_is_installed_in_the_words_the_profile_service_knows() {
+        assert_eq!(
+            executable_or_why(None, || None),
+            Err(turbodl_core::instagram::driver::NO_BROWSER.to_string())
+        );
+        let set = PathBuf::from("set-browser");
+        assert_eq!(
+            executable_or_why(Some(set.clone()), || Some(PathBuf::from("installed"))),
+            Ok(set)
+        );
+        assert_eq!(
+            executable_or_why(None, || Some(PathBuf::from("installed"))),
+            Ok(PathBuf::from("installed"))
+        );
+    }
 
     #[test]
     fn only_instagram_is_allowed_unless_a_stand_in_is_set() {
