@@ -22,6 +22,7 @@ use turbodl_core::instagram::links::InstagramLink;
 use turbodl_core::instagram::media::{InstagramItem, InstagramMediaKind};
 use turbodl_core::instagram::options::MEDIA_KINDS;
 use turbodl_core::instagram::pacer::PaceClock;
+use turbodl_core::instagram::post_list::{PostListOptions, PostListOutcome};
 use turbodl_core::instagram::profile::{Highlight, InstagramProfile};
 use turbodl_core::instagram::profile_service::{
     HighlightResult, NO_HIGHLIGHTS, NO_TAGGED, ProfileResult, ProfileService, TAGGED_NEEDS_SIGN_IN,
@@ -1618,6 +1619,82 @@ fn closes_a_page_let_go_outside_any_runtime_on_a_thread_of_its_own() {
     assert_eq!(rig.fake.closed(), ["sample.user"]);
     let here = std::thread::current().id();
     assert!(rig.fake.log().close_threads.iter().all(|t| *t != here));
+}
+
+/// `work`, which must not wait for a page's teardown: done within a second while every close blocks.
+async fn without_waiting_for_teardowns<T>(rig: &Rig, work: impl Future<Output = T>) -> T {
+    let gate = rig.hold_closes();
+    let done = tokio::time::timeout(Duration::from_secs(1), work).await;
+    gate.open();
+    rig.service.pages_closed().await;
+    done.expect("it waited for a page's teardown")
+}
+
+#[tokio::test]
+async fn opens_another_profile_without_waiting_for_the_last_ones_page_to_close() {
+    let rig = signed_in(profiles(vec![sample(), other_user()]));
+    rig.service.load("sample.user").await;
+    let loaded = without_waiting_for_teardowns(&rig, rig.service.load("other.user")).await;
+    assert!(is_profile(&loaded));
+    assert_eq!(rig.fake.closed(), ["sample.user"]);
+}
+
+#[tokio::test]
+async fn refuses_a_backup_without_waiting_for_its_page_to_close() {
+    let rig = signed_in(profiles(vec![shut_door(), no_highlights()]));
+    let refused_posts =
+        without_waiting_for_teardowns(&rig, rig.service.start_backup("shut.door", KINDS)).await;
+    assert_eq!(
+        refused_posts,
+        refused("This account is private.", StartReason::Private)
+    );
+    let refused_highlights = without_waiting_for_teardowns(
+        &rig,
+        rig.service.start_highlights_backup("no.highlights", KINDS),
+    )
+    .await;
+    assert_eq!(
+        refused_highlights,
+        refused(NO_HIGHLIGHTS, StartReason::Empty)
+    );
+    let refused_nobody =
+        without_waiting_for_teardowns(&rig, rig.service.start_backup("nobody", KINDS)).await;
+    assert_eq!(
+        refused_nobody,
+        refused(&profile_showed_nothing("nobody"), StartReason::Error)
+    );
+    assert_eq!(rig.fake.closed(), ["shut.door", "no.highlights", "nobody"]);
+}
+
+#[tokio::test]
+async fn refuses_an_empty_tagged_page_without_waiting_for_its_pages_to_close() {
+    let rig = signed_in(with_tagged(Ok(vec![vec![]])));
+    let refused_tagged =
+        without_waiting_for_teardowns(&rig, rig.service.start_tagged_backup("sample.user", KINDS))
+            .await;
+    assert_eq!(refused_tagged, refused(NO_TAGGED, StartReason::Empty));
+    assert_eq!(rig.fake.log().tagged_closed, ["sample.user"]);
+}
+
+#[tokio::test]
+async fn ends_a_list_without_waiting_for_its_page_to_close() {
+    let rig = signed_in(profiles(vec![sample()]));
+    let listed = without_waiting_for_teardowns(
+        &rig,
+        rig.service.list_posts(
+            "sample.user",
+            PostListOptions {
+                since: None,
+                limit: None,
+                known: Default::default(),
+                cancel: CancellationToken::new(),
+                on_post: Box::new(|_| {}),
+            },
+        ),
+    )
+    .await;
+    assert!(matches!(listed, PostListOutcome::Done { .. }));
+    assert_eq!(rig.fake.closed(), ["sample.user"]);
 }
 
 #[tokio::test]

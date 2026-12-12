@@ -151,6 +151,36 @@ pub struct Tweaks {
     pub find: Option<FindHook>,
     /// every profile page's load waits for this to open
     pub profile_gate: Option<watch::Receiver<bool>>,
+    /// every page's close (profile and tagged) blocks its thread until this opens, as a browser's teardown may
+    pub close_gate: Option<CloseGate>,
+}
+
+/// Holds page closes until opened.
+#[derive(Clone, Default)]
+pub struct CloseGate(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+impl CloseGate {
+    pub fn open(&self) {
+        *self.0.0.lock().unwrap() = true;
+        self.0.1.notify_all();
+    }
+
+    fn pass(&self) {
+        let mut open = self.0.0.lock().unwrap();
+        while !*open {
+            open = self.0.1.wait(open).unwrap();
+        }
+    }
+}
+
+impl Shared {
+    /// Blocks while the close gate is shut.
+    fn closing(&self) {
+        let gate = self.tweaks().close_gate.clone();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+    }
 }
 
 pub struct Shared {
@@ -468,9 +498,12 @@ impl ProfileSource for FakeSource {
 
     fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        let mut log = self.shared.log();
-        log.closed.push(self.username.clone());
-        log.close_threads.push(std::thread::current().id());
+        {
+            let mut log = self.shared.log();
+            log.closed.push(self.username.clone());
+            log.close_threads.push(std::thread::current().id());
+        }
+        self.shared.closing();
     }
 }
 
@@ -520,6 +553,7 @@ impl TaggedSource for FakeTagged {
 
     fn close(&self) {
         self.shared.log().tagged_closed.push(self.username.clone());
+        self.shared.closing();
     }
 }
 
@@ -819,6 +853,13 @@ pub fn rig(site: Site) -> Rig {
 }
 
 impl Rig {
+    /// Holds every page close from now on (each blocks its thread); the gate lets them end.
+    pub fn hold_closes(&self) -> CloseGate {
+        let gate = CloseGate::default();
+        self.fake.tweaks().close_gate = Some(gate.clone());
+        gate
+    }
+
     pub fn sign_in(&self) {
         self.sign_in_with(&session_jar());
     }

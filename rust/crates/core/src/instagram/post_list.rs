@@ -187,7 +187,8 @@ pub(crate) async fn list_posts(
         }
     };
     guard.disarm();
-    reads.closer.close_profile(source).await;
+    // closed off-thread; the list's end doesn't wait for it
+    drop(reads.closer.close_profile(source));
     outcome
 }
 
@@ -207,7 +208,7 @@ async fn open_own(
         Ok(profile) => Ok((profile, source, guard)),
         Err(err) => {
             guard.disarm();
-            reads.closer.close_profile(source).await;
+            drop(reads.closer.close_profile(source));
             Err(err)
         }
     }

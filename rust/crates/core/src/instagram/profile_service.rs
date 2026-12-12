@@ -207,10 +207,8 @@ impl ProfileService {
     pub async fn load(&self, username: &str) -> ProfileResult {
         let inner = &self.inner;
         let key = username.to_lowercase();
-        let (source, closing) = inner.source_for(&key);
-        for closing in closing {
-            closing.await;
-        }
+        // the pages let go close on their own: the TS's close doesn't wait either
+        let source = inner.source_for(&key);
         // a slow-down on the page holds the whole account; so does its login wall without a session
         let reads = &inner.reads;
         match reads.pacer.ask(reads.walled(source.profile())).await {
@@ -240,7 +238,7 @@ impl ProfileService {
                     }
                 };
                 if let Some(failed) = failed {
-                    reads.closer.close_profile(failed).await;
+                    drop(reads.closer.close_profile(failed));
                 }
                 failed_page(&*err).into()
             }
@@ -543,7 +541,9 @@ impl ProfileService {
         }
     }
 
-    /// Resolves once no page the service let go of is still closing.
+    /// Resolves once no page the service let go of is still closing (nothing else waits for a page's teardown).
+    /// At shutdown, call [`Self::close_all`] first: a page the service still holds is no close under way. A close
+    /// the runtime refused to start (it was shutting down) counts as done.
     pub fn pages_closed(&self) -> impl Future<Output = ()> + Send + use<> {
         self.inner.reads.closer.all_closed()
     }
@@ -597,7 +597,7 @@ fn start_backup(
         let hold = inner.hold(&source);
         if is_locked(&profile) {
             hold.disarm();
-            inner.let_go(&source).await;
+            inner.let_go(&source);
             return private();
         }
         let limited = source.limited();
@@ -623,7 +623,7 @@ fn start_backup(
         let result = inner.backups.start(target, pages, again, read).await;
         hold.disarm();
         if !result.is_ok() {
-            inner.let_go(&source).await;
+            inner.let_go(&source);
             return result;
         }
         inner.record(&profile);
@@ -652,7 +652,7 @@ fn start_highlights_backup(
         let hold = inner.hold(&source);
         if is_locked(&profile) {
             hold.disarm();
-            inner.let_go(&source).await;
+            inner.let_go(&source);
             return private();
         }
         // the tray as the page listed it; a signed-out tray with more pages is read on, page by page, while the
@@ -664,7 +664,7 @@ fn start_highlights_backup(
         let listed = tray.len();
         // the page stays open for the tray's next pages only
         if !tray.more() || listed == 0 {
-            inner.let_go(&source).await;
+            inner.let_go(&source);
         }
         if listed == 0 {
             hold.disarm();
@@ -689,14 +689,14 @@ fn start_highlights_backup(
         let result = inner.backups.start(target, pages, again, None).await;
         hold.disarm();
         if !result.is_ok() {
-            inner.let_go(&source).await;
+            inner.let_go(&source);
             return result;
         }
         inner.record(&profile);
         if tray.more() {
             inner.keep_until_settled(source, key);
         } else {
-            inner.let_go(&source).await;
+            inner.let_go(&source);
         }
         result
     }
@@ -725,7 +725,7 @@ fn start_tagged_backup(
             Err(refused) => return refused,
         };
         // the profile's page has told all the tagged part needs of it
-        inner.let_go(&source).await;
+        inner.let_go(&source);
         if is_locked(&profile) {
             return private();
         }
@@ -749,13 +749,13 @@ fn start_tagged_backup(
             Ok(first) => first,
             Err(err) => {
                 hold.disarm();
-                reads.closer.close_tagged(tagged).await;
+                drop(reads.closer.close_tagged(tagged));
                 return tagged_refusal(&err, &profile.username);
             }
         };
         if first.posts.is_empty() && first.next.as_deref().is_none_or(str::is_empty) {
             hold.disarm();
-            reads.closer.close_tagged(tagged).await;
+            drop(reads.closer.close_tagged(tagged));
             return StartResult::refused(NO_TAGGED, StartReason::Empty);
         }
         let mut target = BackupTarget::new(
@@ -774,7 +774,7 @@ fn start_tagged_backup(
         let result = inner.backups.start(target, pages, again, None).await;
         hold.disarm();
         if !result.is_ok() {
-            reads.closer.close_tagged(tagged).await;
+            drop(reads.closer.close_tagged(tagged));
             return result;
         }
         inner.record(&profile);
@@ -824,27 +824,23 @@ impl Inner {
         self.index().record(profile, at);
     }
 
-    /// The screen's page for `key`: the open one, a running backup's, or a new one (the one open before let go).
-    /// Returns the closes of the pages let go, under way.
-    fn source_for(&self, key: &str) -> (Arc<dyn ProfileSource>, Vec<BoxFuture<'static, ()>>) {
+    /// The screen's page for `key`: the open one, a running backup's, or a new one (the one open before let go,
+    /// closing off-thread).
+    fn source_for(&self, key: &str) -> Arc<dyn ProfileSource> {
         let closer = &self.reads.closer;
         let mut state = self.state();
-        let mut closing: Vec<_> = self
-            .see_ended_backup(&mut state)
-            .map(|ended| closer.close_profile(ended))
-            .into_iter()
-            .collect();
+        if let Some(ended) = self.see_ended_backup(&mut state) {
+            drop(closer.close_profile(ended));
+        }
         if let Some(current) = &state.current
             && current.key == key
             && !current.stale
         {
-            return (current.source.clone(), closing);
+            return current.source.clone();
         }
-        closing.extend(
-            state
-                .release()
-                .map(|released| closer.close_profile(released)),
-        );
+        if let Some(released) = state.release() {
+            drop(closer.close_profile(released));
+        }
         // a running backup's page is the profile's page too
         let source = match state.backup_source.clone() {
             Some(backup) if state.backup_key == key => backup,
@@ -855,7 +851,7 @@ impl Inner {
             source: source.clone(),
             stale: false,
         });
-        (source, closing)
+        source
     }
 
     /// The open profile's page and profile, a running backup's, or a page of its own for a backup (without a
@@ -887,7 +883,7 @@ impl Inner {
         };
         let reads = &self.reads;
         if let Some(ended) = ended {
-            reads.closer.close_profile(ended).await;
+            drop(reads.closer.close_profile(ended));
         }
         if let Some(reused) = reused {
             return Ok(reused);
@@ -917,7 +913,7 @@ impl Inner {
             }
             Err(err) => {
                 hold.disarm();
-                reads.closer.close_profile(source).await;
+                drop(reads.closer.close_profile(source));
                 if kind_of(&err) == Some(SavedErrorKind::BadAnswer) {
                     return Err(StartResult::refused(
                         profile_showed_nothing(key),
@@ -938,16 +934,14 @@ impl Inner {
     }
 
     /// Closes a page `page_for` opened only for a backup that isn't using it; the screen's and a running backup's
-    /// stay. Returns once the close is done.
-    fn let_go(&self, source: &Arc<dyn ProfileSource>) -> BoxFuture<'static, ()> {
+    /// stay. The close goes on off-thread.
+    fn let_go(&self, source: &Arc<dyn ProfileSource>) {
         let close = {
             let state = self.state();
             !state.is_current(source) && !state.is_backup(source)
         };
         if close {
-            self.reads.closer.close_profile(source.clone())
-        } else {
-            async {}.boxed()
+            drop(self.reads.closer.close_profile(source.clone()));
         }
     }
 
@@ -955,7 +949,7 @@ impl Inner {
     fn hold(self: &Arc<Self>, source: &Arc<dyn ProfileSource>) -> OnDrop {
         let inner = self.clone();
         let source = source.clone();
-        OnDrop::new(move || drop(inner.let_go(&source)))
+        OnDrop::new(move || inner.let_go(&source))
     }
 
     /// What the end of the backup that kept `source` does (TS: the `settled().then` of `keepUntilSettled`): the page
