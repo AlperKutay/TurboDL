@@ -1,26 +1,25 @@
 //! What the main window keeps of Instagram's sections (`MainWindow.tsx`'s `section` and `openProfile`): which
-//! section shows, Saved's screen while it shows (made afresh each time, as the TS view mounts), and the profile a
-//! link asked Profiles to show.
+//! section shows, Saved's and Profiles' screens while they show (made afresh each time, as the TS views mount), and
+//! the profile Profiles shows, which stays across sections until "All profiles".
 
 use std::sync::Arc;
 
 use eframe::egui;
 
 use super::pictures::Pictures;
+use super::profiles_view::ProfilesScreen;
 use super::saved_view::SavedScreen;
 use crate::core::AppCore;
 use crate::instagram::view::OpenRequest;
 use crate::ui::sidebar::Section;
 use crate::ui::state::UiState;
 
-/// Rust only, until Task 12 brings the Profiles section.
-pub const PROFILES_LATER: &str = "Profiles aren't in this preview yet.";
-
 #[derive(Default)]
 pub struct Screens {
     section: Section,
     saved: Option<SavedScreen>,
-    /// The profile shown in Profiles (Task 12 draws it); it stays across sections.
+    profiles: Option<ProfilesScreen>,
+    /// The profile shown in Profiles; it stays across sections.
     pub open_profile: Option<String>,
 }
 
@@ -33,6 +32,7 @@ impl Screens {
     pub fn set_section(&mut self, section: Section) {
         if section != self.section {
             self.saved = None;
+            self.profiles = None;
             self.section = section;
         }
     }
@@ -62,14 +62,9 @@ impl Screens {
                 let saved = self.saved.get_or_insert_with(|| SavedScreen::new(core));
                 saved.show(ui, core, pictures, state);
             }
-            // Task 12: until then, a line saying so
             Section::Profiles => {
-                let p = crate::ui::theme::palette_of(ui);
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(16, 24))
-                    .show(ui, |ui| {
-                        ui.label(egui::RichText::new(PROFILES_LATER).color(p.muted));
-                    });
+                let profiles = self.profiles.get_or_insert_with(ProfilesScreen::default);
+                profiles.show(ui, core, pictures, state, &mut self.open_profile);
             }
         }
     }

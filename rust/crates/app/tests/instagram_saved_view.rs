@@ -12,8 +12,8 @@ use eframe::egui::FullOutput;
 use ig_shell::{Shell, has, has_text, numbered, top};
 use turbodl_app::instagram::view::InstagramFindResult;
 use turbodl_app::ui::instagram::pictures::MAX_IN_FLIGHT;
+use turbodl_app::ui::instagram::profiles_view::PROFILES_LATER;
 use turbodl_app::ui::instagram::saved_view::{MEMORY_ONLY, SIGN_IN_PROMPT};
-use turbodl_app::ui::instagram::screens::PROFILES_LATER;
 use turbodl_core::instagram::driver::NO_BROWSER;
 
 /// Shows Saved from the sidebar and waits for its grid's first posts.

@@ -68,6 +68,16 @@ pub fn plan_text(plan: &BackupPlan, unit: &str) -> String {
 
 /// TS `BackupConfirm`: the dialog over the window; what was asked of it.
 pub fn confirm(ctx: &egui::Context, c: &Confirm<'_>) -> Option<ConfirmAction> {
+    confirm_with(ctx, c, |_| {})
+}
+
+/// [`confirm`] with the choice of what the backup saves (TS `children`), drawn after the warnings and before why it
+/// can't start.
+pub fn confirm_with(
+    ctx: &egui::Context,
+    c: &Confirm<'_>,
+    children: impl FnOnce(&mut egui::Ui),
+) -> Option<ConfirmAction> {
     let too_big = matches!((c.plan.bytes, c.plan.free_bytes), (Some(b), Some(f)) if b > f as f64);
     let shown = modals::show(
         ctx,
@@ -113,6 +123,7 @@ pub fn confirm(ctx: &egui::Context, c: &Confirm<'_>) -> Option<ConfirmAction> {
                     p.danger,
                 );
             }
+            children(ui);
             for text in [c.start_blocked, c.error].into_iter().flatten() {
                 para(ui, text, p.danger);
             }
@@ -155,7 +166,7 @@ pub fn state_text(state: BackupState) -> &'static str {
 }
 
 /// A backup's start refused: its words.
-fn start_error(result: StartResult) -> Result<(), String> {
+pub fn start_error(result: StartResult) -> Result<(), String> {
     match result {
         StartResult::Ok => Ok(()),
         StartResult::Refused { error, .. } => Err(error),

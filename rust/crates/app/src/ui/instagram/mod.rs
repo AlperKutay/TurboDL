@@ -1,11 +1,17 @@
-//! The Instagram screens: the picker window, Saved, and (Task 12) Profiles, with the state they draw from and the
-//! pictures they show.
+//! The Instagram screens: the picker window, Saved, and Profiles (a profile's screen, the profile list), with the
+//! state they draw from and the pictures they show.
 
 pub mod backup;
 pub mod grid;
+pub mod options_confirm;
 pub mod picker;
 pub mod pictures;
 pub mod post_grid;
+pub mod profile_highlights;
+pub mod profile_posts;
+pub mod profile_view;
+pub mod profiles_view;
+pub mod save_options;
 pub mod saved_view;
 pub mod screens;
 pub mod state;

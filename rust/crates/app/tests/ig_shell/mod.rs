@@ -32,8 +32,9 @@ use turbodl_core::instagram::driver::SignInWindow;
 use turbodl_core::instagram::finder::FindOutcome;
 use turbodl_core::instagram::links::InstagramLink;
 use turbodl_core::instagram::pacer::PaceClock;
+use turbodl_core::instagram::profile::{Highlight, InstagramProfile};
 use turbodl_core::instagram::profile_pages::{ProfilePages, ProfileSource};
-use turbodl_core::instagram::saved::SavedCollection;
+use turbodl_core::instagram::saved::{SavedCollection, SavedError, SavedErrorKind, SavedPage};
 use turbodl_core::instagram::saved_client::{HttpAnswer, HttpGet};
 use turbodl_core::instagram::saved_service::CollectionsSource;
 use turbodl_core::instagram::session::Crypt;
@@ -108,18 +109,91 @@ impl Pictures {
     }
 }
 
-/// The finder: the demo's, or what a test says; held while `gate` is.
+/// The finder: the demo's, or what a test says; held while `gate` is. A profile's page (each opened recorded with
+/// its cookies' names) loads while `profile_gate` lets it, and fails with `profile_fails` when set.
 pub struct Finder {
     demo: Arc<dyn ProfilePages>,
     pub answer: Mutex<Option<FindOutcome>>,
     pub gate: Gate,
     pub looked: Mutex<Vec<InstagramLink>>,
+    pub opened: Mutex<Vec<(String, Vec<String>)>>,
+    pub profile_gate: Gate,
+    pub profile_fails: Mutex<Option<Refusal>>,
+}
+
+/// Why a profile's page doesn't load.
+#[derive(Debug, Clone)]
+pub enum Refusal {
+    /// It couldn't be opened (no browser, say).
+    Message(String),
+    /// Instagram's sign-in page.
+    SignedOut,
+}
+
+/// A demo profile's page that waits at a gate and may fail to load.
+struct HeldPage {
+    page: Arc<dyn ProfileSource>,
+    gate: Gate,
+    fails: Option<Refusal>,
+}
+
+#[async_trait]
+impl ProfileSource for HeldPage {
+    async fn profile(&self) -> Result<InstagramProfile, SourceError> {
+        self.gate.pass().await;
+        match &self.fails {
+            Some(Refusal::Message(message)) => Err(message.clone().into()),
+            Some(Refusal::SignedOut) => Err(Box::new(SavedError::new(SavedErrorKind::SignedOut))),
+            None => self.page.profile().await,
+        }
+    }
+
+    fn highlights(&self) -> Vec<Highlight> {
+        self.page.highlights()
+    }
+
+    fn limited(&self) -> bool {
+        self.page.limited()
+    }
+
+    fn tray_cursor(&self) -> Option<String> {
+        self.page.tray_cursor()
+    }
+
+    async fn page(
+        &self,
+        cursor: Option<&str>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<SavedPage, SourceError> {
+        self.gate.pass().await;
+        self.page.page(cursor, cancel).await
+    }
+
+    async fn more_highlights(
+        &self,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Option<Vec<Highlight>>, SourceError> {
+        self.page.more_highlights(cancel).await
+    }
+
+    fn close(&self) {
+        self.page.close();
+    }
 }
 
 #[async_trait]
 impl ProfilePages for Finder {
     fn open(&self, username: &str, cookies: Vec<BrowserCookie>) -> Arc<dyn ProfileSource> {
-        self.demo.open(username, cookies)
+        let names = cookies.iter().map(|c| c.name.clone()).collect();
+        self.opened
+            .lock()
+            .unwrap()
+            .push((username.to_string(), names));
+        Arc::new(HeldPage {
+            page: self.demo.open(username, cookies),
+            gate: self.profile_gate.clone(),
+            fails: self.profile_fails.lock().unwrap().clone(),
+        })
     }
 
     fn open_tagged(&self, username: &str, cookies: Vec<BrowserCookie>) -> Arc<dyn TaggedSource> {
@@ -342,6 +416,9 @@ impl TestIg {
                 answer: Mutex::default(),
                 gate: Gate::new(true),
                 looked: Mutex::default(),
+                opened: Mutex::default(),
+                profile_gate: Gate::new(true),
+                profile_fails: Mutex::default(),
             }),
             pictures: Arc::new(Pictures {
                 asked: Mutex::default(),
@@ -601,6 +678,11 @@ impl Shell {
         self.frame(vec![event(true), event(false)])
     }
 
+    /// Types `text` into the field that has the keyboard.
+    pub fn type_text(&mut self, text: &str) -> FullOutput {
+        self.frame(vec![Event::Text(text.to_string())])
+    }
+
     /// The wheel over `at`, `dy` points (negative: down the page).
     pub fn scroll(&mut self, at: Pos2, dy: f32) -> FullOutput {
         self.frame(vec![
@@ -660,6 +742,7 @@ impl Drop for Shell {
     fn drop(&mut self) {
         // nothing left held: the quit doesn't wait on a test's gate
         self.ig.finder.gate.open();
+        self.ig.finder.profile_gate.open();
         self.ig.pictures.gate.open();
         self.ig.cdn.gate.open();
         self.feed.gate.open();
