@@ -13,8 +13,9 @@
 //! steps run in that call), and never with the list's lock held; it cancels a run with the lock released too, since a
 //! cancel may tell the run's listeners at once.
 //!
-//! `save`, `on_change` and `notify` are called with the list's lock held, so they come in the order the changes were
-//! made: they must not call back into the list. The progress a run reports takes the list's lock.
+//! `save`, `on_change` and `notify` are called with the list's lock released, in the order the changes were made (a
+//! second lock, taken before the list's is let go, keeps that order): they may read the list (`view`) or `stop` it,
+//! but must not start, continue or close it. The progress a run reports takes the list's lock.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -158,6 +159,19 @@ struct State {
     run: Option<RunSlot>,
     /// counts the rows' runs: a run's progress is the list's only while it is the running one
     runs: u64,
+    /// counts the changes saved: a close sees whether the list changed while it deleted the file
+    changes: u64,
+    /// what changed under the lock, to save and tell once it is let go
+    told: Vec<Told>,
+}
+
+/// A change to save and tell, or a notice.
+enum Told {
+    Change {
+        list: Option<ProfileListView>,
+        save: bool,
+    },
+    Notice(String),
 }
 
 impl State {
@@ -171,6 +185,8 @@ impl State {
 struct Inner {
     deps: Arc<dyn ProfileListsDeps>,
     state: Mutex<State>,
+    /// Held while what changed is saved and told: taken before the list's lock is let go, it keeps their order.
+    telling: Mutex<()>,
     runtime: Handle,
 }
 
@@ -226,6 +242,7 @@ impl ProfileLists {
             inner: Arc::new(Inner {
                 deps,
                 state: Mutex::new(state),
+                telling: Mutex::new(()),
                 runtime: Handle::current(),
             }),
         }
@@ -269,8 +286,9 @@ impl ProfileLists {
             progress: None,
         });
         state.recount();
-        inner.changed(&state);
+        inner.changed(&mut state);
         inner.go(&mut state);
+        inner.release(state);
         Ok(())
     }
 
@@ -358,28 +376,43 @@ impl ProfileLists {
             ListState::Running
         };
         list.message = None;
-        inner.changed(&state);
+        inner.changed(&mut state);
         inner.go(&mut state);
+        inner.release(state);
         Ok(())
     }
 
     /// Forgets a list that isn't going on by itself: its file first, so a file that stays keeps the list too.
     pub fn close(&self) -> Result<(), String> {
         let inner = &self.inner;
-        let mut state = inner.state();
+        let state = inner.state();
         let Some(list) = state.list.as_ref() else {
             return Err(NO_LIST.into());
         };
         if is_active(list.state) {
             return Err(STOP_FIRST.into());
         }
+        let seen = state.changes;
+        // the file is deleted with the list's lock let go, before anything changed meanwhile is saved
+        let telling = inner.telling();
+        drop(state);
         if let Err(err) = inner.deps.save(None) {
             eprintln!("The profile list's file couldn't be deleted: {err}");
             return Err(UNDELETABLE.into());
         }
+        drop(telling);
+        let mut state = inner.state();
+        // started or continued meanwhile: it goes on, and its own save comes after the deletion
+        if state.changes != seen {
+            return Err(STOP_FIRST.into());
+        }
         state.list = None;
         state.recount();
-        inner.deps.on_change(None);
+        state.told.push(Told::Change {
+            list: None,
+            save: false,
+        });
+        inner.release(state);
         Ok(())
     }
 }
@@ -425,12 +458,43 @@ impl Inner {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Saves and tells the list as it is now.
-    fn changed(&self, state: &State) {
-        let list = state.list.as_ref();
-        // a list's file that can't be written now is written with the next change
-        let _ = self.deps.save(list);
-        self.deps.on_change(list);
+    fn telling(&self) -> MutexGuard<'_, ()> {
+        self.telling.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The list as it is now, to save and tell once the lock is let go.
+    fn changed(&self, state: &mut State) {
+        state.changes += 1;
+        let list = state.list.clone();
+        state.told.push(Told::Change { list, save: true });
+    }
+
+    /// A notice to give once the lock is let go.
+    fn notice(&self, state: &mut State, text: impl Into<String>) {
+        state.told.push(Told::Notice(text.into()));
+    }
+
+    /// Lets go of the list's lock, then saves and tells what changed under it: in the order the changes were made, as
+    /// the telling lock is taken before the list's is let go.
+    fn release(&self, mut state: MutexGuard<'_, State>) {
+        let told = std::mem::take(&mut state.told);
+        if told.is_empty() {
+            return;
+        }
+        let _telling = self.telling();
+        drop(state);
+        for told in told {
+            match told {
+                Told::Change { list, save } => {
+                    if save {
+                        // a list's file that can't be written now is written with the next change
+                        let _ = self.deps.save(list.as_ref());
+                    }
+                    self.deps.on_change(list.as_ref());
+                }
+                Told::Notice(text) => self.deps.notify(&text),
+            }
+        }
     }
 
     /// Runs the list on a task of its own, from its row.
@@ -460,6 +524,7 @@ impl Inner {
                     state.halt = None;
                     state.running = None;
                 }
+                inner.release(state);
             }
             ended.send_replace(true);
         });
@@ -494,24 +559,30 @@ impl Inner {
 
     fn next_step(&self, halt: &CancellationToken) -> Step {
         let mut state = self.state();
+        let step = self.plan_step(&mut state, halt);
+        self.release(state);
+        step
+    }
+
+    fn plan_step(&self, state: &mut State, halt: &CancellationToken) -> Step {
         let now = self.deps.now();
         let Some(list) = state.list.as_mut() else {
             return Step::Ended;
         };
         // a last row that ended as Stop came finishes the list all the same
         if list.index >= list.rows.len() {
-            self.finish(&mut state);
+            self.finish(state);
             return Step::Ended;
         }
         if halt.is_cancelled() {
-            self.stopped(&mut state, None);
+            self.stopped(state, None);
             return Step::Ended;
         }
         let ms = list.next_at.unwrap_or(0) - now;
         if ms > 0 {
             if !matches!(list.state, ListState::Waiting | ListState::SlowedDown) {
                 list.state = ListState::Waiting;
-                self.changed(&state);
+                self.changed(state);
             }
             return Step::Wait(ms as u64);
         }
@@ -529,7 +600,7 @@ impl Inner {
             number,
             cancel: None,
         });
-        self.changed(&state);
+        self.changed(state);
         Step::Run {
             username,
             options,
@@ -545,6 +616,11 @@ impl Inner {
         number: u64,
         halt: &CancellationToken,
     ) -> Outcome {
+        // a Stop that came as the row was shown running: no job for it
+        if halt.is_cancelled() {
+            self.state().run = None;
+            return Outcome::Stopped;
+        }
         let progress: ProgressSink = {
             let inner = Arc::downgrade(self);
             Arc::new(move |p: &JobProgress| tell_progress(&inner, number, p))
@@ -615,6 +691,12 @@ impl Inner {
     /// Puts a row's outcome on the list; whether the list goes on by itself.
     fn settle(&self, outcome: Outcome) -> bool {
         let mut state = self.state();
+        let goes_on = self.put(&mut state, outcome);
+        self.release(state);
+        goes_on
+    }
+
+    fn put(&self, state: &mut State, outcome: Outcome) -> bool {
         let Some(list) = state.list.as_mut() else {
             return false;
         };
@@ -624,37 +706,37 @@ impl Inner {
             Outcome::Stopped => {
                 list.rows[index].state = ListRowState::Waiting;
                 list.state = ListState::Stopped;
-                self.changed(&state);
+                self.changed(state);
                 false
             }
             Outcome::SignedOut => {
                 list.rows[index].state = ListRowState::Waiting;
                 list.state = ListState::SignedOut;
                 list.message = Some(SIGNED_OUT.into());
-                self.changed(&state);
-                self.deps.notify(STOPPED_SIGNED_OUT);
+                self.changed(state);
+                self.notice(state, STOPPED_SIGNED_OUT);
                 false
             }
-            Outcome::SlowedDown => self.slow_down(&mut state),
+            Outcome::SlowedDown => self.slow_down(state),
             Outcome::Nothing(note) => {
                 // run again after a wait, it showed nothing again: not Instagram pushing back
                 if state.retried == Some(index) {
-                    return self.next(&mut state, skipped(note), true);
+                    return self.next(state, skipped(note), true);
                 }
                 state.nothings += 1;
                 if state.nothings < IN_A_ROW {
-                    return self.next(&mut state, skipped(note), false);
+                    return self.next(state, skipped(note), false);
                 }
                 // three in a row: Instagram pushing back looks the same
                 state.retried = Some(index);
-                self.slow_down(&mut state)
+                self.slow_down(state)
             }
             Outcome::Done {
                 files,
                 fetched,
                 note,
             } => self.next(
-                &mut state,
+                state,
                 Ended {
                     state: ListRowState::Done,
                     note,
@@ -663,9 +745,9 @@ impl Inner {
                 },
                 true,
             ),
-            Outcome::Skipped(note) => self.next(&mut state, skipped(note), true),
+            Outcome::Skipped(note) => self.next(state, skipped(note), true),
             Outcome::Failed(note) => self.next(
-                &mut state,
+                state,
                 Ended {
                     state: ListRowState::Failed,
                     note: Some(note),
@@ -689,7 +771,7 @@ impl Inner {
             list.message = Some(RATE_LIMITED.into());
             list.next_at = None;
             self.changed(state);
-            self.deps.notify(STOPPED_RATE_LIMITED);
+            self.notice(state, STOPPED_RATE_LIMITED);
             return false;
         }
         let at = now + SLOW_DOWN_WAIT_MINUTES as i64 * MINUTE;
@@ -771,9 +853,10 @@ impl Inner {
         } else {
             String::new()
         };
-        self.deps.notify(&format!(
-            "Profile list finished: {done} backed up, {skipped} skipped{failed}."
-        ));
+        self.notice(
+            state,
+            format!("Profile list finished: {done} backed up, {skipped} skipped{failed}."),
+        );
     }
 
     /// Something the list's run didn't expect: the list stops rather than stalling as if it ran, and says why.
@@ -783,7 +866,7 @@ impl Inner {
             return;
         }
         self.stopped(state, Some(err));
-        self.deps.notify(STOPPED_BROKE);
+        self.notice(state, STOPPED_BROKE);
     }
 }
 
@@ -821,5 +904,7 @@ fn tell_progress(inner: &Weak<Inner>, number: u64, p: &JobProgress) {
         total: p.total,
         note: p.note.clone(),
     });
-    inner.deps.on_change(state.list.as_ref());
+    let list = state.list.clone();
+    state.told.push(Told::Change { list, save: false });
+    inner.release(state);
 }

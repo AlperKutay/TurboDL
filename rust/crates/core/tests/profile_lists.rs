@@ -9,6 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chrono::{Local, TimeZone, Utc};
 use futures_util::FutureExt;
@@ -269,9 +270,12 @@ struct Fake {
     undeletable: AtomicBool,
     /// runs inside `run_profile` with the run's progress sink, as a job's runner's first steps do
     starting: Mutex<Option<StartingHook>>,
+    /// hears every change told, after it is kept
+    changing: Mutex<Option<ChangeHook>>,
 }
 
 type StartingHook = Arc<dyn Fn(&ProgressSink) + Send + Sync>;
+type ChangeHook = Arc<dyn Fn(Option<&ProfileListView>) + Send + Sync>;
 
 impl ProfileListsDeps for Fake {
     fn run_profile(
@@ -352,6 +356,10 @@ impl ProfileListsDeps for Fake {
 
     fn on_change(&self, list: Option<&ProfileListView>) {
         self.changes.lock().unwrap().push(list.cloned());
+        let changing = self.changing.lock().unwrap().clone();
+        if let Some(changing) = changing {
+            changing(list);
+        }
     }
 
     fn notify(&self, text: &str) {
@@ -1734,6 +1742,84 @@ async fn starts_a_profile_with_the_list_unlocked_and_stops_it_when_stop_came_as_
     assert_eq!(
         (view.state, view.index, states(&view), view.progress),
         (ListState::Stopped, 0, vec![RWaiting, RWaiting], None)
+    );
+}
+
+/// Runs `f` on a thread of its own; false when it hasn't ended within a second (it waits for a lock that is held).
+fn ends_soon(f: impl FnOnce() + Send + 'static) -> bool {
+    let (ended, ends) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = ended.send(());
+    });
+    ends.recv_timeout(Duration::from_secs(1)).is_ok()
+}
+
+fn list_of(usernames: &[&str]) -> ListStart {
+    ListStart {
+        name: "friends.txt".into(),
+        usernames: usernames.iter().map(|s| s.to_string()).collect(),
+        options: OPTIONS,
+        wait: ListWait { min: 0, max: 0 },
+    }
+}
+
+#[tokio::test]
+async fn tells_its_changes_with_the_list_unlocked() {
+    let Harness { fake, lists } = harness(Setup::default());
+    let lists = Arc::new(lists);
+    let stuck = Arc::new(AtomicBool::new(false));
+    *fake.changing.lock().unwrap() = Some(Arc::new({
+        let (lists, stuck) = (Arc::downgrade(&lists), stuck.clone());
+        move |_: Option<&ProfileListView>| {
+            let Some(lists) = lists.upgrade() else {
+                return;
+            };
+            // the app's screens read the list as they hear of it
+            if !ends_soon(move || drop(lists.view())) {
+                stuck.store(true, Ordering::SeqCst);
+            }
+        }
+    }));
+    lists.start(list_of(&["first.one", "second.one"])).unwrap();
+    flush().await;
+    assert_eq!(lists.view().unwrap().state, ListState::Finished);
+    assert_eq!(lists.close(), Ok(()));
+    assert!(!stuck.load(Ordering::SeqCst));
+    // told in the order the changes were made, each kept as it was told
+    let changes = fake.changes.lock().unwrap().clone();
+    assert_eq!(changes, *fake.saved.lock().unwrap());
+    assert_eq!(changes.len(), 7);
+    assert_eq!(changes.last().unwrap(), &None);
+}
+
+#[tokio::test]
+async fn starts_no_profile_when_stop_came_just_before_its_run() {
+    let Harness { fake, lists } = harness(Setup::default());
+    let lists = Arc::new(lists);
+    let stuck = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::new(AtomicBool::new(false));
+    *fake.changing.lock().unwrap() = Some(Arc::new({
+        let (lists, stuck, stopped) = (Arc::downgrade(&lists), stuck.clone(), stopped.clone());
+        move |list: Option<&ProfileListView>| {
+            let running = list.is_some_and(|l| l.rows[0].state == ListRowState::Running);
+            let Some(lists) = lists.upgrade().filter(|_| running) else {
+                return;
+            };
+            // Stop as the row is shown running, before its run is asked for
+            if !stopped.swap(true, Ordering::SeqCst) && !ends_soon(move || drop(lists.stop())) {
+                stuck.store(true, Ordering::SeqCst);
+            }
+        }
+    }));
+    lists.start(list_of(&["first.one", "second.one"])).unwrap();
+    flush().await;
+    assert!(!stuck.load(Ordering::SeqCst));
+    assert!(fake.runs.lock().unwrap().is_empty());
+    let view = lists.view().unwrap();
+    assert_eq!(
+        (view.state, view.index, states(&view)),
+        (ListState::Stopped, 0, vec![RWaiting, RWaiting])
     );
 }
 

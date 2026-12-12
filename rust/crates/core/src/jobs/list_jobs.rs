@@ -4,7 +4,8 @@
 //!
 //! The app's core makes one [`ListDeps`] for its [`ProfileLists`](super::profile_lists::ProfileLists), flushes
 //! [`ProfileListFile`] as it quits (after stopping the list), and tells the screens and the notifications through
-//! `on_change` and `notify`: both are called with the list's lock held and must not call back into the list.
+//! `on_change` and `notify`: both are called with the list's lock released, in the order of the changes; they may
+//! read the list or stop it, but must not start, continue or close it.
 
 use std::io;
 use std::path::Path;
@@ -171,9 +172,9 @@ pub struct ListDeps {
     pub jobs: Jobs,
     pub file: Arc<ProfileListFile>,
     pub profiles: ProfileService,
-    /// Called with the list's lock held: it must not call back into the list.
+    /// May read the list (`view`) or stop it; must not start, continue or close it.
     pub on_change: ListChanged,
-    /// Called with the list's lock held: it must not call back into the list.
+    /// May read the list (`view`) or stop it; must not start, continue or close it.
     pub notify: ListNotice,
 }
 
