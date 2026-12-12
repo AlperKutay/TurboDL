@@ -218,6 +218,46 @@ fn reading_highlights_says_when_instagram_signed_turbodl_out() {
     assert!(s.core.snapshot().pending.is_empty());
 }
 
+/// Picks demo.person's Summer and reads it with Next, its page failing with `failure`; the words shown after.
+fn highlight_read_failing_with(failure: &str) -> FullOutput {
+    let mut s = Shell::start(false);
+    open(&mut s, "demo.person");
+    let out = s.frame(vec![]);
+    s.click_on(&out, "Highlights");
+    let out = s.until("the highlights", |out| has(out, "Summer"));
+    s.click_on(&out, "Summer");
+    let out = s.frame(vec![]);
+    // the profile was read; its highlight's page fails
+    *s.ig.finder.answer.lock().unwrap() = Some(FindOutcome::Failed(failure.into()));
+    s.click_on(&out, "Next (1)");
+    let out = s.until("why", |out| {
+        has_text(out, "Couldn't read these highlights.") || has_text(out, NO_BROWSER)
+    });
+    assert!(!has_text(&out, "Loading highlight"));
+    assert_eq!(s.ig.finder.looked.lock().unwrap().len(), 1, "Summer read");
+    assert!(s.core.snapshot().pending.is_empty(), "no picker");
+    out
+}
+
+#[test]
+fn a_highlight_that_found_no_browser_says_so() {
+    // Rust only: TS says it couldn't read them whatever the reads met
+    let out = highlight_read_failing_with(NO_BROWSER);
+    assert!(has_text(&out, NO_BROWSER));
+    assert!(!has_text(&out, "Couldn't read these highlights."));
+    assert!(has(&out, "Next (1)"), "the pick stays");
+}
+
+#[test]
+fn a_highlight_that_failed_otherwise_says_they_couldnt_be_read() {
+    // a page that failed to open this once counts as one that showed nothing (core, as TS); which failure words
+    // win is checked in instagram_ui_state.rs
+    let out = highlight_read_failing_with("The page didn't load.");
+    assert!(has_text(&out, "Couldn't read these highlights."));
+    assert!(!has_text(&out, "The page didn't load."));
+    assert!(has(&out, "Next (1)"), "the pick stays");
+}
+
 #[test]
 fn back_up_this_profile_asks_what_to_save_remembers_it_and_starts() {
     let mut s = Shell::start(false);

@@ -517,6 +517,28 @@ async fn reads_nothing_more_once_it_is_called_off_and_its_last_answer_counts_for
 }
 
 #[test]
+fn no_picker_for_want_of_a_browser_says_so_any_other_failure_keeps_the_words() {
+    use turbodl_app::ui::instagram::state::highlight::unopened_error;
+    use turbodl_core::instagram::driver::NO_BROWSER;
+    const UNREAD: &str = "Couldn't read these highlights.";
+    assert_eq!(unopened_error(UNREAD.into(), &[]), UNREAD);
+    assert_eq!(
+        unopened_error(UNREAD.into(), &strings(&["The page didn't load."])),
+        UNREAD
+    );
+    assert_eq!(
+        unopened_error(
+            UNREAD.into(),
+            &strings(&["The page didn't load.", NO_BROWSER])
+        ),
+        NO_BROWSER
+    );
+    // only the exact words
+    let longer = format!("{NO_BROWSER} Again.");
+    assert_eq!(unopened_error(UNREAD.into(), &[longer]), UNREAD);
+}
+
+#[test]
 fn loads_the_picked_highlights_one_at_a_time_in_pick_order_then_stops() {
     let picked = strings(&["c", "a"]);
     assert_eq!(

@@ -3,6 +3,7 @@
 
 use std::future::Future;
 
+use turbodl_core::instagram::driver::NO_BROWSER;
 use turbodl_core::instagram::profile_service::HighlightResult;
 
 /// Highlight ids in the order they were picked; picking one again takes it out.
@@ -25,6 +26,18 @@ pub fn next_load(picked: &[String], loaded: usize) -> Option<NextLoad> {
         index: loaded + 1,
         total: picked.len(),
     })
+}
+
+/// Why Next opened no picker: `error`, the picker's answer when none of the picked highlights gave stories, or
+/// (Rust only) the missing browser when one of the reads (`failures`: their messages) failed for exactly that: TS
+/// says "Couldn't read these highlights." whatever the reads met, but a missing browser is what to fix, and the
+/// profile, its picks and the sign-ins say so too.
+pub fn unopened_error(error: String, failures: &[String]) -> String {
+    if failures.iter().any(|f| f == NO_BROWSER) {
+        NO_BROWSER.to_string()
+    } else {
+        error
+    }
 }
 
 /// How reading the picked highlights ended.

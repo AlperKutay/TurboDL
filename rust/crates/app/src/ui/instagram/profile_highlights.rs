@@ -11,13 +11,14 @@ use turbodl_core::instagram::backup::BackupView;
 use turbodl_core::instagram::backups::BackupPlan;
 use turbodl_core::instagram::options::ProfileSaveOptions;
 use turbodl_core::instagram::profile::Highlight;
+use turbodl_core::instagram::profile_service::HighlightResult;
 
 use super::grid::{self, PressPreview, Tile};
 use super::options_confirm::{OptionsConfirm, OptionsEvent};
 use super::pictures::Pictures;
 use super::post_grid::{self, PICK_BAR_HEIGHT};
 use super::profile_posts::{PlanOf, Resumes, SideEvent, ask_confirm, read_plan};
-use super::state::highlight::{HighlightsRead, read_highlights, toggle_pick};
+use super::state::highlight::{HighlightsRead, read_highlights, toggle_pick, unopened_error};
 use crate::core::{AppCore, Reply};
 use crate::ui::modals::{ButtonKind, button, link_button_enabled};
 use crate::ui::theme::palette_of;
@@ -118,9 +119,17 @@ impl ProfileHighlights {
         let (username, ctx) = (self.username.clone(), ctx.clone());
         self.next = Some(core.spawn(move |c| async move {
             let still_wanted = || reading.load(Ordering::SeqCst) == mine;
+            // the reads' failures, for why no picker opens (Rust only: see `unopened_error`)
+            let failures = Mutex::new(Vec::new());
             let load = |id: String| {
-                let (c, username) = (c.clone(), username.clone());
-                async move { c.load_highlight(&username, &id).await }
+                let (c, username, failures) = (c.clone(), username.clone(), &failures);
+                async move {
+                    let read = c.load_highlight(&username, &id).await;
+                    if let HighlightResult::Failed { message } = &read {
+                        failures.lock().unwrap().push(message.clone());
+                    }
+                    read
+                }
             };
             let told = |index, total| {
                 *progress.lock().unwrap() = Some((index, total));
@@ -128,7 +137,9 @@ impl ProfileHighlights {
             };
             match read_highlights(&picked, load, still_wanted, told).await {
                 HighlightsRead::Read if still_wanted() => {
-                    NextEnded::Opened(c.open_highlight_picks(&username, picked).await)
+                    let opened = c.open_highlight_picks(&username, picked).await;
+                    let failures = failures.into_inner().unwrap();
+                    NextEnded::Opened(opened.map_err(|err| unopened_error(err, &failures)))
                 }
                 HighlightsRead::SignedOut => NextEnded::SignedOut,
                 HighlightsRead::RateLimited => NextEnded::RateLimited,
