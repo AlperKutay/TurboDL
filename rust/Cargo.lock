@@ -5022,7 +5022,7 @@ dependencies = [
 
 [[package]]
 name = "turbodl-app"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -5064,7 +5064,7 @@ dependencies = [
 
 [[package]]
 name = "turbodl-core"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "aes",
  "async-trait",
@@ -5095,7 +5095,7 @@ dependencies = [
 
 [[package]]
 name = "turbodl-testkit"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "aes",
  "axum",
