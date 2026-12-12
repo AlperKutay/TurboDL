@@ -3,10 +3,14 @@ TurboDL Rust preview
 
 This is a preview of the next TurboDL, rewritten in Rust. It is meant to run next to the regular TurboDL (the Electron app), not to replace it yet.
 
-What works: downloads from the browser extension and from Add URL, video downloads (pages such as YouTube, HLS and DASH streams), the segmented multi-connection engine, the queue, the tray icon, settings, the scheduler, notifications and clipboard links.
-What is not in the preview yet: Instagram, the Telegram bot and the command-line tool.
+What works: downloads from the browser extension and from Add URL, video downloads (pages such as YouTube, HLS and DASH streams), the segmented multi-connection engine, the queue, the tray icon, settings, the scheduler, notifications, clipboard links and Instagram (Saved, single post, reel and story links, Profiles with backups and profile lists).
+What is not in the preview yet: the Telegram bot and the command-line tool.
+
+Instagram: it needs Google Chrome or Microsoft Edge installed (Chromium works too on macOS and Linux). TurboDL reads Instagram's pages in a hidden browser with a fresh profile of its own, deleted afterwards; your everyday browser and its profile are never used. "Sign in to Instagram" opens a separate browser window with its own profile: sign in there once. The session is saved in the data folder, sealed with a key kept in your system's credential store under "TurboDL (Rust preview)" (account "instagram-session-key"). On Linux without a Secret Service the session lasts only until TurboDL quits. Public profiles can be read without signing in, more slowly (each post is read from its own page); Saved needs a sign-in.
 
 Video downloads: yt-dlp and Deno are fetched the first time you download a video and kept in the "tools" folder of the data folder (below). ffmpeg ships in this archive next to turbodl-app; keep it there. Its licence files are in the archive too: ffmpeg.exe.LICENSE and ffmpeg.exe.README on Windows, ffmpeg.LICENSE and ffmpeg.README on macOS, LICENSE.ffmpeg.txt on Linux, where it is BtbN's GPL build (https://github.com/BtbN/FFmpeg-Builds), which uses your system's glibc.
+
+Fonts: turbodl-app carries a few symbols from Noto Sans Symbols 2 (SIL Open Font License 1.1); its licence is LICENSE.NotoSansSymbols2.txt in this archive.
 
 It keeps its own data, so it does not touch your regular TurboDL:
 - Data folder: "TurboDL-rust", in the same place as the regular TurboDL's data folder:
@@ -24,7 +28,8 @@ Run it:
 Remove it completely:
 1. Turn off "Start TurboDL when the computer starts" in its settings (or, on Windows, delete the Run value "TurboDL (Rust preview)" under HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run). On macOS that setting is the LaunchAgent ~/Library/LaunchAgents/app.turbodl.rustpreview.plist, on Linux ~/.config/autostart/turbodl-rust-preview.desktop.
 2. Quit it and delete the folder you unpacked it into.
-3. Delete its data folder (see above).
+3. Delete its data folder (see above). The Instagram session and the browser-profiles folder are in it.
 4. Windows only: delete the key HKEY_CURRENT_USER\Software\Classes\AppUserModelId\TurboDL.RustPreview (notifications).
+5. If you signed in to Instagram (signing out in TurboDL removes it too): delete the "TurboDL (Rust preview)" entry, account "instagram-session-key", from your system's credential store. Windows: Credential Manager, Windows Credentials, the generic credential "instagram-session-key.TurboDL (Rust preview)". macOS: Keychain Access, the login keychain. Linux: your Secret Service keyring (for example Seahorse, "Passwords and Keys").
 
 Report problems: https://github.com/AlperKutay/TurboDL/issues
