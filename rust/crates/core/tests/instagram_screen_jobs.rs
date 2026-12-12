@@ -732,13 +732,14 @@ async fn starts_one_job_for_two_continues_at_once() {
         StartResult::Ok
     );
     s.screen.stop_backup().await;
-    // polled in order, as the TS calls run
+    // both park on the stopped job's end; one starts, the other hears a backup runs. Which one isn't fixed: that
+    // end is told from the other worker, and may land between the join's polls of the two, so the second polled
+    // can find it ended first and claim (the single-threaded TS always answers the first)
     let answers =
         futures_util::future::join(s.screen.continue_backup(), s.screen.continue_backup()).await;
-    assert_eq!(
-        [answers.0, answers.1],
-        [StartResult::Ok, StartResult::failed(BACKUP_RUNNING)]
-    );
+    let mut got = [answers.0, answers.1];
+    got.sort_by_key(|a| *a != StartResult::Ok);
+    assert_eq!(got, [StartResult::Ok, StartResult::failed(BACKUP_RUNNING)]);
     assert_eq!(s.jobs().len(), 2);
     held.send_replace(true);
     assert_eq!(s.r.ended(&s.jobs()[0].id).await.state, JobState::Done);
