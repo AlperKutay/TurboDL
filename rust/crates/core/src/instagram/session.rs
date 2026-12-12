@@ -176,12 +176,18 @@ impl SessionWriter {
             return Ok(());
         }
         let tmp = tmp_of(&self.file);
-        let saved = self.seal(jar, &tmp);
-        if saved.is_err() {
-            let _ = remove_if_there(&tmp);
-            let _ = remove_if_there(&self.file);
+        let Err(err) = self.seal(jar, &tmp) else {
+            return Ok(());
+        };
+        let tmp_removed = remove_if_there(&tmp);
+        match remove_if_there(&self.file).and(tmp_removed) {
+            Ok(()) => Err(err),
+            // said too: the older session stays on disk, to be read at the next start
+            Err(stuck) => Err(io::Error::new(
+                err.kind(),
+                format!("{err}; the older session's file couldn't be removed: {stuck}"),
+            )),
         }
-        saved
     }
 
     fn seal(&self, jar: &[BrowserCookie], tmp: &std::path::Path) -> io::Result<()> {
@@ -339,6 +345,36 @@ mod tests {
         assert_eq!(refused.cookies()[0].value, "new");
         assert!(!file.exists());
         assert!(!PathBuf::from(tmp).exists());
+    }
+
+    /// A refused save whose older file can't be removed either says both: the app tells the user.
+    #[test]
+    fn a_refused_save_says_when_the_older_session_couldnt_be_removed_either() {
+        struct RefusesToSeal;
+        impl Crypt for RefusesToSeal {
+            fn available(&self) -> bool {
+                true
+            }
+            fn encrypt(&self, _: &[u8]) -> io::Result<Vec<u8>> {
+                Err(io::Error::other("the keyring is locked"))
+            }
+            fn decrypt(&self, _: &[u8]) -> io::Result<Vec<u8>> {
+                Err(io::Error::other("unused"))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // a "file" no remove_file can take away
+        let file = dir.path().join("instagram-session.bin");
+        fs::create_dir_all(file.join("stuck")).unwrap();
+        let mut s = InstagramSession::new(file.clone(), Arc::new(RefusesToSeal));
+        let err = s.take(&[session_cookie()]).unwrap_err().to_string();
+        assert!(
+            err.starts_with(
+                "the keyring is locked; the older session's file couldn't be removed: "
+            ),
+            "{err}"
+        );
+        assert!(s.signed_in());
     }
 
     /// The parts of `take` a caller can run apart: what a jar holds, the file written without the session, the
