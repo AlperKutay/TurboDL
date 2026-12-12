@@ -42,6 +42,7 @@ fn shows_the_settings_as_the_tsx_does() {
     assert_eq!(form.watch_clipboard, s.watch_clipboard);
     assert_eq!(form.launch_at_login, s.launch_at_login);
     assert_eq!(form.close_to_tray, s.close_to_tray);
+    assert_eq!(form.instagram_by_account, s.instagram_by_account);
     assert_eq!(
         SettingsForm::new(&Settings {
             min_capture_size: 1536,
@@ -104,6 +105,18 @@ fn only_changed_fields_go_in_the_patch() {
 }
 
 #[test]
+fn instagram_by_account_is_sent_alone_when_only_it_changed() {
+    let s = Settings {
+        instagram_by_account: true,
+        ..settings()
+    };
+    let mut form = SettingsForm::new(&s);
+    assert!(form.instagram_by_account);
+    form.instagram_by_account = false;
+    assert_eq!(patch(&mut form), json!({ "instagramByAccount": false }));
+}
+
+#[test]
 fn a_field_set_back_to_its_value_is_unchanged() {
     let mut form = SettingsForm::new(&settings());
     form.watch_clipboard = !form.watch_clipboard;
@@ -129,6 +142,7 @@ fn every_field_maps_to_its_settings_key() {
     form.bridge_port = "47200".into();
     form.launch_at_login = !s.launch_at_login;
     form.close_to_tray = !s.close_to_tray;
+    form.instagram_by_account = !s.instagram_by_account;
     assert_eq!(
         patch(&mut form),
         json!({
@@ -144,6 +158,7 @@ fn every_field_maps_to_its_settings_key() {
             "bridgePort": 47200.0,
             "launchAtLogin": !s.launch_at_login,
             "closeToTray": !s.close_to_tray,
+            "instagramByAccount": !s.instagram_by_account,
         })
     );
 }
