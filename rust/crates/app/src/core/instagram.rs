@@ -8,6 +8,11 @@
 //! Keyring calls (loading the session, saving one taken, forgetting it) run on the blocking threads; nothing here
 //! starts a browser while the app starts (a browser launch waits for the start sweep, which runs after `start`).
 //! Jobs are created only on runtime tasks (their runner runs its first steps in `Jobs::create`).
+//!
+//! # Sign-out
+//!
+//! Every sign-out is `SavedService::sign_out`, whose hook ([`released_at_sign_out`]) lets go of the profile pages
+//! opened with the session. A later sign-out path (the API's, the bot's) calls it and gets the pages' release with it.
 
 use std::io;
 use std::path::Path;
@@ -30,7 +35,7 @@ use turbodl_core::instagram::profile_list::ProfileListView;
 use turbodl_core::instagram::profile_pages::ProfilePages;
 use turbodl_core::instagram::profile_service::{ProfileService, ProfileServiceDeps};
 use turbodl_core::instagram::saved_service::{
-    InstagramAccount, SavedService, SavedServiceDeps, SessionGate, SharedSession,
+    InstagramAccount, SavedService, SavedServiceDeps, SessionGate, SharedSession, SignOutHook,
 };
 use turbodl_core::instagram::session::InstagramSession;
 use turbodl_core::jobs::instagram_job::{InstagramJobDeps, run_instagram_job};
@@ -224,7 +229,7 @@ impl Instagram {
             agent: agent.clone(),
             get: platform.get(),
             collections: platform.collections(),
-            sign_out: platform.sign_out(),
+            sign_out: released_at_sign_out(platform.sign_out(), me.clone()),
             user_data_dir: data_dir.to_path_buf(),
             base_dir: base_dir.clone(),
             pacer: pacer.clone(),
@@ -411,6 +416,24 @@ impl MediaFetch for AgentFetch {
     }
 }
 
+/// Saved's sign-out hook: the platform's, then the profile pages opened with the session are let go
+/// (`ProfileService::reopen_signed_out`; TS: the hidden pages' shared partition is cleared). Every sign-out goes
+/// through `SavedService::sign_out`, so none can skip the pages, whoever calls it (the window now; the API and the
+/// bot later). Reached through the core: the backups' last run may hold Saved's service, which holds this hook.
+fn released_at_sign_out(platform: SignOutHook, me: Core) -> SignOutHook {
+    Arc::new(move || {
+        let cleared = platform();
+        let me = me.clone();
+        async move {
+            cleared.await;
+            if let Some(core) = me.upgrade() {
+                core.instagram.profiles.reopen_signed_out();
+            }
+        }
+        .boxed()
+    })
+}
+
 /// What Instagram's CDN gets with every backup fetch (TS `Backups.deps.headers`): the agent once it is known.
 fn cdn_headers(agent: &str) -> Headers {
     let mut headers = Headers::new();
@@ -564,12 +587,10 @@ impl AppCore {
 
     /// TS `instagramSignOut`: stops the backup going on (once its item in flight is dropped), forgets the session
     /// (memory, its file, and its key in the keyring, a sign-in waiting meanwhile), the account and what was served,
-    /// and lets go of the hidden pages opened with it. Every step runs; `Err` says what couldn't be removed (a file,
-    /// the key).
+    /// and lets go of the hidden pages opened with it (Saved's sign-out hook, [`released_at_sign_out`]). Every step
+    /// runs; `Err` says what couldn't be removed (a file, the key).
     pub async fn instagram_sign_out(&self) -> Result<(), String> {
         let cleared = self.instagram.saved.sign_out().await;
-        // TS: the hidden pages' partition is cleared; here the screen's page opened with the session goes
-        self.instagram.profiles.reopen_signed_out();
         let (session, writer, view) = (
             self.instagram.session.clone(),
             self.instagram.writer.clone(),
