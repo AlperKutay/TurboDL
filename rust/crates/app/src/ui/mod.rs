@@ -12,6 +12,7 @@ pub mod countdown;
 pub mod details;
 pub mod fonts;
 pub mod icons;
+pub mod instagram;
 pub mod media_window;
 pub mod modals;
 pub mod model;
