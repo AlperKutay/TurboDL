@@ -3,8 +3,8 @@
 //! `findInstagram`, `confirmInstagram`, `forgetInstagram`).
 //!
 //! A link's picker reads its page when the window asks (`find_instagram`, on a runtime task, called off when the
-//! picker closes or the app quits); picks made in Saved or on a profile come with their items (10b), which a find
-//! then answers without reading a page. A link that came from the browser brings the browser's session along: it is
+//! picker closes or the app quits); picks made in Saved, on a profile or among highlights come with their items
+//! ([`AppCore::open_picks`]), which a find then answers without reading a page. A link that came from the browser brings the browser's session along: it is
 //! taken (saved under the session's writers' gate) before the picker or the screen opens, so the page is read with
 //! it.
 
@@ -32,7 +32,7 @@ use crate::pending::PendingInstagram;
 /// the session's cookies).
 pub(super) const OPENS_INSTAGRAM: &str =
     "TurboDL opens Instagram posts, reels, stories and highlights.";
-const NOTHING_PICKED: &str = "Nothing was picked.";
+pub(super) const NOTHING_PICKED: &str = "Nothing was picked.";
 
 /// The open pickers' state, by pending id (TS `instagramItems`, `instagramChecks`, `instagramSearches`).
 #[derive(Default)]
@@ -66,6 +66,18 @@ impl Instagram {
             search.cancel();
         }
     }
+}
+
+/// Picks to open a picker over (see [`AppCore::open_picks`]).
+pub(super) struct Picks {
+    pub items: Vec<InstagramItem>,
+    /// The page they were picked on.
+    pub page_url: String,
+    pub link: InstagramLink,
+    /// Where they go when downloads aren't kept per account.
+    pub default_dir: PathBuf,
+    /// A profile's or its highlights' picks: their backups' folder, whose files aren't downloaded again.
+    pub keeps_folder: Option<String>,
 }
 
 /// What a picked item is named after when Instagram gave it no id (TS `confirmInstagram`'s `fallback`).
@@ -122,6 +134,25 @@ impl AppCore {
             }
         }
         true
+    }
+
+    /// A picker over items already known (TS `openSavedPicks`, `openProfilePicks`, `openHighlightPicks`): picks
+    /// made in Saved, on a profile or among highlights, nothing picked in it yet. Its items are kept before the
+    /// picker can be seen (in the snapshot or by its event), so its find answers them and reads no page.
+    pub(super) fn open_picks(&self, picks: Picks) {
+        let pending_id = {
+            let mut pickers = self.instagram.pickers();
+            let pending_id = self.pending.open_instagram(PendingInstagram {
+                pending_id: String::new(),
+                page_url: picks.page_url,
+                link: picks.link,
+                default_dir: picks.default_dir.to_string_lossy().into_owned(),
+                keeps_folder: picks.keeps_folder,
+            });
+            pickers.items.insert(pending_id.clone(), picks.items);
+            pending_id
+        };
+        self.emit(CoreEvent::PendingOpened(pending_id));
     }
 
     /// TS `takeOpenRequest`: the screen the last link asked for, once (the main window takes it when it is ready,

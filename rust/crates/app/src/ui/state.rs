@@ -2,6 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use turbodl_core::instagram::backup::BackupView;
+use turbodl_core::instagram::profile_list::ProfileListView;
+use turbodl_core::jobs::screen_job::ScreenBackupView;
 use turbodl_core::manager::DownloadView;
 use turbodl_core::model::CountdownState;
 use turbodl_core::settings::Settings;
@@ -23,6 +26,12 @@ pub struct UiState {
     pub countdown: Option<CountdownState>,
     /// The Instagram session: signed in, and whether it is kept in memory only.
     pub instagram: InstagramState,
+    /// The Instagram backup going on, or the last one run.
+    pub instagram_backup: Option<BackupView>,
+    /// The screens' profile job ("Back up this profile").
+    pub screen_backup: Option<ScreenBackupView>,
+    /// The profile list.
+    pub profile_list: Option<ProfileListView>,
     /// Confirmations whose window is still to be opened, oldest first.
     pending: Vec<String>,
     /// A link asked for an Instagram screen: the main window is to show itself.
@@ -40,6 +49,9 @@ impl UiState {
             version: snapshot.version,
             countdown: snapshot.countdown,
             instagram: snapshot.instagram,
+            instagram_backup: snapshot.instagram_backup,
+            screen_backup: snapshot.screen_backup,
+            profile_list: snapshot.profile_list,
             pending: snapshot.pending,
             // a screen a link asked for before this window (or this state) was there
             show_main: snapshot.open_request.is_some(),
@@ -84,6 +96,11 @@ impl UiState {
             CoreEvent::Countdown(state) => self.countdown = state,
             CoreEvent::Instagram(state) => self.instagram = state,
             CoreEvent::OpenSaved | CoreEvent::OpenProfile(_) => self.show_main = true,
+            CoreEvent::InstagramBackup(view) => self.instagram_backup = Some(*view),
+            CoreEvent::ScreenBackup(view) => self.screen_backup = view.map(|v| *v),
+            CoreEvent::ProfileList(list) => self.profile_list = list.map(|l| *l),
+            // a notification, which the notify module shows
+            CoreEvent::ListNotice(_) => {}
             CoreEvent::PendingOpened(id) => {
                 if !self.pending.contains(&id) {
                     self.pending.push(id);

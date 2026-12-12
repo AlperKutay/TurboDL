@@ -142,7 +142,7 @@ const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b')');
 
 /// JavaScript's `encodeURIComponent`.
-pub(crate) fn encode_uri_component(text: &str) -> String {
+pub fn encode_uri_component(text: &str) -> String {
     utf8_percent_encode(text, URI_COMPONENT).to_string()
 }
 

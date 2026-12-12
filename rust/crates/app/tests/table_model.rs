@@ -62,6 +62,9 @@ fn snapshot(downloads: Vec<DownloadView>) -> Snapshot {
         countdown: None,
         instagram: Default::default(),
         open_request: None,
+        instagram_backup: None,
+        screen_backup: None,
+        profile_list: None,
     }
 }
 

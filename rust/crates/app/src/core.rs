@@ -21,11 +21,13 @@
 //!   bridge (`add_url`, `remove`, `update_settings`, `open_file`, `show_in_folder`,
 //!   `handle_media_request`, `probe_media_formats`, `probe_stream`, `confirm_media`,
 //!   `find_instagram`, `confirm_instagram`, `instagram_sign_in`, `instagram_account`,
-//!   `instagram_sign_out`, `shutdown`) are `async fn`s. The UI runs them with
+//!   `instagram_sign_out`, Saved's and the backup panel's commands in `core/instagram_saved.rs`,
+//!   `shutdown`) are `async fn`s. The UI runs them with
 //!   [`AppCore::spawn`], which returns at once with a [`Reply`] it can poll each frame
 //!   (`try_take`) or drop (fire and forget).
 //! - What changes on its own (download progress, completions, the bridge, settings, a new
-//!   confirmation, the Instagram session, a link asking for an Instagram screen) arrives as
+//!   confirmation, the Instagram session, a link asking for an Instagram screen, the Instagram
+//!   backup, the screens' profile job, the profile list and its notices) arrives as
 //!   [`CoreEvent`]s from [`AppCore::subscribe`]. The waker set with [`AppCore::set_waker`] runs
 //!   after every event and every finished spawned command, so the UI can request a repaint.
 //!
@@ -83,6 +85,9 @@ use turbodl_core::clipboard::clipboard_link;
 use turbodl_core::engine::http::{EngineError, Headers, HttpClient};
 use turbodl_core::engine::probe::{ProbeResult, probe};
 use turbodl_core::filename::sanitize_filename;
+use turbodl_core::instagram::backup::BackupView;
+use turbodl_core::instagram::profile_list::ProfileListView;
+use turbodl_core::jobs::screen_job::ScreenBackupView;
 use turbodl_core::manager::{DownloadManager, DownloadView, ManagerEvent, ManagerOptions, Mode};
 use turbodl_core::media::cookies::{cookies_from_header, with_cookie_file};
 use turbodl_core::media::new_download::{
@@ -107,6 +112,7 @@ use turbodl_core::store::JsonStore;
 
 mod instagram;
 mod instagram_picker;
+mod instagram_saved;
 
 use crate::autostart::LaunchAtLogin;
 use crate::controller::{
@@ -296,6 +302,15 @@ pub struct Snapshot {
     /// The screen a link asked for, until the main window takes it (`take_open_request`): shown
     /// here, not taken, for a window opened (or resynced) after the link.
     pub open_request: Option<OpenRequest>,
+    /// The Instagram backup going on, or the last one run (TS `instagramBackup`).
+    pub instagram_backup: Option<BackupView>,
+    /// The profile job "Back up this profile" started, as the screens show it until another
+    /// backup starts after it ended (TS `screenBackup`).
+    pub screen_backup: Option<ScreenBackupView>,
+    /// The profile list (TS `profileList`), a list kept from before a restart included (stopped).
+    /// A list's first profile starts on the list's own task an instant after it was started or
+    /// continued: a snapshot taken right then shows that row still waiting, with no job yet.
+    pub profile_list: Option<ProfileListView>,
 }
 
 /// What changed (TS `AppEvent`, this slice's part, plus `openPending`).
@@ -319,6 +334,16 @@ pub enum CoreEvent {
     /// A profile link asks for this profile in Profiles: show the main window (`take_open_request` has
     /// it).
     OpenProfile(String),
+    /// A view of the Instagram backup going on (TS `instagramBackup`): every change, its progress
+    /// included.
+    InstagramBackup(Box<BackupView>),
+    /// The screens' profile job changed, or was forgotten (TS `screenBackup`).
+    ScreenBackup(Option<Box<ScreenBackupView>>),
+    /// The profile list changed, or was closed (TS `profileList`).
+    ProfileList(Option<Box<ProfileListView>>),
+    /// The profile list finished, or stopped by itself: a notification's text, its title before
+    /// the first `": "` (TS `notifyListFinished`). The notify module shows it.
+    ListNotice(String),
     /// Events were missed: this state replaces what the UI holds.
     Resync(Box<Snapshot>),
 }
@@ -618,6 +643,9 @@ impl AppCore {
             countdown: self.scheduler.countdown(),
             instagram: self.instagram.state(),
             open_request: lock(&self.instagram.open_request).clone(),
+            instagram_backup: self.instagram.backups.view(),
+            screen_backup: self.instagram.screen.view(),
+            profile_list: self.instagram.lists.view(),
         }
     }
 

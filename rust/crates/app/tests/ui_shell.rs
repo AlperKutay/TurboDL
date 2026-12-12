@@ -318,6 +318,9 @@ fn snapshot(downloads: Vec<DownloadView>, pending: Vec<&str>) -> Snapshot {
         countdown: None,
         instagram: Default::default(),
         open_request: None,
+        instagram_backup: None,
+        screen_backup: None,
+        profile_list: None,
     }
 }
 
@@ -412,6 +415,75 @@ fn instagram_session_events_replace_it() {
     fresh.instagram.signed_in = false;
     state.apply(CoreEvent::Resync(Box::new(fresh)));
     assert_eq!(state.instagram, InstagramState::default());
+}
+
+/// TS `useAppState`: the backup panel, the screen's backup and the profile list follow their
+/// events; a notice changes nothing the window holds.
+#[test]
+fn instagram_backup_screen_backup_and_list_events_replace_them() {
+    use turbodl_core::instagram::backup::{BackupKind, BackupState, BackupView};
+    use turbodl_core::instagram::options::DEFAULT_SAVE_OPTIONS;
+    use turbodl_core::instagram::profile_list::{ListState, ListWait, ProfileListView};
+    use turbodl_core::jobs::screen_job::{ScreenBackupState, ScreenBackupView};
+    let mut state = UiState::new(snapshot(vec![], vec![]));
+    assert_eq!(
+        (
+            &state.instagram_backup,
+            &state.screen_backup,
+            &state.profile_list
+        ),
+        (&None, &None, &None)
+    );
+    let backup = BackupView {
+        target_id: "102".into(),
+        kind: BackupKind::Collection,
+        name: "Trips".into(),
+        state: BackupState::Running,
+        error: None,
+        done: 1,
+        failed: 0,
+        left: Some(2),
+        saved: 1,
+        cover: None,
+        progress: 0.5,
+        sign_in_only: None,
+        warning: None,
+        reading: None,
+    };
+    state.apply(CoreEvent::InstagramBackup(Box::new(backup.clone())));
+    assert_eq!(state.instagram_backup, Some(backup));
+    let screen = ScreenBackupView {
+        username: "sample.user".into(),
+        state: ScreenBackupState::Running,
+        warnings: Vec::new(),
+        error: None,
+        ran: true,
+    };
+    state.apply(CoreEvent::ScreenBackup(Some(Box::new(screen.clone()))));
+    assert_eq!(state.screen_backup, Some(screen));
+    let list = ProfileListView {
+        name: "friends.txt".into(),
+        rows: Vec::new(),
+        index: 0,
+        state: ListState::Stopped,
+        next_at: None,
+        message: None,
+        options: DEFAULT_SAVE_OPTIONS,
+        wait: ListWait { min: 2, max: 5 },
+        progress: None,
+    };
+    state.apply(CoreEvent::ProfileList(Some(Box::new(list.clone()))));
+    assert_eq!(state.profile_list, Some(list));
+    state.apply(CoreEvent::ListNotice(
+        "Profile list finished: 1 backed up, 0 skipped.".into(),
+    ));
+    state.apply(CoreEvent::ScreenBackup(None));
+    state.apply(CoreEvent::ProfileList(None));
+    assert_eq!((&state.screen_backup, &state.profile_list), (&None, &None));
+    assert!(state.instagram_backup.is_some());
+    // a resync replaces them with the snapshot's
+    state.apply(CoreEvent::Resync(Box::new(snapshot(vec![], vec![]))));
+    assert_eq!(state.instagram_backup, None);
 }
 
 /// TS `openSaved` / `openProfile`'s `showMain`: a saved or profile link brings the main window

@@ -566,23 +566,33 @@ impl AppCore {
         }
     }
 
-    /// Every view of the backup going on (the backups' `on_backup`): the screens' backup hears of it (a backup that
-    /// isn't its job's makes its ended one old news). The `instagramBackup` event comes with the backup commands.
+    /// Every view of the backup going on (the backups' `on_backup`, called with no lock of theirs held, in the
+    /// order of the views): the screens' backup hears of it first (a backup that isn't its job's makes its ended
+    /// one old news), then the windows (TS `onBackup`).
     fn instagram_backup_changed(&self, view: &BackupView) {
         self.instagram.screen.backup_changed(Some(view));
+        self.emit(CoreEvent::InstagramBackup(Box::new(view.clone())));
     }
 
-    /// The screens' backup changed (`ScreenBackups`' `tell`, called with its state locked: must not call back into
-    /// it). The `screenBackup` event comes with the backup commands.
-    fn screen_backup_told(&self, _view: Option<&ScreenBackupView>) {}
+    /// The screens' backup changed (`ScreenBackups`' `tell`, called with its state locked: tells the windows, and
+    /// never calls back into it).
+    fn screen_backup_told(&self, view: Option<&ScreenBackupView>) {
+        self.emit(CoreEvent::ScreenBackup(view.cloned().map(Box::new)));
+    }
 
     /// The profile list changed (called with the list's lock released, in order; may read or stop the list, never
-    /// start, continue or close it). The `profileList` event, and the bot's seam, come with the list commands.
-    fn profile_list_changed(&self, _list: Option<&ProfileListView>) {}
+    /// start, continue or close it): the windows are told. The Telegram bot's `listChanged` belongs here too (its
+    /// slice).
+    fn profile_list_changed(&self, list: Option<&ProfileListView>) {
+        self.emit(CoreEvent::ProfileList(list.cloned().map(Box::new)));
+    }
 
-    /// The list finished, or stopped by itself (same rules as `profile_list_changed`). Its notification comes with
-    /// the list commands.
-    fn profile_list_notice(&self, _text: &str) {}
+    /// The list finished, or stopped by itself (same rules as `profile_list_changed`): the notify module shows it
+    /// (never here: this runs under the list's tell lock). The Telegram bot's `listNotice` belongs here too (its
+    /// slice).
+    fn profile_list_notice(&self, text: &str) {
+        self.emit(CoreEvent::ListNotice(text.to_string()));
+    }
 }
 
 #[cfg(test)]
