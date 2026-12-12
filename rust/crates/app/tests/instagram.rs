@@ -1559,6 +1559,86 @@ async fn keeps_a_links_request_to_open_a_screen_until_the_main_window_takes_it_o
     app.quit().await;
 }
 
+// --- a folder per account ---
+
+/// TS "puts a link's items in their account's folder, highlights under it, and in Instagram when that is switched
+/// off".
+#[tokio::test(flavor = "multi_thread")]
+async fn puts_a_links_items_in_their_accounts_folder_highlights_under_it_and_in_instagram_when_switched_off()
+ {
+    let fake = Arc::new(
+        Fake::new(Arc::new(|look, _| {
+            async move {
+                FindOutcome::Items {
+                    items: vec![InstagramItem {
+                        kind: InstagramMediaKind::Image,
+                        url: format!("https://cdn.example/{look}.jpg"),
+                        width: None,
+                        height: None,
+                        duration: None,
+                        thumbnail: None,
+                        media_id: Some(format!("{look}")),
+                        shared: None,
+                        owner: Some("someone".into()),
+                    }],
+                    details: None,
+                }
+            }
+            .boxed()
+        }))
+        .signs_in(session_jar()),
+    );
+    let mut app = start_fake(&fake).await;
+    assert_eq!(app.core.instagram_sign_in(None).await, Ok(true));
+    async fn pick(app: &mut App, url: &str) -> Vec<PathBuf> {
+        app.link(url, CaptureSource::Manual, None).await;
+        let id = app.opened().await;
+        assert!(matches!(
+            app.core.find_instagram(&id).await,
+            InstagramFindResult::Items { .. }
+        ));
+        app.core
+            .confirm_instagram(&id, Vec::new(), Mode::Later)
+            .await
+            .unwrap();
+        app.core
+            .snapshot()
+            .downloads
+            .into_iter()
+            .map(|d| PathBuf::from(d.record.dir))
+            .collect()
+    }
+    let instagram = app.dl().join("Instagram");
+    assert_eq!(
+        pick(&mut app, "https://www.instagram.com/p/C1abcDEF/").await,
+        [instagram.join("someone")]
+    );
+    assert!(
+        pick(
+            &mut app,
+            "https://www.instagram.com/stories/highlights/17900000000000009/"
+        )
+        .await
+        .contains(&instagram.join("someone").join("Highlights"))
+    );
+    app.core
+        .update_settings(json!({ "instagramByAccount": false }))
+        .await;
+    let ids = app
+        .core
+        .snapshot()
+        .downloads
+        .into_iter()
+        .map(|d| d.record.id)
+        .collect();
+    app.core.remove(ids, false).await;
+    assert_eq!(
+        pick(&mut app, "https://www.instagram.com/p/C1abcDEF/").await,
+        [instagram]
+    );
+    app.quit().await;
+}
+
 // --- the demo ---
 
 /// The demo's picker: three photos for a post, read signed in already; a pick downloads from the demo's server.
