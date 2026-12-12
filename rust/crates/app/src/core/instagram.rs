@@ -367,7 +367,8 @@ pub(crate) fn read(session: &SharedSession) -> std::sync::RwLockReadGuard<'_, In
 impl AppCore {
     /// Takes `jar`'s Instagram cookies as the session when they hold one (TS `instagramSession.take`): a sign-in's,
     /// or a browser's that came with a link. Saved on the blocking threads (the keyring may be asked) under the
-    /// writers' gate, so it never lands between a sign-out's clear and its forgetting the key. A session that
+    /// writers' gate, so it never lands between a sign-out's clear and its forgetting the key; the session's own
+    /// lock is taken only to swap the cookies in once saved, so readers never wait for the keyring. A session that
     /// couldn't be saved is kept in memory all the same (said on stderr, and the windows are told it is
     /// memory-only). True when the jar held a session.
     pub(crate) async fn take_instagram_session(&self, jar: Vec<BrowserCookie>) -> bool {
@@ -378,9 +379,15 @@ impl AppCore {
         let taken = self
             .blocking(move || {
                 let _writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(mine) = InstagramSession::session_in(&jar) else {
+                    return (Ok(false), read(&session).signed_in());
+                };
+                // sealed and written under the gate only: readers go on with the session as it was meanwhile
+                let file = read(&session).writer();
+                let saved = file.save(&mine);
                 let mut session = session.write().unwrap_or_else(|e| e.into_inner());
-                let taken = session.take(&jar);
-                (taken, session.signed_in())
+                session.set_cookies(mine);
+                (saved.map(|()| true), session.signed_in())
             })
             .await;
         let (taken, signed_in, saved) = match taken {

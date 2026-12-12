@@ -191,6 +191,8 @@ struct FakeStore {
     encrypts: bool,
     /// Told when a forget starts; it then waits for `release`.
     forgetting: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    /// Told when a seal starts; it then waits for `release`.
+    sealing: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }
 
 impl FakeStore {
@@ -200,6 +202,7 @@ impl FakeStore {
             decrypts: true,
             encrypts: true,
             forgetting: Mutex::default(),
+            sealing: Mutex::default(),
         }
     }
 
@@ -215,6 +218,11 @@ impl Crypt for FakeStore {
 
     fn encrypt(&self, plain: &[u8]) -> io::Result<Vec<u8>> {
         self.did.lock().unwrap().push("encrypt");
+        let waits = self.sealing.lock().unwrap().take();
+        if let Some((started, release)) = waits {
+            let _ = started.send(());
+            let _ = release.recv();
+        }
         if !self.encrypts {
             return Err(io::Error::other("the keyring is locked"));
         }
@@ -528,6 +536,13 @@ async fn reads_the_kept_session_through_the_platforms_store_and_starts_signed_ou
 /// windows are told it is memory-only.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_the_keyring_refuses_is_kept_in_memory_and_said_to_be() {
+    // a session kept from before (another account's, maybe), which the keyring still opens
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("user");
+    std::fs::create_dir_all(&data).unwrap();
+    let file = data.join("instagram-session.bin");
+    let mut kept = InstagramSession::new(file.clone(), Arc::new(FakeStore::new()));
+    assert!(kept.take(&[cookie("sessionid", "older")]).unwrap());
     let store = FakeStore {
         encrypts: false,
         ..FakeStore::new()
@@ -537,16 +552,70 @@ async fn a_session_the_keyring_refuses_is_kept_in_memory_and_said_to_be() {
             .signs_in(session_jar())
             .with_crypt(Arc::new(store)),
     );
-    let mut app = start_fake(&fake).await;
-    assert!(!app.core.snapshot().instagram.memory_only);
+    let mut app = start_in(root, Arc::new(FakePlatform(fake))).await;
+    assert_eq!(
+        app.core.snapshot().instagram,
+        InstagramState {
+            signed_in: true,
+            memory_only: false
+        }
+    );
     assert_eq!(app.core.instagram_sign_in(None).await, Ok(true));
-    let kept = InstagramState {
+    let in_memory = InstagramState {
         signed_in: true,
         memory_only: true,
     };
-    assert_eq!(app.core.snapshot().instagram, kept);
-    assert_eq!(app.told(), [kept]);
-    assert!(!app.data_dir().join("instagram-session.bin").exists());
+    assert_eq!(app.core.snapshot().instagram, in_memory);
+    assert_eq!(app.told(), [in_memory]);
+    // the older session is gone from disk: the next start can't read it back
+    assert!(!file.exists());
+    app.quit().await;
+}
+
+/// The keyring may be slow to keep a sign-in: the session is read meanwhile (a picker's read, the account),
+/// as it was, without waiting for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_is_read_while_the_keyring_keeps_a_sign_in() {
+    let store = Arc::new(FakeStore::new());
+    let (started_tx, started) = mpsc::channel();
+    let (go, release) = mpsc::channel();
+    *store.sealing.lock().unwrap() = Some((started_tx, release));
+    let fake = Arc::new(
+        Fake::nothing()
+            .signs_in(session_jar())
+            .with_crypt(store.clone()),
+    );
+    let mut app = start_fake(&fake).await;
+    app.link(
+        "https://www.instagram.com/stories/someone/",
+        CaptureSource::Manual,
+        None,
+    )
+    .await;
+    let story = app.opened().await;
+    let signing_in = app
+        .core
+        .spawn(|c| async move { c.instagram_sign_in(None).await });
+    tokio::task::spawn_blocking(move || started.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    // on its own task: a read that waits blocks its thread, and must not keep the test from letting the seal go
+    let reading = tokio::spawn({
+        let core = app.core.clone();
+        async move { core.find_instagram(&story).await }
+    });
+    let read = tokio::time::timeout(Duration::from_secs(2), reading).await;
+    go.send(()).unwrap();
+    assert_eq!(
+        read.expect("the read waited for the keyring").unwrap(),
+        InstagramFindResult::SignedOut { at: None }
+    );
+    let signed_in = tokio::task::spawn_blocking(move || signing_in.wait())
+        .await
+        .unwrap();
+    assert_eq!(signed_in, Some(Ok(true)));
+    assert!(app.core.snapshot().instagram.signed_in);
     app.quit().await;
 }
 
