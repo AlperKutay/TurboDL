@@ -13,6 +13,9 @@ use crate::instagram::view::OpenRequest;
 use crate::ui::sidebar::Section;
 use crate::ui::state::UiState;
 
+/// Rust only, until Task 12 brings the Profiles section.
+pub const PROFILES_LATER: &str = "Profiles aren't in this preview yet.";
+
 #[derive(Default)]
 pub struct Screens {
     section: Section,
@@ -59,8 +62,15 @@ impl Screens {
                 let saved = self.saved.get_or_insert_with(|| SavedScreen::new(core));
                 saved.show(ui, core, pictures, state);
             }
-            // Task 12
-            Section::Profiles => {}
+            // Task 12: until then, a line saying so
+            Section::Profiles => {
+                let p = crate::ui::theme::palette_of(ui);
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(16, 24))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(PROFILES_LATER).color(p.muted));
+                    });
+            }
         }
     }
 }

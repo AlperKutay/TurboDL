@@ -15,7 +15,8 @@ use turbodl_core::instagram::saved_service::{
 };
 use turbodl_core::jobs::screen_job::ScreenBackupState;
 
-use super::backup::{self, BackupPanel, Confirm, ConfirmAction, NOT_SIGNED_IN, PanelEvent};
+use super::NOT_SIGNED_IN;
+use super::backup::{self, BackupPanel, Confirm, ConfirmAction, PanelEvent};
 use super::grid::paint_cover;
 use super::pictures::{COVER, Pictures};
 use super::post_grid::{self, Feed, GridAction, PICK_BAR_HEIGHT};
@@ -30,8 +31,7 @@ pub const SIGN_IN_PROMPT: &str = "Sign in to Instagram to see your saved posts."
 pub const EMPTY: &str = "Nothing saved here.";
 /// Rust only: the session lasts until TurboDL quits (no system keyring keeps it). Not TS copy: the Electron app had
 /// no such state to show.
-pub const MEMORY_ONLY: &str =
-    "No system keyring keeps your Instagram sign-in: it lasts until TurboDL quits.";
+pub const MEMORY_ONLY: &str = "TurboDL can't keep your Instagram sign-in in the system keyring: it lasts until TurboDL quits.";
 
 /// TS `ALL`: there even before the list is read.
 fn all() -> SavedCollection {

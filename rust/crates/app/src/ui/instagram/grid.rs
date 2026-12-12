@@ -156,12 +156,17 @@ pub fn tile(ui: &mut egui::Ui, side: f32, tile: &Tile<'_>, pictures: &Pictures) 
     let p = palette_of(ui);
     let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::click());
     let picked = tile.pick.is_some();
-    // its badges are its value for screen readers (and the tests)
+    // what it shows (its number when picked, its badges) is its value for screen readers (and the tests)
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::selected(egui::Role::Button, true, picked, &tile.label);
-        if !tile.badges.is_empty() {
-            let badges: Vec<&str> = tile.badges.iter().map(|(text, _)| text.as_str()).collect();
-            info.current_text_value = Some(badges.join(" · "));
+        let shown: Vec<String> = tile
+            .pick
+            .map(|n| (n + 1).to_string())
+            .into_iter()
+            .chain(tile.badges.iter().map(|(text, _)| text.clone()))
+            .collect();
+        if !shown.is_empty() {
+            info.current_text_value = Some(shown.join(" · "));
         }
         info
     });
@@ -246,19 +251,32 @@ pub fn tick<T: Clone + PartialEq>(ui: &egui::Ui, preview: &mut PressPreview<T>) 
     }
 }
 
-/// `.ig-large`: the picture at `url` whole over the window, 40 from its edges, never in the pointer's way. Named
-/// "Large picture" for screen readers (and the tests).
+/// The large preview's layer in `ctx`'s window.
+fn large_layer(ctx: &egui::Context) -> egui::LayerId {
+    egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique(("turbodl-ig-large", ctx.viewport_id())),
+    )
+}
+
+/// Whether the large preview showed in `ctx`'s window's last frame (tests: it has no accessibility node, as the
+/// TS `aria-hidden`).
+pub fn large_preview_shown(ctx: &egui::Context) -> bool {
+    let layer = large_layer(ctx);
+    ctx.memory(|m| m.areas().visible_layer_ids().contains(&layer))
+}
+
+/// `.ig-large`: the picture at `url` whole over the window, 40 from its edges, never in the pointer's way; hidden
+/// from screen readers (TS `aria-hidden`).
 pub fn large_preview(ctx: &egui::Context, pictures: &Pictures, url: &str) {
     let screen = ctx.content_rect().shrink(40.0);
-    egui::Area::new(egui::Id::unique(("turbodl-ig-large", ctx.viewport_id())))
+    egui::Area::new(large_layer(ctx).id)
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .interactable(false)
         .show(ctx, |ui| {
-            let (rect, response) = ui.allocate_exact_size(screen.size(), Sense::hover());
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Image, true, "Large picture")
-            });
+            let rect = egui::Rect::from_min_size(screen.min, screen.size());
+            ui.set_min_size(screen.size());
             let Some(texture) = pictures.get(ctx, url, LARGE) else {
                 return;
             };

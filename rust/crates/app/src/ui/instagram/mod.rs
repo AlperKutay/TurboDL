@@ -9,3 +9,8 @@ pub mod post_grid;
 pub mod saved_view;
 pub mod screens;
 pub mod state;
+
+/// What the picker, Saved and the backup panel say when a sign-in brought no session.
+pub const NOT_SIGNED_IN: &str = "Not signed in to Instagram.";
+/// Under the picker's items and in the grids' pick bar.
+pub const PICK_HINT: &str = "Click to pick · hold to see it large";

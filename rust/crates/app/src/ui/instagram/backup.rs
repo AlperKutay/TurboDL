@@ -13,6 +13,7 @@ use turbodl_core::instagram::backups::{BackupPlan, StartResult};
 use turbodl_core::instagram::profile_list::ProfileListView;
 use turbodl_core::jobs::screen_job::ScreenBackupView;
 
+use super::NOT_SIGNED_IN;
 use super::grid::paint_cover;
 use super::pictures::{COVER, Pictures};
 use super::state::grouped;
@@ -22,8 +23,6 @@ use crate::core::{AppCore, Reply};
 use crate::ui::fonts;
 use crate::ui::modals::{self, ButtonKind, button};
 use crate::ui::theme::{BODY_SIZE, paint_gradient, palette_of};
-
-pub const NOT_SIGNED_IN: &str = "Not signed in to Instagram.";
 
 /// What a backup's confirmation shows (TS `BackupConfirm`'s props, those the screens use).
 pub struct Confirm<'a> {

@@ -208,11 +208,32 @@ impl HttpGet for Feed {
     }
 }
 
-/// The collections page: the demo's, or a failure to open it.
+/// The pace's clock: the demo's, moved ahead by `ahead` ms (a test lets Instagram's "slow down" hold run out).
+pub struct PaceAhead {
+    demo: Arc<dyn PaceClock>,
+    pub ahead: std::sync::atomic::AtomicU64,
+}
+
+#[async_trait]
+impl PaceClock for PaceAhead {
+    fn now(&self) -> u64 {
+        self.demo.now() + self.ahead.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn wait(&self, ms: u64, cancel: Option<&CancellationToken>) {
+        self.demo.wait(ms, cancel).await;
+    }
+}
+
+/// The collections page: the demo's, or a failure to open it; Trips with a cover when `covers`.
 pub struct Collections {
     demo: Arc<dyn CollectionsSource>,
     pub fails: Mutex<Option<String>>,
+    pub covers: std::sync::atomic::AtomicBool,
 }
+
+/// The cover the collections page gives Trips when asked to.
+pub const TRIPS_COVER: &str = "http://127.0.0.1:9/ig/77.png";
 
 #[async_trait]
 impl CollectionsSource for Collections {
@@ -224,7 +245,15 @@ impl CollectionsSource for Collections {
         if let Some(message) = self.fails.lock().unwrap().clone() {
             return Err(message);
         }
-        self.demo.collections(username, cookies).await
+        let mut list = self.demo.collections(username, cookies).await?;
+        if self.covers.load(std::sync::atomic::Ordering::SeqCst)
+            && let Some(list) = &mut list
+        {
+            for c in list.iter_mut().filter(|c| c.name == "Trips") {
+                c.cover = Some(TRIPS_COVER.into());
+            }
+        }
+        Ok(list)
     }
 }
 
@@ -268,10 +297,12 @@ impl MediaFetch for Cdn {
     }
 }
 
-/// The sign-in window: the demo's (it always signs in), or what a test says it answered.
+/// The sign-in window: the demo's (it always signs in), or what a test says it answered; the page each sign-in
+/// opened on (`at`) recorded.
 pub struct SignIn {
     demo: Arc<dyn SignInWindow>,
     pub answer: Mutex<Option<Result<Option<Vec<BrowserCookie>>, String>>>,
+    pub opened_at: Mutex<Vec<Option<String>>>,
 }
 
 #[async_trait]
@@ -281,6 +312,7 @@ impl SignInWindow for SignIn {
         at: Option<&str>,
         cookies: &[BrowserCookie],
     ) -> Result<Option<Vec<BrowserCookie>>, String> {
+        self.opened_at.lock().unwrap().push(at.map(str::to_string));
         let answer = self.answer.lock().unwrap().clone();
         match answer {
             Some(answer) => answer,
@@ -298,6 +330,7 @@ pub struct TestIg {
     pub collections: Arc<Collections>,
     pub cdn: Arc<Cdn>,
     pub sign_in: Arc<SignIn>,
+    pub pace: Arc<PaceAhead>,
 }
 
 impl TestIg {
@@ -324,6 +357,7 @@ impl TestIg {
             collections: Arc::new(Collections {
                 demo: demo.collections(),
                 fails: Mutex::default(),
+                covers: Default::default(),
             }),
             cdn: Arc::new(Cdn {
                 gate: Gate::new(true),
@@ -332,6 +366,11 @@ impl TestIg {
             sign_in: Arc::new(SignIn {
                 demo: demo.sign_in_window(),
                 answer: Mutex::default(),
+                opened_at: Mutex::default(),
+            }),
+            pace: Arc::new(PaceAhead {
+                demo: demo.clock(),
+                ahead: Default::default(),
             }),
             demo,
         })
@@ -389,7 +428,7 @@ impl InstagramPlatform for Platform {
     }
 
     fn clock(&self) -> Arc<dyn PaceClock> {
-        self.ig.demo.clock()
+        self.ig.pace.clone()
     }
 
     fn start_session(&self) -> Option<Vec<BrowserCookie>> {
@@ -475,13 +514,27 @@ impl Shell {
 
     /// One frame of a 1120×700 window with these events, 50 ms after the last.
     pub fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        self.frame_with(events, false)
+    }
+
+    /// A frame where the OS asks the window to close (its close button) when `close`. A plain context embeds the
+    /// pickers in the main window: they read the main window's close request as theirs.
+    pub fn frame_with(&mut self, events: Vec<Event>, close: bool) -> FullOutput {
         self.time += 0.05;
-        let input = RawInput {
+        let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 700.0))),
             time: Some(self.time),
             events,
             ..Default::default()
         };
+        if close {
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
         let (window, frame) = (&mut self.window, &mut self.frame);
         let mut output = self.ctx.run_ui(input, |ui| {
             window.logic(&ui.ctx().clone(), frame);
@@ -560,6 +613,37 @@ impl Shell {
                 modifiers: Modifiers::NONE,
             },
         ])
+    }
+
+    /// The input time of the last frame, in seconds.
+    pub fn time(&self) -> f64 {
+        self.time
+    }
+
+    /// Whether the large preview showed in the last frame (it has no accessibility node).
+    pub fn large_shown(&self) -> bool {
+        turbodl_app::ui::instagram::grid::large_preview_shown(&self.ctx)
+    }
+
+    /// Holds the primary button on `at` until the large preview shows (not before 350 ms), then lets go at once;
+    /// how long the button was held, in input time.
+    pub fn hold(&mut self, at: Pos2) -> f64 {
+        self.press(at);
+        let pressed = self.time;
+        for _ in 0..3 {
+            self.frame(vec![]);
+            assert!(!self.large_shown(), "not before 350 ms");
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.frame(vec![]);
+            if self.large_shown() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the large picture within 10 s");
+        }
+        self.release(at);
+        self.time - pressed
     }
 
     /// Runs `command` on the core's runtime and waits for it.
@@ -665,7 +749,7 @@ pub fn numbered(output: &FullOutput, prefix: &str) -> BTreeMap<usize, Node> {
                     pos2(b.x1 as f32, b.y1 as f32),
                 ),
                 disabled: node.is_disabled(),
-                value: None,
+                value: node.value().map(str::to_string),
                 toggled: node.toggled().map(|t| t == egui::accesskit::Toggled::True),
             },
         );

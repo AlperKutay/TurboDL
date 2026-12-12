@@ -10,14 +10,14 @@ use turbodl_core::instagram::media::InstagramMediaKind;
 use turbodl_core::instagram::saved::SavedPost;
 use turbodl_core::instagram::saved_service::SavedPageResult;
 
+use super::PICK_HINT;
 use super::grid::{self, BadgeAt, PressPreview, Tile};
 use super::pictures::Pictures;
 use super::state::saved::{FeedSource, FeedStatus, SavedState};
 use crate::core::{AppCore, Reply};
-use crate::ui::modals::{ButtonKind, button, link_button};
+use crate::ui::modals::{ButtonKind, button, link_button, link_button_enabled};
 use crate::ui::theme::palette_of;
 
-pub const PICK_HINT: &str = "Click to pick · hold to see it large";
 pub const LOADING: &str = "Loading…";
 
 /// Asks for one page of a feed (`source`, after `cursor`) through the core.
@@ -30,6 +30,8 @@ pub struct Feed {
     asking: Option<(u64, Reply<SavedPageResult>)>,
     fetch: PageFetch,
     pub preview: PressPreview<String>,
+    /// The feed (generation) the grid last showed: another one starts at the top.
+    shown: Option<u64>,
 }
 
 impl Feed {
@@ -42,6 +44,7 @@ impl Feed {
             asking: None,
             fetch,
             preview: PressPreview::default(),
+            shown: None,
         }
     }
 
@@ -140,9 +143,13 @@ pub fn show(
     let mut action = None;
     let mut end_seen = false;
     let mut toggled = None;
-    let salt = ("post-grid", feed.state.generation);
-    egui::ScrollArea::vertical()
-        .id_salt(salt)
+    // one scroll state for every feed (none kept per feed): a feed chosen afresh starts at the top
+    let mut scroll = egui::ScrollArea::vertical().id_salt("post-grid");
+    if feed.shown != Some(feed.state.generation) {
+        feed.shown = Some(feed.state.generation);
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    scroll
         .max_height(height)
         .min_scrolled_height(height)
         .auto_shrink([false, false])
@@ -199,7 +206,7 @@ pub fn show(
                                 ui.label(
                                     RichText::new("Instagram signed TurboDL out. ").color(p.text),
                                 );
-                                if link_button(ui, "Sign in again") && !busy {
+                                if link_button_enabled(ui, "Sign in again", !busy) {
                                     action = Some(GridAction::SignIn);
                                 }
                             }

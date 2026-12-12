@@ -16,13 +16,14 @@ use turbodl_core::manager::Mode;
 
 use super::grid::{self, BadgeAt, PressPreview, Tile};
 use super::pictures::Pictures;
+use super::{NOT_SIGNED_IN, PICK_HINT};
 use crate::core::{AppCore, Reply};
 use crate::instagram::view::InstagramFindResult;
 use crate::pending::PendingInstagram;
 use crate::ui::confirm_window::StateIds;
 use crate::ui::fonts;
 use crate::ui::icons::{self, IconName};
-use crate::ui::modals::{ButtonKind, button, error_text, link_button};
+use crate::ui::modals::{ButtonKind, button, error_text, link_button, link_button_enabled};
 use crate::ui::theme::{paint_gradient, palette_of};
 
 /// `windows.ts` `openDialog` for Instagram.
@@ -30,9 +31,7 @@ pub const TITLE: &str = "Instagram";
 pub const SIZE: [f32; 2] = [920.0, 660.0];
 
 pub const READING: &str = "Reading Instagram…";
-pub const NOT_SIGNED_IN: &str = "Not signed in to Instagram.";
 pub const GONE: &str = "This request no longer exists.";
-pub const PICK_HINT: &str = "Click to pick · hold to see it large";
 pub const NOTHING: &str = "Nothing to download on this page.";
 pub const CHECK_PAGE: &str = "Instagram wants to check it's you before it shows this page.";
 pub const SIGNED_IN_ONLY: &str = "Instagram shows this only to signed-in visitors. Sign in to read it, or, if you are \
@@ -420,7 +419,7 @@ fn body(ui: &mut egui::Ui, form: &mut PickerForm, pictures: &Pictures) {
                     form.find();
                 }
                 ui.label(RichText::new(" · ").color(p.muted));
-                if link_button(ui, "Sign in again") && !form.is_busy() {
+                if link_button_enabled(ui, "Sign in again", !form.is_busy()) {
                     form.sign_in();
                 }
             });
@@ -443,11 +442,13 @@ fn body(ui: &mut egui::Ui, form: &mut PickerForm, pictures: &Pictures) {
         let hint_height = 26.0;
         let error_height = if form.error.is_some() { 28.0 } else { 0.0 };
         let height = (ui.available_height() - hint_height - error_height).max(60.0);
-        egui::ScrollArea::vertical()
+        let shown = egui::ScrollArea::vertical()
             .id_salt("instagram-items")
             .max_height(height)
             .auto_shrink([false, true])
             .show(ui, |ui| items_grid(ui, form, pictures));
+        // its scroll state goes with the window
+        form.owned.record(shown.id);
         ui.add_space(8.0);
         ui.label(RichText::new(PICK_HINT).color(p.muted));
         ui.add_space(8.0);

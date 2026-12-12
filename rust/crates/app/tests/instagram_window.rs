@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use eframe::egui::Key;
 use ig_shell::{Shell, has, has_text, nodes, numbered, top};
-use turbodl_app::ui::instagram::picker::{CHECK_PAGE, NOTHING, PICK_HINT, READING, SIGNED_IN_ONLY};
+use turbodl_app::instagram::view::InstagramFindResult;
+use turbodl_app::ui::instagram::PICK_HINT;
+use turbodl_app::ui::instagram::picker::{CHECK_PAGE, NOTHING, READING, SIGNED_IN_ONLY};
 use turbodl_core::instagram::driver::NO_BROWSER;
 use turbodl_core::instagram::finder::FindOutcome;
 use turbodl_core::instagram::media::{InstagramItem, InstagramMediaKind};
@@ -26,6 +28,23 @@ fn open(s: &mut Shell, url: &str) {
 
 fn items(s: &mut Shell) -> eframe::egui::FullOutput {
     s.until("the items", |out| numbered(out, "Item").len() == 3)
+}
+
+/// The items the picker `pending_id` shows (read already: no page is read again).
+fn shown_items(s: &Shell, pending_id: &str) -> Vec<InstagramItem> {
+    let id = pending_id.to_string();
+    match s.run(|core| async move { core.find_instagram(&id).await }) {
+        InstagramFindResult::Items { items } => items,
+        other => panic!("no items: {other:?}"),
+    }
+}
+
+/// The number drawn on each tile, by item ("Item 1" first): `None` for a tile not picked.
+fn drawn_numbers(out: &eframe::egui::FullOutput) -> Vec<Option<String>> {
+    numbered(out, "Item")
+        .into_values()
+        .map(|n| n.value.filter(|v| !v.is_empty()))
+        .collect()
 }
 
 #[test]
@@ -62,31 +81,34 @@ fn a_click_picks_numbered_and_a_hold_shows_it_large_without_picking() {
     assert_eq!(tiles[&1].toggled, Some(true));
     assert_eq!(tiles[&2].toggled, Some(false));
     assert_eq!(tiles[&3].toggled, Some(true));
+    // numbered in pick order: the third first
+    assert_eq!(
+        drawn_numbers(&out),
+        [Some("2".into()), None, Some("1".into())]
+    );
     assert!(has(&out, "Download 2"));
-    assert!(!has(&out, "Large picture"));
+    assert!(!s.large_shown());
 
-    // held: shown large while held, and the click that ends it picks nothing
+    // held: shown large while held; let go within a click's time, so egui counts it as a click, which picks nothing
     let pictures = s.ig.pictures.clone();
     s.until("the tiles' pictures", |_| pictures.count() == 3);
-    let at = tiles[&2].rect.center();
-    s.press(at);
-    for _ in 0..3 {
-        assert!(!has(&s.frame(vec![]), "Large picture"), "not before 350 ms");
-    }
-    let out = s.until("the large picture", |out| has(out, "Large picture"));
-    // the large picture is fetched for it (the tile's is its smaller version)
-    s.until("the large picture asked for", |_| pictures.count() == 4);
-    assert_eq!(numbered(&out, "Item")[&2].toggled, Some(false));
-    s.release(at);
+    let held = s.hold(tiles[&2].rect.center());
+    assert!(
+        held < 0.8,
+        "held {held} s: within egui's max_click_duration"
+    );
     let out = s.frame(vec![]);
-    assert!(!has(&out, "Large picture"));
+    assert!(!s.large_shown());
     assert_eq!(numbered(&out, "Item")[&2].toggled, Some(false));
     assert!(has(&out, "Download 2"));
+    // the large picture was fetched for it (the tile's is its smaller version)
+    s.until("the large picture asked for", |_| pictures.count() == 4);
 
-    // clicked again: out of the picks, the others renumbered by pick order
+    // clicked again: out of the picks, the other renumbered
     s.click(numbered(&out, "Item")[&3].rect.center());
     let out = s.frame(vec![]);
     assert_eq!(numbered(&out, "Item")[&3].toggled, Some(false));
+    assert_eq!(drawn_numbers(&out), [Some("1".into()), None, None]);
     assert!(has(&out, "Download 1"));
 }
 
@@ -95,12 +117,17 @@ fn download_now_queues_the_picked_items_and_closes_the_picker() {
     let mut s = Shell::start(false);
     open(&mut s, POST);
     let out = items(&mut s);
+    let items = shown_items(&s, &s.core.snapshot().pending[0]);
     s.click(numbered(&out, "Item")[&2].rect.center());
     let out = s.frame(vec![]);
     s.click_on(&out, "Download 1");
     s.until("the picker closed", |out| !has(out, "Instagram post"));
     let snapshot = s.core.snapshot();
     assert_eq!(snapshot.downloads.len(), 1, "the picked item only");
+    assert_eq!(
+        snapshot.downloads[0].record.url, items[1].url,
+        "the second item"
+    );
     assert!(snapshot.pending.is_empty());
 }
 
@@ -167,6 +194,50 @@ fn a_check_page_is_continued_on_instagram() {
     open(&mut s, POST);
     let out = s.until("the check page", |out| has(out, "Continue on Instagram"));
     assert!(has_text(&out, CHECK_PAGE));
+    // the sign-in opens on the page Instagram asked to check
+    s.click_on(&out, "Continue on Instagram");
+    let sign_in = s.ig.sign_in.clone();
+    s.until("the sign-in", |_| {
+        !sign_in.opened_at.lock().unwrap().is_empty()
+    });
+    assert_eq!(
+        *sign_in.opened_at.lock().unwrap(),
+        [Some("https://www.instagram.com/challenge/".to_string())]
+    );
+}
+
+#[test]
+fn closing_the_window_forgets_the_request() {
+    let mut s = Shell::start(false);
+    open(&mut s, POST);
+    items(&mut s);
+    s.frame_with(vec![], true);
+    s.until("the picker closed", |out| !has(out, "Instagram post"));
+    assert!(s.core.snapshot().pending.is_empty());
+    assert!(s.core.snapshot().downloads.is_empty());
+}
+
+#[test]
+fn two_pickers_go_their_own_ways() {
+    let mut s = Shell::start(false);
+    open(&mut s, POST);
+    open(&mut s, "https://www.instagram.com/p/DEMO2/");
+    let out = s.until("two pickers", |out| nodes(out, "Download all 3").len() == 2);
+    assert_eq!(nodes(&out, "Instagram post").len(), 2);
+    assert_eq!(s.core.snapshot().pending.len(), 2);
+    // the windows cascade: the later one, on top, is the lower one
+    let later = nodes(&out, "Download all 3").pop().unwrap();
+    s.click(later.rect.center());
+    let out = s.until("one picker left", |out| {
+        nodes(out, "Instagram post").len() == 1
+    });
+    assert_eq!(s.core.snapshot().pending.len(), 1);
+    assert_eq!(s.core.snapshot().downloads.len(), 3);
+    // the other one still answers
+    s.click_on(&out, "Download all 3");
+    s.until("no picker left", |out| !has(out, "Instagram post"));
+    assert!(s.core.snapshot().pending.is_empty());
+    assert_eq!(s.core.snapshot().downloads.len(), 6);
 }
 
 #[test]
