@@ -2,7 +2,7 @@
 
 use std::error::Error;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -111,11 +111,16 @@ impl InstagramPacer {
         Self::new(Arc::new(SystemClock::new()))
     }
 
+    /// The slots, also after a panic while they were held (nothing under the lock leaves them half-written).
+    fn slots(&self) -> MutexGuard<'_, Slots> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Takes the next slot and waits for it (or until `cancel` fires).
     pub async fn pace(&self, cancel: Option<&CancellationToken>) {
         let now = self.clock.now();
         let wait = {
-            let mut slots = self.slots.lock().expect("pacer slots");
+            let mut slots = self.slots();
             let at = now.max(slots.next_at);
             slots.next_at = at + GAP;
             at - now
@@ -142,12 +147,12 @@ impl InstagramPacer {
     /// Holds every request for 2 minutes from now, as Instagram asking to slow down does (its login wall, say).
     pub fn hold(&self) {
         let now = self.clock.now();
-        self.slots.lock().expect("pacer slots").held_until = now + HOLD;
+        self.slots().held_until = now + HOLD;
     }
 
     pub fn held(&self) -> bool {
         let now = self.clock.now();
-        now < self.slots.lock().expect("pacer slots").held_until
+        now < self.slots().held_until
     }
 }
 
@@ -175,5 +180,28 @@ pub fn failure_text(err: &(dyn Error + 'static)) -> String {
         Some(saved) if saved.kind == SavedErrorKind::Http => saved.to_string(),
         Some(_) => "Instagram's answer couldn't be read.".to_string(),
         None => err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A lock poisoned by a thread that panicked while holding it is used as it was, as every other lock of the
+    /// Instagram services is.
+    #[tokio::test(start_paused = true)]
+    async fn keeps_pacing_after_a_panic_while_its_slots_were_held() {
+        let pacer = Arc::new(InstagramPacer::system());
+        let poisoner = pacer.clone();
+        let _ = std::thread::spawn(move || {
+            let _slots = poisoner.slots.lock().unwrap();
+            panic!("poisoned on purpose");
+        })
+        .join();
+        assert!(pacer.slots.is_poisoned());
+        assert!(!pacer.held());
+        pacer.pace(None).await;
+        pacer.hold();
+        assert!(pacer.held());
     }
 }
