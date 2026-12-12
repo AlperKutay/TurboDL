@@ -188,6 +188,7 @@ jobs:
           New-Item -ItemType Directory -Force $dir | Out-Null
           Copy-Item rust/target/release/turbodl-app.exe $dir
           Copy-Item .github/rust-preview/README.txt $dir
+          Copy-Item rust/crates/app/assets/fonts/OFL.txt "$dir/LICENSE.NotoSansSymbols2.txt" -ErrorAction Stop
           Copy-Item apps/extension/dist "$dir/extension" -Recurse -ErrorAction Stop
           $ff = "apps/desktop/node_modules/ffmpeg-static"
           Copy-Item "$ff/ffmpeg.exe" $dir
@@ -202,6 +203,7 @@ jobs:
           mkdir -p rust-preview-out/pkg
           cp rust/target/release/turbodl-app .github/rust-preview/README.txt rust-preview-out/pkg/
           cp -R apps/extension/dist rust-preview-out/pkg/extension
+          cp rust/crates/app/assets/fonts/OFL.txt rust-preview-out/pkg/LICENSE.NotoSansSymbols2.txt
           ff=apps/desktop/node_modules/ffmpeg-static
           cp "$ff/ffmpeg" rust-preview-out/pkg/
           # ffmpeg-static only warns when it could not fetch these: the archive must not ship without them
@@ -221,7 +223,8 @@ jobs:
           cp apps/desktop/build/ffmpeg-linux/ffmpeg rust-preview-out/pkg/
           # fetch-ffmpeg-linux.mjs keeps only bin/ffmpeg from BtbN's archive: a note points to its licence
           cp .github/rust-preview/LICENSE.ffmpeg.txt rust-preview-out/pkg/
-          tar -C rust-preview-out/pkg -czf "rust-preview-out/TurboDL-rust-preview-$tag-linux-x64.tar.gz" turbodl-app ffmpeg extension README.txt LICENSE.ffmpeg.txt
+          cp rust/crates/app/assets/fonts/OFL.txt rust-preview-out/pkg/LICENSE.NotoSansSymbols2.txt
+          tar -C rust-preview-out/pkg -czf "rust-preview-out/TurboDL-rust-preview-$tag-linux-x64.tar.gz" turbodl-app ffmpeg extension README.txt LICENSE.ffmpeg.txt LICENSE.NotoSansSymbols2.txt
       - uses: actions/upload-artifact@v4
         with:
           name: installer-rust-${{ matrix.label }}
