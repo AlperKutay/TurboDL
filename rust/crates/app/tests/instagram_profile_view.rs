@@ -257,17 +257,18 @@ fn back_up_this_profile_asks_what_to_save_remembers_it_and_starts() {
         !has(out, "Back up @demo.person") && has_text(out, "Backing up…")
     });
     assert!(!has(&out, "Back up this profile"), "not while one runs");
-    // the whole choice is remembered for the next backup
-    assert_eq!(
-        s.core.snapshot().settings.instagram_save,
-        SaveOptions {
-            posts: true,
-            highlights: false,
-            tagged: false,
-            photos: true,
-            videos: false
-        }
-    );
+    // the whole choice is remembered for the next backup (saved on the core's threads: waited for)
+    let chosen = SaveOptions {
+        posts: true,
+        highlights: false,
+        tagged: false,
+        photos: true,
+        videos: false,
+    };
+    let core = s.core.clone();
+    s.until("the choice remembered", |_| {
+        core.snapshot().settings.instagram_save == chosen
+    });
     let screen = s
         .core
         .snapshot()
@@ -317,8 +318,12 @@ fn the_highlights_backup_offers_only_the_kinds() {
     s.until("the highlights' backup", |out| {
         has(out, "demo.person · Highlights") && has_text(out, "Backing up…")
     });
-    let save = s.core.snapshot().settings.instagram_save;
-    assert_eq!((save.photos, save.videos), (true, false));
+    // the kinds remembered (saved on the core's threads: waited for)
+    let core = s.core.clone();
+    s.until("the kinds remembered", |_| {
+        let save = core.snapshot().settings.instagram_save;
+        (save.photos, save.videos) == (true, false)
+    });
 }
 
 #[test]
@@ -360,10 +365,18 @@ fn signed_out_a_backup_remembers_the_tagged_tick_for_later() {
     let out = s.frame(vec![]);
     s.click_on(&out, "Back up this profile");
     let out = s.until("the dialog", |out| has(out, "Back up @demo.public"));
+    // a change that lands in the settings, to wait for
+    s.click(top(&out, "Videos").rect.center());
+    let out = settled(&mut s);
+    assert_eq!(top(&out, "Videos").toggled, Some(false));
     s.ig.cdn.gate.hold();
     s.click_on(&out, "Start backup");
     s.until("the backup running", |out| {
         !has(out, "Back up @demo.public") && has_text(out, "Backing up…")
+    });
+    let core = s.core.clone();
+    s.until("the choice remembered", |_| {
+        !core.snapshot().settings.instagram_save.videos
     });
     // shown unticked, the tick stays for a backup with a session (the whole choice is remembered)
     assert!(s.core.snapshot().settings.instagram_save.tagged);
