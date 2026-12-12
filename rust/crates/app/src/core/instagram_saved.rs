@@ -14,6 +14,7 @@ use turbodl_core::instagram::saved_service::{CollectionsResult, SavedPageResult}
 
 use super::instagram_picker::{NOTHING_PICKED, Picks};
 use super::{AppCore, QUITTING};
+use crate::instagram::view::OpenRequest;
 
 /// A plan that couldn't be made (the app is quitting): nothing known.
 pub(super) fn no_plan() -> BackupPlan {
@@ -29,8 +30,10 @@ pub(super) fn no_plan() -> BackupPlan {
 impl AppCore {
     /// TS `savedCollections`: the account's collections, those already known unless `refresh` (then read from the
     /// account's saved page and kept); `SignedOut` without a session. `List.error` says why the saved page couldn't
-    /// be opened (no browser, say) when the list is only what was known already: the screen shows it.
+    /// be opened (no browser, say) when the list is only what was known already: the screen shows it. Takes a
+    /// saved link's request to show Saved (Saved shows now).
     pub async fn saved_collections(&self, refresh: bool) -> CollectionsResult {
+        self.screen_acts(&OpenRequest::Saved);
         self.instagram.saved.collections(refresh).await
     }
 

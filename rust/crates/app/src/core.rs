@@ -44,6 +44,9 @@
 //!    `take_open_request`. A link may come before the window, and a `Resync` carries no
 //!    `OpenSaved` / `OpenProfile` it replaced: `Snapshot::open_request` shows the screen still
 //!    waiting (not taken), so the window shows itself for it then too (`UiState` does both).
+//!    The screen's own first command takes it too (`saved_collections` a saved link's,
+//!    `profile_load` of that profile a profile link's): once the screen acts on it, a later
+//!    `Resync` no longer brings the window forward for it.
 //! 4. A [`CoreEvent::Resync`] replaces everything the UI holds (downloads, settings, bridge,
 //!    pending windows to open): it comes instead of events that were missed, because a receiver
 //!    fell behind or the core itself missed manager events.

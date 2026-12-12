@@ -16,6 +16,7 @@ use turbodl_core::instagram::saved_service::SavedPageResult;
 use super::AppCore;
 use super::instagram_picker::{NOTHING_PICKED, Picks};
 use super::instagram_saved::no_plan;
+use crate::instagram::view::OpenRequest;
 
 /// TS `openProfilePicks`: what a session Instagram no longer takes answers.
 const SIGNED_OUT: &str = "Instagram signed TurboDL out. Sign in to Instagram again.";
@@ -24,8 +25,12 @@ const HIGHLIGHTS_UNREAD: &str = "Couldn't read these highlights.";
 
 impl AppCore {
     /// TS `profileLoad`: opens the profile's page (the screen's one page) and loads it; without a session, a public
-    /// profile shows as signed-out visitors see it (`limited`).
+    /// profile shows as signed-out visitors see it (`limited`). Takes a profile link's request to show this
+    /// profile (it shows now).
     pub async fn profile_load(&self, username: &str) -> ProfileResult {
+        self.screen_acts(&OpenRequest::Profiles {
+            username: username.to_string(),
+        });
         self.instagram.profiles.load(username).await
     }
 

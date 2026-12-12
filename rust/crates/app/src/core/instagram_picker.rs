@@ -161,6 +161,24 @@ impl AppCore {
         lock(&self.instagram.open_request).take()
     }
 
+    /// The screen a link asked for acts on it now (Saved's collections, the profile's load): the request is taken,
+    /// so a window opened or resynced from now on doesn't show itself for it again. A request for another screen
+    /// (another profile, say) stays.
+    pub(super) fn screen_acts(&self, screen: &OpenRequest) {
+        let mut request = lock(&self.instagram.open_request);
+        let same = match (&*request, screen) {
+            (Some(OpenRequest::Saved), OpenRequest::Saved) => true,
+            (
+                Some(OpenRequest::Profiles { username: asked }),
+                OpenRequest::Profiles { username },
+            ) => asked.to_lowercase() == username.to_lowercase(),
+            _ => false,
+        };
+        if same {
+            *request = None;
+        }
+    }
+
     /// Tests only: the pickers' page reads still kept as under way.
     #[doc(hidden)]
     pub fn instagram_reads_under_way(&self) -> usize {

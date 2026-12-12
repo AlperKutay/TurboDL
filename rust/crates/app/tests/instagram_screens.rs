@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use turbodl_app::core::{AppCore, AppPaths, CoreEvent, Events, NoOpener, StartOptions};
 use turbodl_app::instagram::demo::DemoPlatform;
 use turbodl_app::instagram::platform::InstagramPlatform;
-use turbodl_app::instagram::view::{InstagramFindResult, ProfileListText};
+use turbodl_app::instagram::view::{InstagramFindResult, OpenRequest, ProfileListText};
 use turbodl_app::notify::{Notifier, follow_completions};
 use turbodl_core::engine::http::Headers;
 use turbodl_core::instagram::agent::Agent;
@@ -1790,4 +1790,51 @@ async fn starts_with_no_list_when_its_file_is_broken_or_doesnt_hold_a_list() {
         );
         app.quit().await;
     }
+}
+
+// --- a link's request to open a screen ---
+
+/// Sends a link the way the extension does.
+async fn link(app: &App, url: &str) {
+    let answer = app
+        .core
+        .handle_download_request(turbodl_core::model::DownloadRequest {
+            url: url.into(),
+            referrer: None,
+            cookies: None,
+            user_agent: None,
+            filename: None,
+            file_size: None,
+            mime: None,
+            source: turbodl_core::model::CaptureSource::ContextMenu,
+            cookie_jar: None,
+        })
+        .await;
+    assert_eq!(answer, turbodl_core::model::DownloadResponse::accepted());
+}
+
+/// The screen a link asked for is taken once its screen acts on it (Saved's collections, the profile's load), so a
+/// resync no longer brings the main window forward for it; a command for another screen leaves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_links_request_is_taken_once_its_screen_acts_on_it() {
+    let app = start(Studio::new(false)).await;
+    link(&app, "https://www.instagram.com/demo.person/").await;
+    let asked = Some(OpenRequest::Profiles {
+        username: "demo.person".into(),
+    });
+    assert_eq!(app.core.snapshot().open_request, asked);
+    app.core.saved_collections(false).await;
+    app.core.profile_load("demo.plain").await;
+    assert_eq!(app.core.snapshot().open_request, asked);
+    app.core.profile_load("Demo.Person").await;
+    assert_eq!(app.core.snapshot().open_request, None);
+
+    link(&app, "https://www.instagram.com/demo.user/saved/").await;
+    assert_eq!(app.core.snapshot().open_request, Some(OpenRequest::Saved));
+    app.core.profile_load("demo.person").await;
+    assert_eq!(app.core.snapshot().open_request, Some(OpenRequest::Saved));
+    app.core.saved_collections(false).await;
+    assert_eq!(app.core.snapshot().open_request, None);
+    assert_eq!(app.core.take_open_request(), None);
+    app.quit().await;
 }
