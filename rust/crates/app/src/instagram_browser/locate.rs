@@ -61,17 +61,26 @@ fn usable(path: &Path) -> bool {
 }
 
 /// Whether `path` is a snap package's browser, or leads to one: Ubuntu's `chromium` and `chromium-browser` are
-/// snaps (a link into `/snap`, or a short script that runs one), whose confinement likely keeps them out of the
+/// snaps (snapd's launcher, or a short script that runs one), whose confinement likely keeps them out of the
 /// hidden folder in the home folder where TurboDL makes the browser profiles.
 fn is_snap(path: &Path) -> bool {
-    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if real.starts_with("/snap") {
-        return true;
-    }
-    // a wrapper script, not the browser itself (a browser is many megabytes)
-    let small = std::fs::metadata(&real).is_ok_and(|m| m.len() < 64 * 1024);
+    let real = std::fs::canonicalize(path).ok();
+    snap_path(path, real.as_deref()) || runs_a_snap(real.as_deref().unwrap_or(path))
+}
+
+/// A path into `/snap` as given or once resolved, or one that resolves to snapd's own launcher (`/snap/bin/<name>`
+/// is a link to `/usr/bin/snap`, which runs the snap of that name).
+fn snap_path(given: &Path, resolved: Option<&Path>) -> bool {
+    given.starts_with("/snap")
+        || resolved
+            .is_some_and(|r| r.starts_with("/snap") || r.file_name() == Some("snap".as_ref()))
+}
+
+/// A short script (not the browser itself, which is many megabytes) that runs something under `/snap/`.
+fn runs_a_snap(file: &Path) -> bool {
+    let small = std::fs::metadata(file).is_ok_and(|m| m.len() < 64 * 1024);
     small
-        && std::fs::read(&real).is_ok_and(|bytes| {
+        && std::fs::read(file).is_ok_and(|bytes| {
             bytes.starts_with(b"#!") && String::from_utf8_lossy(&bytes).contains("/snap/")
         })
 }
@@ -142,7 +151,24 @@ mod tests {
         let other = dir.path().join("google-chrome");
         std::fs::write(&other, "#!/bin/sh\nexec /opt/google/chrome/chrome \"$@\"\n").unwrap();
         assert!(!is_snap(&other));
-        assert!(is_snap(Path::new("/snap/bin/chromium")));
+    }
+
+    #[test]
+    fn snapds_launcher_and_paths_into_snap_are_snaps() {
+        let p = Path::new;
+        // `/snap/bin/chromium` is a link to snapd's `/usr/bin/snap`
+        assert!(snap_path(p("/snap/bin/chromium"), Some(p("/usr/bin/snap"))));
+        assert!(snap_path(p("/usr/bin/chromium"), Some(p("/usr/bin/snap"))));
+        assert!(snap_path(
+            p("/usr/bin/chromium"),
+            Some(p("/snap/chromium/current/usr/lib/chromium-browser/chrome"))
+        ));
+        assert!(snap_path(p("/snap/bin/chromium"), None));
+        assert!(!snap_path(
+            p("/usr/bin/google-chrome"),
+            Some(p("/opt/google/chrome/google-chrome"))
+        ));
+        assert!(!snap_path(p("/usr/bin/chromium"), None));
     }
 
     #[cfg(windows)]
