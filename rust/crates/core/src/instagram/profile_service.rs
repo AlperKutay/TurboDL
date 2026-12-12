@@ -655,6 +655,9 @@ fn start_backup(
         });
         let read = limited.then(|| Arc::new(PostPages { reads }) as Arc<dyn PostReader>);
         let again = again(&inner, key.clone(), kinds, start_backup);
+        // while this waits for the last backup to settle, the page is held by no one but this start: the screen's
+        // `close` may close it meanwhile, as the TS `closeProfile` does (`release` there spares only `backupSource`,
+        // set after `backups.start` comes back); the run's next pages then fail
         let result = inner.backups.start(target, pages, again, read).await;
         hold.disarm();
         if !result.is_ok() {
@@ -684,9 +687,11 @@ fn start_highlights_backup(
             Ok(opened) => opened,
             Err(refused) => return refused,
         };
-        let hold = inner.hold(&source);
+        let mut hold = Some(inner.hold(&source));
         if is_locked(&profile) {
-            hold.disarm();
+            if let Some(hold) = hold.take() {
+                hold.disarm();
+            }
             inner.let_go(&source);
             return private();
         }
@@ -697,12 +702,16 @@ fn start_highlights_backup(
         // a tray that may have more pages has no known count
         let counted = !(source.limited() && source.tray_cursor().is_some());
         let listed = tray.len();
-        // the page stays open for the tray's next pages only
-        if !tray.more() || listed == 0 {
+        // the page stays open for the tray's next pages only; let go of now otherwise, once (the TS lets go of it
+        // again after the start)
+        let keeps_page = listed > 0 && tray.more();
+        if !keeps_page {
+            if let Some(hold) = hold.take() {
+                hold.disarm();
+            }
             inner.let_go(&source);
         }
         if listed == 0 {
-            hold.disarm();
             return StartResult::refused(NO_HIGHLIGHTS, StartReason::Empty);
         }
         let mut target = BackupTarget::new(
@@ -722,17 +731,21 @@ fn start_highlights_backup(
         let again = again(&inner, key.clone(), kinds, start_highlights_backup);
         let pages: Arc<dyn PageSource> = tray.clone();
         let result = inner.backups.start(target, pages, again, None).await;
-        hold.disarm();
+        if let Some(hold) = hold.take() {
+            hold.disarm();
+        }
+        if !keeps_page {
+            if result.is_ok() {
+                inner.record(&profile);
+            }
+            return result;
+        }
         if !result.is_ok() {
             inner.let_go(&source);
             return result;
         }
         inner.record(&profile);
-        if tray.more() {
-            inner.keep_until_settled(source, key);
-        } else {
-            inner.let_go(&source);
-        }
+        inner.keep_until_settled(source, key);
         result
     }
     .boxed()
@@ -992,11 +1005,18 @@ impl Inner {
             return false;
         }
         state.backup_source = None;
+        self.let_go_of_kept(state, source)
+    }
+
+    /// What a backup that held `source` does once it lets go: the page is to be closed (`true`) when nobody holds it
+    /// any more (a racing backup may still: its end closes it then); when the screen shows it, and no running backup
+    /// uses it, a page seen signed out before a sign-in meanwhile is let go at the screen's next load.
+    fn let_go_of_kept(&self, state: &mut State, source: &Arc<dyn ProfileSource>) -> bool {
         if !state.is_current(source) {
-            // a racing backup may hold it still: its end closes it then
             return !state.is_held(source);
         }
-        if source.limited()
+        if !state.is_backup(source)
+            && source.limited()
             && self.reads.signed_in()
             && let Some(current) = state.current.as_mut()
         {
@@ -1042,7 +1062,7 @@ impl Inner {
             let closing = {
                 let mut state = inner.state();
                 if take_out(&mut state.replaced, &source) {
-                    !state.is_held(&source)
+                    inner.let_go_of_kept(&mut state, &source)
                 } else {
                     inner.backup_ended(&mut state, &source)
                 }
@@ -1125,6 +1145,8 @@ mod tests {
     struct Page {
         closes: AtomicUsize,
         fails: AtomicBool,
+        /// seen as signed-out visitors see it
+        limited: AtomicBool,
     }
 
     impl Page {
@@ -1153,7 +1175,7 @@ mod tests {
             Vec::new()
         }
         fn limited(&self) -> bool {
-            false
+            self.limited.load(Ordering::SeqCst)
         }
         fn tray_cursor(&self) -> Option<String> {
             None
@@ -1445,6 +1467,114 @@ mod tests {
         assert_eq!((others.closes(), ours.closes()), (1, 1));
         rig.stop().await;
         assert_eq!((others.closes(), ours.closes()), (1, 1));
+    }
+
+    /// P is kept, then Q (P into `replaced`), then P again: P is both the backup's page and a racing backup's.
+    fn kept_three_times(rig: &Rig) -> (Arc<Page>, Arc<Page>) {
+        let inner = rig.inner();
+        let p = Arc::new(Page::default());
+        let q = Arc::new(Page::default());
+        inner.keep_until_settled(p.clone(), "p".into());
+        inner.keep_until_settled(q.clone(), "q".into());
+        inner.keep_until_settled(p.clone(), "p".into());
+        (p, q)
+    }
+
+    #[tokio::test]
+    async fn closes_a_page_kept_three_times_once_when_the_app_quits() {
+        let rig = rig();
+        rig.running().await;
+        let (p, q) = kept_three_times(&rig);
+        rig.service.close_all();
+        rig.settle().await;
+        assert_eq!((p.closes(), q.closes()), (1, 1));
+        rig.stop().await;
+        assert_eq!((p.closes(), q.closes()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn closes_a_page_kept_three_times_once_when_the_backups_end() {
+        let rig = rig();
+        rig.running().await;
+        let (p, q) = kept_three_times(&rig);
+        rig.settle().await;
+        assert_eq!((p.closes(), q.closes()), (0, 0));
+        rig.stop().await;
+        assert_eq!((p.closes(), q.closes()), (1, 1));
+    }
+
+    /// T is kept, then U, then T again, for tagged pages.
+    fn tagged_three_times(rig: &Rig) -> (Arc<Tagged>, Arc<Tagged>) {
+        let inner = rig.inner();
+        let t = Arc::new(Tagged::default());
+        let u = Arc::new(Tagged::default());
+        inner.keep_tagged_until_settled(t.clone());
+        inner.keep_tagged_until_settled(u.clone());
+        inner.keep_tagged_until_settled(t.clone());
+        (t, u)
+    }
+
+    fn tagged_closes(t: &Tagged, u: &Tagged) -> (usize, usize) {
+        (
+            t.closes.load(Ordering::SeqCst),
+            u.closes.load(Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn closes_a_tagged_page_kept_three_times_once_when_the_app_quits() {
+        let rig = rig();
+        rig.running().await;
+        let (t, u) = tagged_three_times(&rig);
+        rig.service.close_all();
+        rig.settle().await;
+        assert_eq!(tagged_closes(&t, &u), (1, 1));
+        rig.stop().await;
+        assert_eq!(tagged_closes(&t, &u), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn closes_a_tagged_page_kept_three_times_once_when_the_backups_end() {
+        let rig = rig();
+        rig.running().await;
+        let (t, u) = tagged_three_times(&rig);
+        rig.settle().await;
+        assert_eq!(tagged_closes(&t, &u), (0, 0));
+        rig.stop().await;
+        assert_eq!(tagged_closes(&t, &u), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn lets_the_screen_open_afresh_a_racing_backups_page_seen_signed_out_once_signed_in() {
+        // as a backup's end does with its page: the screen keeps it, and its next load opens it with the session
+        let rig = rig();
+        rig.running().await;
+        let others = Arc::new(Page::default());
+        others.limited.store(true, Ordering::SeqCst);
+        rig.show("sample.user", &others);
+        rig.kept_in_a_race(&others);
+        let jar = [BrowserCookie {
+            domain: ".instagram.com".into(),
+            host_only: false,
+            path: "/".into(),
+            secure: true,
+            expires: 0.0,
+            name: "sessionid".into(),
+            value: "s".into(),
+            http_only: None,
+            same_site: None,
+        }];
+        let session = rig.inner().reads.session.clone();
+        assert!(session.write().unwrap().take(&jar).unwrap());
+        rig.stop().await;
+        assert_eq!(others.closes(), 0);
+        assert!(
+            rig.inner()
+                .state()
+                .current
+                .as_ref()
+                .is_some_and(|c| c.stale)
+        );
     }
 
     #[tokio::test]

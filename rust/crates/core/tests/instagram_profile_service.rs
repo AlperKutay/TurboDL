@@ -649,6 +649,26 @@ async fn backs_every_highlight_up_into_its_folder_by_story_counting_highlights()
 }
 
 #[tokio::test]
+async fn closes_the_page_a_highlights_backup_opened_for_itself_once() {
+    // the profile isn't open: the backup opens a page for the tray, which it no longer needs once read
+    let spec = ProfileSpec {
+        highlights: Some(tray()),
+        ..sample()
+    };
+    let rig = signed_in(profiles(vec![spec]));
+    rig.fake.show(H2, stories(&["s1"]));
+    rig.fake.show(H3, stories(&["s3"]));
+    assert_eq!(
+        rig.service
+            .start_highlights_backup("sample.user", KINDS)
+            .await,
+        StartResult::Ok
+    );
+    assert_eq!(rig.backup_ends().await.state, BackupState::Finished);
+    assert_eq!(rig.closed().await, ["sample.user"]);
+}
+
+#[tokio::test]
 async fn goes_through_every_highlight_on_a_later_run_and_saves_only_a_new_story() {
     let rig = highlights_open(&[(H2, stories(&["s1"])), (H3, stories(&["s3"]))]).await;
     rig.service
