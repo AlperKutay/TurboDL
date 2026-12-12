@@ -22,6 +22,7 @@ use turbodl_core::instagram::profile_list::{
     ListRowState, ListState, ListWait, ProfileListRow, ProfileListView,
 };
 use turbodl_core::instagram::saved::SavedPost;
+use turbodl_core::jobs::job_record::JobClock;
 use turbodl_core::jobs::list_jobs::{LIST_FILE, ListDeps, ProfileListFile, continue_problem};
 use turbodl_core::jobs::model::{JobReason, JobRequest, JobState};
 use turbodl_core::jobs::profile_lists::{ListStart, ProfileLists};
@@ -115,6 +116,11 @@ fn list_file(r: &JobsRig) -> PathBuf {
 
 /// The list over the jobs rig, from what its file holds (`stored`, written first) as the app starts.
 async fn list_rig(site: Site, stored: Option<&str>) -> ListRig {
+    list_rig_at(site, stored, None).await
+}
+
+/// As `list_rig`, its clock `now` (the system's when None).
+async fn list_rig_at(site: Site, stored: Option<&str>, now: Option<JobClock>) -> ListRig {
     let r = jobs_rig(site).await;
     // the profile's one highlight shows story s1
     r.r.fake.show("17900000000000002", items(vec![story("s1")]));
@@ -128,6 +134,7 @@ async fn list_rig(site: Site, stored: Option<&str>) -> ListRig {
         jobs: r.jobs.clone(),
         file: file.clone(),
         profiles: r.r.service.clone(),
+        now,
         on_change: Arc::new({
             let told = told.clone();
             move |list: Option<&ProfileListView>| told.lock().unwrap().push(list.cloned())
@@ -639,4 +646,30 @@ async fn stops_the_list_first_when_the_app_quits_the_profile_it_was_at_runs_agai
     // no backup of the list's started while the app quit
     assert!(!l.r.r.fake.opened().contains(&"other.user".to_string()));
     assert_eq!(l.r.jobs.get(&first.id).unwrap().state, JobState::Running);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reads_the_time_from_the_apps_clock() {
+    // saved with a time to go on at far ahead: brought back to 15 minutes from the app's now
+    let stored = json!({
+        "name": "friends.txt",
+        "rows": [{ "username": "sample.user", "state": "waiting" }],
+        "index": 0,
+        "state": "waiting",
+        "nextAt": 9_000_000_000_000_i64,
+        "options": POSTS_ONLY,
+        "wait": { "min": 0, "max": 0 },
+    });
+    let now: JobClock = Arc::new(|| 1_000_000);
+    let l = list_rig_at(
+        profiles(vec![sample()]),
+        Some(&stored.to_string()),
+        Some(now),
+    )
+    .await;
+    let view = l.view().unwrap();
+    assert_eq!(
+        (view.state, view.next_at),
+        (ListState::Stopped, Some(1_000_000 + 15 * 60_000))
+    );
 }

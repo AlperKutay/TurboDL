@@ -19,7 +19,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::job_record::NO_RESULT;
+use super::job_record::{JobClock, NO_RESULT};
 use super::model::{JobEvent, JobEventBody, JobRequest};
 use super::profile_lists::{ProfileListsDeps, ProfileRun, ProgressSink, RunEnded};
 use super::registry::Jobs;
@@ -167,11 +167,13 @@ pub type ListChanged = Arc<dyn Fn(Option<&ProfileListView>) + Send + Sync>;
 /// Tells the user the list finished, or stopped by itself.
 pub type ListNotice = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// What the app's list runs on: the jobs, its file, the Profiles index, the system clock and Tokio's timers.
+/// What the app's list runs on: the jobs, its file, the Profiles index, the app's clock and Tokio's timers.
 pub struct ListDeps {
     pub jobs: Jobs,
     pub file: Arc<ProfileListFile>,
     pub profiles: ProfileService,
+    /// Epoch ms; the system clock unless given (as the TS controller's injected `now`).
+    pub now: Option<JobClock>,
     /// May read the list (`view`) or stop it; must not start, continue or close it.
     pub on_change: ListChanged,
     /// May read the list (`view`) or stop it; must not start, continue or close it.
@@ -201,9 +203,12 @@ impl ProfileListsDeps for ListDeps {
     }
 
     fn now(&self) -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64)
+        match &self.now {
+            Some(now) => now(),
+            None => SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64),
+        }
     }
 
     fn random(&self) -> f64 {
