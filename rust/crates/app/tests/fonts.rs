@@ -1,6 +1,6 @@
 //! The system font: which files of a font folder become egui's fonts, the weights' named
 //! families, egui's own fonts kept after them for the glyphs the system font lacks, and egui's
-//! fonts alone when the folder has nothing usable.
+//! fonts alone when the folder has nothing usable; the app's marks face last in every family.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -39,10 +39,17 @@ fn bold_family() -> FontFamily {
     FontFamily::Name(fonts::BOLD.into())
 }
 
-/// egui's own proportional chain, after `first`.
+/// egui's own `family` chain, then the marks face.
+fn egui_chain(family: &FontFamily) -> Vec<String> {
+    let mut chain = FontDefinitions::default().families[family].clone();
+    chain.push(fonts::MARKS.to_string());
+    chain
+}
+
+/// egui's own proportional chain and the marks face, after `first`.
 fn chain_after(first: &str) -> Vec<String> {
     let mut chain = vec![first.to_string()];
-    chain.extend(FontDefinitions::default().families[&FontFamily::Proportional].clone());
+    chain.extend(egui_chain(&FontFamily::Proportional));
     chain
 }
 
@@ -50,17 +57,18 @@ fn bytes_of(defs: &FontDefinitions, name: &str) -> Vec<u8> {
     defs.font_data[name].bytes().to_vec()
 }
 
+/// egui's fonts and the marks face, no system font.
 fn assert_egui_defaults_only(defs: &FontDefinitions) {
     let default = FontDefinitions::default();
-    assert_eq!(
-        defs.font_data.keys().collect::<Vec<_>>(),
-        default.font_data.keys().collect::<Vec<_>>()
-    );
-    let proportional = &default.families[&FontFamily::Proportional];
+    let mut names = default.font_data.keys().cloned().collect::<Vec<_>>();
+    names.push(fonts::MARKS.to_string());
+    names.sort();
+    assert_eq!(defs.font_data.keys().cloned().collect::<Vec<_>>(), names);
+    let proportional = &egui_chain(&FontFamily::Proportional);
     assert_eq!(&defs.families[&FontFamily::Proportional], proportional);
     assert_eq!(
         defs.families[&FontFamily::Monospace],
-        default.families[&FontFamily::Monospace]
+        egui_chain(&FontFamily::Monospace)
     );
     // the bold families are bound even so: text drawn with them must not be fontless
     assert_eq!(&defs.families[&semibold_family()], proportional);
@@ -92,10 +100,10 @@ fn windows_uses_segoe_ui_and_its_semibold_and_bold_files() {
         defs.families[&bold_family()],
         chain_after(fonts::SYSTEM_BOLD)
     );
-    // monospace stays egui's
+    // monospace stays egui's, with the marks face last
     assert_eq!(
         defs.families[&FontFamily::Monospace],
-        FontDefinitions::default().families[&FontFamily::Monospace]
+        egui_chain(&FontFamily::Monospace)
     );
     for name in FontDefinitions::builtin_font_names() {
         assert!(defs.font_data.contains_key(*name), "{name} kept");
@@ -242,9 +250,10 @@ fn the_weight_helpers_name_the_bold_families() {
     assert_eq!(fonts::bold(16.0), FontId::new(16.0, bold_family()));
 }
 
-/// Every non-ASCII character the window's text draws (`src/ui`), and ×. (⌘ is not drawn: egui's
-/// fonts have none, so the help text says "Cmd".)
-const SYMBOLS: &str = "·–“”•…×";
+/// Every non-ASCII character the window's text draws (`src/ui`, and core's lines it shows), and ×:
+/// the list rows' marks (✓ ⚠ ✗ ⏳) and the video badges' ▶ come from the marks face. (⌘ is not
+/// drawn: egui's fonts have none, so the help text says "Cmd".)
+const SYMBOLS: &str = "·–—“”•…›×✓⚠✗⏳▶";
 
 fn assert_glyphs(defs: FontDefinitions) {
     let ctx = egui::Context::default();
@@ -252,7 +261,12 @@ fn assert_glyphs(defs: FontDefinitions) {
     ctx.run_ui(Default::default(), |_| {})
         .textures_delta
         .clear();
-    for family in [FontFamily::Proportional, semibold_family(), bold_family()] {
+    for family in [
+        FontFamily::Proportional,
+        FontFamily::Monospace,
+        semibold_family(),
+        bold_family(),
+    ] {
         let font = FontId::new(13.0, family);
         for c in format!("Aa1 {SYMBOLS}").chars() {
             assert!(
@@ -288,10 +302,37 @@ fn the_windows_text_has_its_glyphs_in_every_weight() {
 }
 
 #[test]
-fn bundled_is_egui_fonts_alone_with_the_bold_families_bound() {
+fn bundled_is_egui_fonts_and_the_marks_with_the_bold_families_bound() {
     // what tests lay out with: the same on every OS, whatever fonts the machine has
     assert_egui_defaults_only(&fonts::bundled());
     assert_glyphs(fonts::bundled());
+}
+
+#[test]
+fn the_system_fonts_draw_every_mark_too() {
+    // whatever this machine's system font lacks, the marks face has
+    assert_glyphs(fonts::system());
+}
+
+#[test]
+fn the_marks_face_holds_the_marks_alone() {
+    let defs = fonts::bundled();
+    let mut alone = defs.clone();
+    alone
+        .families
+        .insert(FontFamily::Proportional, vec![fonts::MARKS.to_string()]);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(alone);
+    ctx.run_ui(Default::default(), |_| {})
+        .textures_delta
+        .clear();
+    let font = FontId::proportional(13.0);
+    for c in "✓⚠✗⏳▶".chars() {
+        assert!(ctx.fonts_mut(|f| f.has_glyph(&font, c)), "{c:?}");
+    }
+    // a subset: no letters, nothing else
+    assert!(!ctx.fonts_mut(|f| f.has_glyph(&font, 'A')));
+    assert!(defs.font_data[fonts::MARKS].bytes().len() < 8 * 1024);
 }
 
 #[test]

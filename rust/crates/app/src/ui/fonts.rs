@@ -3,7 +3,8 @@
 //! families [`SEMIBOLD`] and [`BOLD`]: [`semibold`] and [`bold`] give the font of the places the CSS
 //! sets those weights. egui's own fonts stay after the system font in every family, for the glyphs
 //! it lacks; when no system font is found (or its regular file doesn't load) egui's fonts are all
-//! there is, and the bold families are bound to them. Nothing here can stop the app from starting.
+//! there is, and the bold families are bound to them. The bundled marks face ([`MARKS`]) comes last
+//! in every family, monospace too, on every OS. Nothing here can stop the app from starting.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,14 @@ pub const BOLD: &str = "bold";
 pub const SYSTEM_REGULAR: &str = "system-regular";
 pub const SYSTEM_SEMIBOLD: &str = "system-semibold";
 pub const SYSTEM_BOLD: &str = "system-bold";
+
+/// The marks face among [`FontDefinitions::font_data`]: last in every family, for the marks the UI
+/// draws that neither egui's fonts nor the system font may have.
+pub const MARKS: &str = "marks";
+
+/// Noto Sans Symbols 2 (SIL OFL 1.1) cut down to ✓ ⚠ ✗ ⏳ ▶ (the list rows' marks, the video
+/// badges' ▶); see `assets/fonts/README.md`.
+const MARKS_FONT: &[u8] = include_bytes!("../../assets/fonts/NotoSansSymbols2-Marks.ttf");
 
 /// The font of `font-weight: 600` at `size`.
 pub fn semibold(size: f32) -> FontId {
@@ -162,7 +171,16 @@ pub fn font_definitions(font_dir: &Path) -> FontDefinitions {
 /// The fonts with the first of `candidates` whose regular face loads from `font_dir`.
 pub fn definitions_from(font_dir: &Path, candidates: &[SystemFont]) -> FontDefinitions {
     let mut defs = FontDefinitions::default();
-    let fallbacks = defs.families[&FontFamily::Proportional].clone();
+    defs.font_data.insert(
+        MARKS.to_string(),
+        Arc::new(FontData::from_static(MARKS_FONT)),
+    );
+    let mut fallbacks = defs.families[&FontFamily::Proportional].clone();
+    fallbacks.push(MARKS.to_string());
+    defs.families
+        .get_mut(&FontFamily::Monospace)
+        .expect("egui's monospace family")
+        .push(MARKS.to_string());
     let mut files = Files::new(font_dir);
     let found = candidates.iter().find_map(|font| {
         let regular = files.load(font.regular)?;
@@ -242,14 +260,14 @@ impl<'a> Files<'a> {
     }
 }
 
-/// The fonts with this OS's system font (egui's fonts alone when there is none): what the app
-/// draws with.
+/// The fonts with this OS's system font (egui's fonts and the marks face when there is none): what
+/// the app draws with.
 pub fn system() -> FontDefinitions {
     font_definitions(&system_fonts().0)
 }
 
-/// egui's fonts alone, with the bold families bound to them; reads no file. Tests lay out with
-/// these, so their results don't depend on the fonts of the machine they run on.
+/// egui's fonts and the marks face, with the bold families bound to them; reads no file. Tests
+/// lay out with these, so their results don't depend on the fonts of the machine they run on.
 pub fn bundled() -> FontDefinitions {
     definitions_from(Path::new(""), &[])
 }
