@@ -291,7 +291,7 @@ mod tests {
             let file = dir.path().join("instagram-session.bin");
             std::fs::write(&file, b"whatever").unwrap();
             let mut s = InstagramSession::new(file, Arc::new(entry.another()));
-            s.load();
+            assert!(s.load().is_err());
             assert!(!s.signed_in());
             assert!(entry.is_gone());
         }
@@ -306,12 +306,12 @@ mod tests {
             assert!(s.take(&[session_cookie()]).unwrap());
             // control: with the key in place a new instance reads the session
             let mut control = InstagramSession::new(file.clone(), Arc::new(entry.another()));
-            control.load();
+            control.load().unwrap();
             assert!(control.signed_in());
             // the key goes missing: the old file no longer opens, and nothing makes a new key
             entry.crypt.forget_key().unwrap();
             let mut again = InstagramSession::new(file.clone(), Arc::new(entry.another()));
-            again.load();
+            assert!(again.load().is_err());
             assert!(!again.signed_in());
             assert!(entry.is_gone());
             // a new sign-in makes a new key; sign-out destroys it with the file

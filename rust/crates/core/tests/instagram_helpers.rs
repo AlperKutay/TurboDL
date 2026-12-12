@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures_util::future::join3;
 use tokio_util::sync::CancellationToken;
-use turbodl_core::instagram::agent::chrome_agent;
+use turbodl_core::instagram::agent::{Agent, chrome_agent};
 use turbodl_core::instagram::files::instagram_extension;
 use turbodl_core::instagram::folders::{
     ItemPlace, account_folder, highlights_folder, instagram_folder, item_folder, tagged_folder,
@@ -545,4 +545,38 @@ fn never_fails_when_the_report_cant_be_written() {
         *told.lock().unwrap(),
         vec!["Could not write the Instagram report:".to_string()]
     );
+}
+
+/// The app's agent is the browser's, asked once when first needed (never at start: that would start a browser).
+#[tokio::test]
+async fn an_agent_is_resolved_once_when_first_needed_and_tried_again_after_a_failure() {
+    use futures_util::FutureExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let asked = Arc::new(AtomicUsize::new(0));
+    let agent = Agent::resolved_by(Arc::new({
+        let asked = asked.clone();
+        move || {
+            let n = asked.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    Err("no browser".to_string())
+                } else {
+                    Ok("Browser/9".to_string())
+                }
+            }
+            .boxed()
+        }
+    }));
+    assert_eq!(agent.known(), "");
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    // none to be had: none is sent, and the next use asks again
+    assert_eq!(agent.get().await, "");
+    assert_eq!(agent.get().await, "Browser/9");
+    assert_eq!(agent.clone().get().await, "Browser/9");
+    assert_eq!(agent.known(), "Browser/9");
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    let fixed: Agent = "TestAgent/1".into();
+    assert_eq!(fixed.known(), "TestAgent/1");
+    assert_eq!(fixed.get().await, "TestAgent/1");
+    assert_eq!(Agent::default().get().await, "");
 }

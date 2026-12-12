@@ -12,6 +12,7 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use super::agent::Agent;
 use super::backup::{BackupKind, BackupTarget, PageSource, SourceError};
 use super::backups::{BackupPlan, Backups, NOTHING_TO_CONTINUE, StartReason, StartResult};
 use super::collections::{CollectionsOptions, load_collections};
@@ -37,6 +38,12 @@ const OTHER_FEED: &str = "Another feed was asked for.";
 
 /// The kept session, shared by the services and the app. Its guard is never held across an await.
 pub type SharedSession = Arc<RwLock<InstagramSession>>;
+
+/// What every writer of the shared session holds for the whole of its write, keyring included: a sign-in for its
+/// `take` (the jar and its save), a sign-out from clearing the session through forgetting the key. Without it a
+/// sign-in landing during a sign-out would be sealed with the key being forgotten. Readers (`signed_in`, `cookies`)
+/// don't take it. Never held across an await (a std mutex, taken on the blocking threads).
+pub type SessionGate = Arc<Mutex<()>>;
 
 /// Whether TurboDL has a session, and the account's username when Instagram said it (TS `InstagramAccount`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,8 +127,10 @@ pub type SignOutHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
 pub struct SavedServiceDeps {
     pub session: SharedSession,
+    /// The session's writers' gate, shared with the app's sign-ins.
+    pub writer: SessionGate,
     /// The user agent Instagram gets.
-    pub agent: String,
+    pub agent: Agent,
     pub get: Box<dyn HttpGet>,
     pub collections: Arc<dyn CollectionsSource>,
     pub sign_out: SignOutHook,
@@ -149,6 +158,7 @@ struct State {
 
 struct Inner {
     session: SharedSession,
+    writer: SessionGate,
     collections: Arc<dyn CollectionsSource>,
     sign_out: SignOutHook,
     base_dir: Arc<dyn Fn() -> PathBuf + Send + Sync>,
@@ -175,6 +185,7 @@ impl SavedService {
             inner: Arc::new(Inner {
                 client: Arc::new(SavedClient::new(cookies, deps.agent, deps.get)),
                 session: deps.session,
+                writer: deps.writer,
                 collections: deps.collections,
                 sign_out: deps.sign_out,
                 base_dir: deps.base_dir,
@@ -227,13 +238,15 @@ impl SavedService {
     ///
     /// Unlike the TS, where a throwing `session.clear()` ends the sign-out there, every step runs here, and the
     /// session's own error (a file or key that couldn't be removed) is returned at the end. The session's lock is
-    /// held only while memory and its files are cleared, not while the system's store forgets the key.
+    /// held only while memory and its files are cleared, not while the system's store forgets the key; the writers'
+    /// gate ([`SessionGate`]) is held through both, so a sign-in waits until the key is forgotten.
     pub async fn sign_out(&self) -> io::Result<()> {
         let inner = &self.inner;
         inner.backups.stop().await;
-        let session = inner.session.clone();
-        // its files and the key in the system's store: not on a runtime thread
+        let (session, writer) = (inner.session.clone(), inner.writer.clone());
+        // its files and the key in the system's store: not on a runtime thread; no sign-in saves meanwhile
         let cleared = tokio::task::spawn_blocking(move || {
+            let _writer = writer.lock().unwrap_or_else(|e| e.into_inner());
             let key = session
                 .write()
                 .unwrap_or_else(|e| e.into_inner())

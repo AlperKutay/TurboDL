@@ -47,28 +47,30 @@ impl InstagramSession {
         }
     }
 
-    /// Reads what was kept; a missing or unreadable file is no session.
-    pub fn load(&mut self) {
+    /// Reads what was kept; no file (or no system store) is no session. A file that can't be read, decrypted or
+    /// parsed is no session either, and the error says why: a key lost for good and a keyring that failed for a
+    /// moment both end signed out, which the caller may log or show.
+    pub fn load(&mut self) -> io::Result<()> {
         self.jar = Vec::new();
         if !self.file.exists() || !self.crypt.available() {
-            return;
+            return Ok(());
         }
-        let Ok(sealed) = fs::read(&self.file) else {
-            return;
-        };
-        let Ok(plain) = self.crypt.decrypt(&sealed) else {
-            return;
-        };
-        let Ok(serde_json::Value::Array(rows)) =
-            serde_json::from_slice::<serde_json::Value>(&plain)
+        let sealed = fs::read(&self.file)?;
+        let plain = self.crypt.decrypt(&sealed)?;
+        let serde_json::Value::Array(rows) = serde_json::from_slice::<serde_json::Value>(&plain)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
         else {
-            return;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the kept session is not a list of cookies",
+            ));
         };
         // like the TS: rows that are not cookies (no string name and domain) are dropped, not fatal
         self.jar = rows
             .into_iter()
             .filter_map(|row| serde_json::from_value(row).ok())
             .collect();
+        Ok(())
     }
 
     pub fn cookies(&self) -> Vec<BrowserCookie> {
@@ -259,7 +261,7 @@ mod tests {
         let on_disk = fs::read(&file).unwrap();
         assert!(!String::from_utf8_lossy(&on_disk).contains("secret-session-value"));
         let mut again = InstagramSession::new(file, Arc::new(Xor(true)));
-        again.load();
+        again.load().unwrap();
         assert!(again.signed_in());
         assert_eq!(again.cookies()[0].value, "secret-session-value");
     }
@@ -285,7 +287,7 @@ mod tests {
     fn reads_a_broken_file_as_signed_out() {
         let (_d, file, mut s) = fixture(true);
         fs::write(&file, b"not ours").unwrap();
-        s.load();
+        assert_eq!(s.load().unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(!s.signed_in());
         assert!(s.cookies().is_empty());
     }
@@ -307,7 +309,8 @@ mod tests {
         let (_d, file, mut s) = fixture(true);
         s.take(&[session_cookie()]).unwrap();
         let mut lost = InstagramSession::new(file, Arc::new(Refuses));
-        lost.load();
+        // signed out, and why: a key that is gone for good and a keyring that failed for a moment read alike
+        assert_eq!(lost.load().unwrap_err().to_string(), "the key is gone");
         assert!(!lost.signed_in());
     }
 
@@ -325,7 +328,7 @@ mod tests {
             Xor(true).encrypt(rows.to_string().as_bytes()).unwrap(),
         )
         .unwrap();
-        s.load();
+        s.load().unwrap();
         assert_eq!(s.cookies().len(), 1);
         assert!(s.signed_in());
     }
@@ -335,7 +338,7 @@ mod tests {
         let (_d, file, mut s) = fixture(true);
         s.take(&[session_cookie()]).unwrap();
         let mut off = InstagramSession::new(file, Arc::new(Xor(false)));
-        off.load();
+        off.load().unwrap();
         assert!(!off.signed_in());
     }
 

@@ -1,8 +1,12 @@
-//! The browser's user agent without what marks it as an app (TS `agent.ts`).
+//! The browser's user agent without what marks it as an app (TS `agent.ts`), and the agent the app's Instagram
+//! requests and downloads present, known once the browser was asked.
 
-use std::sync::LazyLock;
+use std::fmt;
+use std::sync::{Arc, LazyLock};
 
+use futures_util::future::BoxFuture;
 use regex::Regex;
+use tokio::sync::OnceCell;
 
 use super::json::js_trim;
 
@@ -24,4 +28,78 @@ pub fn chrome_agent(agent: &str) -> String {
     let without = APP_TOKEN.replace_all(agent, "");
     let single = SPACES.replace_all(&without, " ");
     js_trim(&single).to_string()
+}
+
+/// Asks the browser for its user agent (it may have to start one); `Err` when it can't (no browser).
+pub type AgentResolver = Arc<dyn Fn() -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
+
+/// The user agent Instagram's REST calls and its CDN see (TS `InstagramDeps.agent`). The TS knows it at start (its
+/// own Chromium's); the app's is the installed browser's, which only a running browser tells, so it is asked when
+/// first needed ([`Agent::get`]) and kept. Clones share it.
+#[derive(Clone, Default)]
+pub struct Agent {
+    inner: Arc<AgentInner>,
+}
+
+#[derive(Default)]
+struct AgentInner {
+    known: OnceCell<String>,
+    resolver: Option<AgentResolver>,
+}
+
+impl Agent {
+    /// An agent known from the start (tests, the demo); an empty one sends none.
+    pub fn fixed(agent: impl Into<String>) -> Self {
+        Self {
+            inner: Arc::new(AgentInner {
+                known: OnceCell::new_with(Some(agent.into())),
+                resolver: None,
+            }),
+        }
+    }
+
+    /// An agent asked of `resolver` the first time it is needed.
+    pub fn resolved_by(resolver: AgentResolver) -> Self {
+        Self {
+            inner: Arc::new(AgentInner {
+                known: OnceCell::new(),
+                resolver: Some(resolver),
+            }),
+        }
+    }
+
+    /// The agent as far as it is known now: empty until it was asked for.
+    pub fn known(&self) -> String {
+        self.inner.known.get().cloned().unwrap_or_default()
+    }
+
+    /// The agent, asked for first if it isn't known yet (one ask at a time); empty when it can't be had now, which
+    /// the next call asks again.
+    pub async fn get(&self) -> String {
+        let Some(resolver) = &self.inner.resolver else {
+            return self.known();
+        };
+        match self.inner.known.get_or_try_init(|| resolver()).await {
+            Ok(agent) => agent.clone(),
+            Err(_) => String::new(),
+        }
+    }
+}
+
+impl From<&str> for Agent {
+    fn from(agent: &str) -> Self {
+        Self::fixed(agent)
+    }
+}
+
+impl From<String> for Agent {
+    fn from(agent: String) -> Self {
+        Self::fixed(agent)
+    }
+}
+
+impl fmt::Debug for Agent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Agent").field(&self.known()).finish()
+    }
 }

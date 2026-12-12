@@ -21,6 +21,7 @@ use super::job_record::{JobOutcome, JobRecord};
 use super::model::JobReason;
 use super::registry::panic_text;
 use crate::format::format_bytes;
+use crate::instagram::agent::Agent;
 use crate::instagram::backup::{BackupState, BackupView};
 use crate::instagram::backups::{BackupPlan, Backups, StartReason, StartResult};
 use crate::instagram::driver::{CANCELLED, NO_BROWSER};
@@ -72,7 +73,7 @@ pub struct InstagramJobDeps {
     pub manager: Arc<DownloadManager>,
     pub settings: Arc<dyn Fn() -> Settings + Send + Sync>,
     /// The user agent the CDN gets.
-    pub agent: String,
+    pub agent: Agent,
 }
 
 impl InstagramJobDeps {
@@ -601,7 +602,7 @@ async fn save_items(
         highlight: where_to.highlight,
         fallback: where_to.fallback,
         page_url: job.request().url.clone(),
-        agent: deps.agent.clone(),
+        agent: deps.agent.get().await,
     };
     let mut ids = Vec::new();
     for (index, item) in items.iter().enumerate() {

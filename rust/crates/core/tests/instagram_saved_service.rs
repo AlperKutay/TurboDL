@@ -27,7 +27,7 @@ use turbodl_core::instagram::saved::{SavedCollection, SavedSource};
 use turbodl_core::instagram::saved_client::{HttpAnswer, HttpGet};
 use turbodl_core::instagram::saved_service::{
     CollectionsResult, CollectionsSource, InstagramAccount, PageCollections, SavedPageResult,
-    SavedService, SavedServiceDeps, SharedSession,
+    SavedService, SavedServiceDeps, SessionGate, SharedSession,
 };
 use turbodl_core::instagram::session::{Crypt, InstagramSession};
 use turbodl_core::model::BrowserCookie;
@@ -254,6 +254,39 @@ impl Crypt for KeyStore {
     }
 }
 
+/// A system store that keeps the session on disk, saying what it did; forgetting the key waits until let go.
+struct Recording {
+    did: Mutex<Vec<&'static str>>,
+    entered: Mutex<std::sync::mpsc::Sender<()>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Recording {
+    fn did(&self) -> Vec<&'static str> {
+        self.did.lock().unwrap().clone()
+    }
+}
+
+impl Crypt for Recording {
+    fn available(&self) -> bool {
+        true
+    }
+    fn encrypt(&self, plain: &[u8]) -> io::Result<Vec<u8>> {
+        self.did.lock().unwrap().push("encrypt");
+        Ok(plain.to_vec())
+    }
+    fn decrypt(&self, sealed: &[u8]) -> io::Result<Vec<u8>> {
+        Ok(sealed.to_vec())
+    }
+    fn forget(&self) -> io::Result<()> {
+        self.did.lock().unwrap().push("forget");
+        let _ = self.entered.lock().unwrap().send(());
+        let _ = self.release.lock().unwrap().recv();
+        self.did.lock().unwrap().push("forgotten");
+        Ok(())
+    }
+}
+
 /// No system store: the session is kept in memory only.
 struct NoStore;
 
@@ -331,6 +364,8 @@ impl Default for Setup {
 struct Rig {
     service: SavedService,
     session: SharedSession,
+    /// What every writer of the session holds (a sign-in's save, a sign-out's clear).
+    gate: SessionGate,
     clock: Arc<Clock>,
     sent: Arc<Mutex<Vec<(String, u64)>>>,
     collections: Arc<FakeCollections>,
@@ -425,6 +460,7 @@ fn rig(o: Setup) -> Rig {
         user_data.join("instagram-session.bin"),
         o.crypt,
     )));
+    let gate = SessionGate::default();
     let sent: Arc<Mutex<Vec<(String, u64)>>> = Arc::default();
     let collections = Arc::new(FakeCollections {
         answer: Mutex::new(o.collections),
@@ -434,6 +470,7 @@ fn rig(o: Setup) -> Rig {
     let sign_outs = Arc::new(AtomicUsize::new(0));
     let service = SavedService::new(SavedServiceDeps {
         session: session.clone(),
+        writer: gate.clone(),
         agent: "TestAgent/1".into(),
         get: Box::new(FakeInstagram {
             posts: o.posts,
@@ -462,6 +499,7 @@ fn rig(o: Setup) -> Rig {
     Rig {
         service,
         session,
+        gate,
         clock,
         sent,
         collections,
@@ -657,6 +695,44 @@ async fn forgets_the_key_without_holding_the_session_and_after_forgetting_the_re
     go.send(()).unwrap();
     signing_out.await.unwrap().unwrap();
     assert_eq!(r.sign_outs.load(Ordering::SeqCst), 1);
+}
+
+/// A sign-in that lands while a sign-out forgets the key waits for it (it holds the writers' gate from clearing the
+/// session through forgetting the key): saved before, it would be sealed with the key being forgotten and lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_during_a_sign_out_waits_until_the_key_is_forgotten() {
+    let (entered, started) = std::sync::mpsc::channel();
+    let (go, release) = std::sync::mpsc::channel();
+    let store = Arc::new(Recording {
+        did: Mutex::default(),
+        entered: Mutex::new(entered),
+        release: Mutex::new(release),
+    });
+    let r = signed_in(Setup {
+        crypt: store.clone(),
+        ..Setup::default()
+    });
+    store.did.lock().unwrap().clear();
+    let signing_out = tokio::spawn({
+        let service = r.service.clone();
+        async move { service.sign_out().await }
+    });
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    // a sign-in now, as the app saves one: under the writers' gate
+    let signing_in = std::thread::spawn({
+        let (gate, session) = (r.gate.clone(), r.session.clone());
+        move || {
+            let _writer = gate.lock().unwrap();
+            session.write().unwrap().take(&session_jar("new")).unwrap()
+        }
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(store.did(), ["forget"]);
+    go.send(()).unwrap();
+    signing_out.await.unwrap().unwrap();
+    assert!(signing_in.join().unwrap());
+    assert_eq!(store.did(), ["forget", "forgotten", "encrypt"]);
+    assert!(r.session.read().unwrap().signed_in());
 }
 
 #[tokio::test]
@@ -1001,6 +1077,7 @@ async fn says_what_failed_for_a_feed_instagram_answered_with_an_error() {
     let r = signed_in(Setup::default());
     let service = SavedService::new(SavedServiceDeps {
         session: r.session.clone(),
+        writer: r.gate.clone(),
         agent: "TestAgent/1".into(),
         get: Box::new(Failing),
         collections: r.collections.clone(),

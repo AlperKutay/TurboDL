@@ -218,6 +218,7 @@ pub async fn jobs_rig(site: Site) -> JobsRig {
     let collections = Arc::new(FakeCollections(Mutex::new(Ok(Some(collections())))));
     let saved = SavedService::new(SavedServiceDeps {
         session: r.session.clone(),
+        writer: Default::default(),
         agent: AGENT.into(),
         get: Box::new(SharedGet(instagram.clone())),
         collections: collections.clone(),

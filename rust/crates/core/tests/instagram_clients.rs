@@ -339,6 +339,38 @@ async fn sends_exactly_the_web_clients_headers_with_the_unexpired_cookies() {
     assert_eq!(calls.lock().unwrap()[0].1, expected);
 }
 
+/// The agent the browser has, asked when the first request goes out, then kept.
+#[tokio::test]
+async fn sends_the_browsers_agent_asked_for_once() {
+    use futures_util::FutureExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use turbodl_core::instagram::agent::Agent;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let agent = Agent::resolved_by(Arc::new({
+        let asked = asked.clone();
+        move || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            async { Ok("Browser/9".to_string()) }.boxed()
+        }
+    }));
+    let (get, calls) = fake_get(200, LAST_PAGE);
+    let client = SavedClient::new(jar, agent, get);
+    for _ in 0..2 {
+        client
+            .page(&SavedSource::All, None, &no_stop())
+            .await
+            .unwrap();
+    }
+    let agents: Vec<String> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| c.1["User-Agent"].clone())
+        .collect();
+    assert_eq!(agents, ["Browser/9", "Browser/9"]);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn asks_nothing_without_a_live_session() {
     let (get, calls) = fake_get(200, LAST_PAGE);

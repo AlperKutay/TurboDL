@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio_util::sync::CancellationToken;
 
+use super::agent::Agent;
 use super::saved::{
     SavedError, SavedErrorKind, SavedPage, SavedSource, saved_page, saved_username,
 };
@@ -76,14 +77,14 @@ impl HttpGet for EngineGet {
 /// Instagram's saved feeds, asked the way its web site asks them, with the kept session.
 pub struct SavedClient {
     cookies: Box<dyn Fn() -> Vec<BrowserCookie> + Send + Sync>,
-    agent: String,
+    agent: Agent,
     get: Box<dyn HttpGet>,
 }
 
 impl SavedClient {
     pub fn new(
         cookies: impl Fn() -> Vec<BrowserCookie> + Send + Sync + 'static,
-        agent: impl Into<String>,
+        agent: impl Into<Agent>,
         get: Box<dyn HttpGet>,
     ) -> Self {
         Self {
@@ -113,7 +114,7 @@ impl SavedClient {
         }
         let answer = self
             .get
-            .get(&format!("{SITE}{path}"), &self.headers()?, cancel)
+            .get(&format!("{SITE}{path}"), &self.headers().await?, cancel)
             .await?;
         Ok(saved_page(&answer.body, answer.status)?)
     }
@@ -124,15 +125,15 @@ impl SavedClient {
             .get
             .get(
                 &format!("{SITE}/api/v1/accounts/edit/web_form_data/"),
-                &self.headers()?,
+                &self.headers().await?,
                 cancel,
             )
             .await?;
         Ok(saved_username(&answer.body, answer.status)?)
     }
 
-    /// Fails with `signedOut` before anything is sent when no session is alive.
-    fn headers(&self) -> Result<Headers, SavedError> {
+    /// Fails with `signedOut` before anything is sent when no session is alive (and before the agent is asked for).
+    async fn headers(&self) -> Result<Headers, SavedError> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64());
@@ -156,13 +157,14 @@ impl SavedClient {
             .map(|c| format!("{}={}", c.name, c.value))
             .collect::<Vec<_>>()
             .join("; ");
+        let agent = self.agent.get().await;
         Ok(Headers::from([
             ("Cookie".to_string(), cookie),
             ("X-IG-App-ID".to_string(), APP_ID.to_string()),
             ("X-CSRFToken".to_string(), csrf),
             ("X-Requested-With".to_string(), "XMLHttpRequest".to_string()),
             ("Referer".to_string(), format!("{SITE}/")),
-            ("User-Agent".to_string(), self.agent.clone()),
+            ("User-Agent".to_string(), agent),
         ]))
     }
 }
