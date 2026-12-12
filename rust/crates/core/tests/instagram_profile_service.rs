@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use turbodl_core::instagram::backup::{BackupKind, BackupState, BackupView, SourceError};
@@ -496,8 +497,23 @@ async fn paces_the_tagged_page_after_the_profiles_and_continues_a_tagged_backup(
     gate.send(true).unwrap();
     assert_eq!(rig.backup_ends().await.state, BackupState::Finished);
     assert_eq!(rig.fake.log().tagged_opened.len(), 2);
-    // the account's pace: the tagged page's first page came a slot after the profile's page
-    assert!(rig.clock.waits.lock().unwrap().contains(&1500));
+}
+
+#[tokio::test]
+async fn opens_the_tagged_page_in_the_accounts_pace_after_the_profiles() {
+    let rig = signed_in(with_tagged(Ok(vec![vec![photo_post("t1")]])));
+    // a request a moment ago (a grid's page, say) took the account's slot: the next is 1.5 s later
+    rig.pacer.pace(None).await;
+    assert!(
+        rig.service
+            .start_tagged_backup("sample.user", KINDS)
+            .await
+            .is_ok()
+    );
+    // the profile's page, signed in, is no paced request of its own; the tagged page waits for the next slot
+    assert_eq!(rig.fake.opened_at(), [0]);
+    assert_eq!(rig.fake.log().tagged_opened_at, [1500]);
+    rig.backup_ends().await;
 }
 
 // --- Instagram highlights ---
@@ -1868,13 +1884,126 @@ async fn estimates_a_backup_from_at_most_500_posts_of_the_grid() {
     assert_eq!(rig.service.plan("sample.user").count, None);
     rig.service.load("sample.user").await;
     rig.service.page("sample.user", None).await;
-    // the same posts again count once
-    rig.service.page("sample.user", None).await;
     let plan = rig.service.plan("Sample.User");
     assert_eq!(plan.count, Some(2000));
     assert_eq!(plan.bytes, Some(2000.0 * 600_000.0));
     assert!(plan.large);
     assert!(!plan.resumes);
+}
+
+#[tokio::test]
+async fn estimates_from_each_post_once_however_often_the_grid_showed_it() {
+    // a photo and a video, then the photo again on the next page: the estimate is the mean of the two
+    let spec = ProfileSpec::new(
+        InstagramProfile {
+            post_count: Some(10),
+            ..person(SAMPLE_ID, "sample.user")
+        },
+        vec![
+            vec![photo_post("p1"), video_post("v1")],
+            vec![photo_post("p1")],
+        ],
+    );
+    let rig = signed_in(profiles(vec![spec]));
+    rig.service.load("sample.user").await;
+    rig.service.page("sample.user", None).await;
+    rig.service.page("sample.user", Some("1")).await;
+    rig.service.page("sample.user", None).await;
+    assert_eq!(
+        rig.service.plan("sample.user").bytes,
+        Some(10.0 * (600_000.0 + 8_000_000.0) / 2.0)
+    );
+}
+
+/// A first backup whose item is still being written once it is stopped (its fetch ends only when the returned gate
+/// opens), so a next start waits inside `Backups::start` for it to settle.
+async fn stopped_but_unsettled(
+    rig: &Rig,
+    start: BoxFuture<'static, StartResult>,
+) -> tokio::sync::watch::Sender<bool> {
+    let gate = rig.cdn.hold_stubbornly();
+    assert!(start.await.is_ok());
+    for _ in 0..400 {
+        if !rig.cdn.fetched().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!rig.cdn.fetched().is_empty());
+    // stopped, not settled: its fetch goes on until the gate opens
+    drop(rig.backups.stop());
+    gate
+}
+
+/// Runs `start` until it waits inside `Backups::start` (once `ready` holds), then drops it.
+async fn drop_waiting_start(
+    rig: &Rig,
+    start: BoxFuture<'static, StartResult>,
+    ready: impl Fn(&Rig) -> bool,
+) {
+    let starting = tokio::spawn(start);
+    for _ in 0..400 {
+        if ready(rig) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(ready(rig));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !starting.is_finished(),
+        "the start didn't wait for the stopped backup"
+    );
+    starting.abort();
+    assert!(starting.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn closes_the_page_of_a_posts_backup_start_dropped_while_the_last_backup_settles() {
+    let rig = signed_out_backup();
+    let gate = stopped_but_unsettled(&rig, rig.service.start_backup("sample.user", KINDS)).await;
+    drop_waiting_start(
+        &rig,
+        rig.service.start_backup("sample.user", KINDS),
+        |rig| rig.fake.opened().len() == 2,
+    )
+    .await;
+    // the first backup's page went as its end was seen; the second's with its dropped start
+    assert_eq!(rig.closed().await, ["sample.user", "sample.user"]);
+    gate.send(true).unwrap();
+}
+
+#[tokio::test]
+async fn closes_the_page_of_a_highlights_backup_start_dropped_while_the_last_backup_settles() {
+    let rig = posts_and_two_trays();
+    let gate = stopped_but_unsettled(&rig, rig.service.start_backup("sample.user", KINDS)).await;
+    // the tray has another page: the start keeps its page for it
+    drop_waiting_start(
+        &rig,
+        rig.service.start_highlights_backup("sample.user", KINDS),
+        |rig| rig.fake.opened().len() == 2,
+    )
+    .await;
+    assert_eq!(rig.closed().await, ["sample.user", "sample.user"]);
+    gate.send(true).unwrap();
+}
+
+#[tokio::test]
+async fn closes_the_tagged_page_of_a_tagged_backup_start_dropped_while_the_last_backup_settles() {
+    let rig = signed_in(with_tagged(Ok(vec![vec![photo_post("t1")]])));
+    let gate = stopped_but_unsettled(&rig, rig.service.start_backup("sample.user", KINDS)).await;
+    drop_waiting_start(
+        &rig,
+        rig.service.start_tagged_backup("sample.user", KINDS),
+        |rig| {
+            let log = rig.fake.log();
+            log.asked.iter().any(|a| a.0 == "sample.user/tagged")
+        },
+    )
+    .await;
+    rig.service.pages_closed().await;
+    assert_eq!(rig.fake.log().tagged_closed, ["sample.user"]);
+    gate.send(true).unwrap();
 }
 
 #[tokio::test]

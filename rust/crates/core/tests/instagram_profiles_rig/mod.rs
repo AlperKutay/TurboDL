@@ -129,6 +129,8 @@ pub struct Log {
     /// the clock's time at each further page of a tray
     pub tray_asked: Vec<u64>,
     pub tagged_opened: Vec<String>,
+    /// the clock's time at each tagged page opened
+    pub tagged_opened_at: Vec<u64>,
     pub tagged_closed: Vec<String>,
 }
 
@@ -307,7 +309,11 @@ impl ProfilePages for Fake {
     }
 
     fn open_tagged(&self, username: &str, _cookies: Vec<BrowserCookie>) -> Arc<dyn TaggedSource> {
-        self.0.log().tagged_opened.push(username.to_string());
+        {
+            let mut log = self.0.log();
+            log.tagged_opened.push(username.to_string());
+            log.tagged_opened_at.push(self.0.now());
+        }
         Arc::new(FakeTagged {
             shared: self.0.clone(),
             username: username.to_string(),
@@ -564,6 +570,8 @@ impl TaggedSource for FakeTagged {
 pub struct FakeCdn {
     pub fetched: Mutex<Vec<String>>,
     gate: Mutex<Option<watch::Receiver<bool>>>,
+    /// a held fetch ends only when the gate opens, its backup stopped or not (an item still being written)
+    stubborn: AtomicBool,
 }
 
 impl FakeCdn {
@@ -572,6 +580,12 @@ impl FakeCdn {
         let (open, gate) = watch::channel(false);
         *self.gate.lock().unwrap() = Some(gate);
         open
+    }
+
+    /// As `hold`, and a stopped backup's fetch still waits for the gate: the backup doesn't settle until then.
+    pub fn hold_stubbornly(&self) -> watch::Sender<bool> {
+        self.stubborn.store(true, Ordering::SeqCst);
+        self.hold()
     }
 
     pub fn fetched(&self) -> Vec<String> {
@@ -592,6 +606,10 @@ impl MediaFetch for FakeCdn {
         self.fetched.lock().unwrap().push(url.to_string());
         let gate = self.gate.lock().unwrap().clone();
         if let Some(mut gate) = gate {
+            if self.stubborn.load(Ordering::SeqCst) {
+                let _ = gate.wait_for(|open| *open).await;
+                return Err("Cancelled.".into());
+            }
             tokio::select! {
                 _ = gate.wait_for(|open| *open) => {}
                 () = cancel.cancelled() => return Err("Cancelled.".into()),
