@@ -153,6 +153,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config cmake libxkbcommon-dev libwayland-dev
+      # A fresh runner's first Chrome start builds its caches and can take longer than the app's 10 s start limit:
+      # start it once so the real-browser tests don't time out on it.
+      - name: Warm up Chrome
+        if: runner.os == 'Linux'
+        run: timeout 120 google-chrome --headless=new --no-sandbox --disable-gpu --dump-dom about:blank > /dev/null || true
       - name: Test
         timeout-minutes: 25
         run: cargo test --release
