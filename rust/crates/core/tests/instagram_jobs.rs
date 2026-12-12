@@ -1,7 +1,6 @@
-//! Instagram's jobs (TS `test/jobs/instagram-job.test.ts`): every case but the two read-slot ones ("spaces the pages
-//! jobs read 3–6 s apart", "loads the pages jobs read one at a time, each 3–6 s after the last one ended"), which are
-//! ported at the lane's level in `instagram_lane.rs` (Task 8a); plus "no browser" on each of a job's paths, the plan
-//! warning's words, and what Rust checks at compile time.
+//! Instagram's jobs (TS `test/jobs/instagram-job.test.ts`), every case, the two read-slot ones too (also ported at the
+//! lane's level in `instagram_lane.rs`, Task 8a: these check that a job's page reads go through that slot); plus "no
+//! browser" on each of a job's paths, the plan warning's words, and what Rust checks at compile time.
 //!
 //! The TS cases run through the app's controller; here the rigs wire the same pieces: pages that answer what they are
 //! told, a clock that moves only when it waits, the real pacer, read slot, backup slot, services and download manager
@@ -373,6 +372,54 @@ async fn ends_rate_limited_and_holds_the_account_when_a_link_read_without_a_sess
         )
     );
     assert_eq!(r.r.fake.read(), ["17900000000000009"]);
+}
+
+/// Three post links' jobs, created back to back, run to their ends.
+async fn three_links(r: &JobsRig) {
+    for (code, id) in [("C1", "a"), ("C2", "b"), ("C3", "c")] {
+        r.r.fake.show(code, items(vec![r.item(id, "someone")]));
+    }
+    let ids: Vec<String> = ["C1", "C2", "C3"]
+        .iter()
+        .map(|code| {
+            r.jobs
+                .create(JobRequest::url(format!(
+                    "https://www.instagram.com/p/{code}/"
+                )))
+                .id
+        })
+        .collect();
+    for id in &ids {
+        assert_eq!(r.ended(id).await.state, JobState::Done);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spaces_the_pages_jobs_read_3_to_6_s_apart() {
+    let r = jobs_rig(signed_out_site()).await;
+    three_links(&r).await;
+    let reads = r.reads.times();
+    assert_eq!(reads.len(), 3);
+    for k in [1, 2] {
+        let gap = reads[k].0 - reads[k - 1].0;
+        assert!((3000..=6000).contains(&gap), "{reads:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loads_the_pages_jobs_read_one_at_a_time_each_3_to_6_s_after_the_last_one_ended() {
+    let r = jobs_rig(signed_out_site()).await;
+    // each page takes 7 s to load (under the finder's 12 s), longer than any gap: gaps counted from a read's start
+    // fail
+    r.reads.takes.store(7000, Ordering::SeqCst);
+    three_links(&r).await;
+    let reads = r.reads.times();
+    assert_eq!(reads.len(), 3);
+    assert_eq!(r.reads.most.load(Ordering::SeqCst), 1);
+    for k in [1, 2] {
+        let gap = reads[k].0 - reads[k - 1].1;
+        assert!((3000..=6000).contains(&gap), "{reads:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

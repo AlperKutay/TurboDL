@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ use turbodl_core::engine::http::{EngineError, Headers, HttpClient};
 use turbodl_core::engine::task::{HttpDownloadTask, HttpTaskOptions, TaskHandle};
 use turbodl_core::instagram::links::parse_instagram_link;
 use turbodl_core::instagram::media::{InstagramItem, InstagramMediaKind};
+use turbodl_core::instagram::pacer::PaceClock;
 use turbodl_core::instagram::profile_pages::ProfilePages;
 use turbodl_core::instagram::saved::SavedCollection;
 use turbodl_core::instagram::saved_client::{HttpAnswer, HttpGet};
@@ -129,6 +130,38 @@ pub struct JobsRig {
     pub collections: Arc<FakeCollections>,
     pub manager: Arc<DownloadManager>,
     pub server: TestServer,
+    /// every link page a job loaded, timed
+    pub reads: Arc<Reads>,
+}
+
+/// The link pages jobs load, on the rig's clock: when each started and ended, and the most loading at once.
+#[derive(Default)]
+pub struct Reads {
+    /// ms each load takes
+    pub takes: AtomicU64,
+    times: Mutex<Vec<(u64, u64)>>,
+    loading: AtomicUsize,
+    pub most: AtomicUsize,
+}
+
+impl Reads {
+    fn start(&self, now: u64) -> usize {
+        let loading = self.loading.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(loading, Ordering::SeqCst);
+        let mut times = self.times.lock().unwrap();
+        times.push((now, now));
+        times.len() - 1
+    }
+
+    fn end(&self, at: usize, now: u64) {
+        self.loading.fetch_sub(1, Ordering::SeqCst);
+        self.times.lock().unwrap()[at].1 = now;
+    }
+
+    /// (start, end) of each load, in the order they started.
+    pub fn times(&self) -> Vec<(u64, u64)> {
+        self.times.lock().unwrap().clone()
+    }
 }
 
 /// The jobs over `site`, signed out; a local server serves `/ig/a.jpg`, `b` and `c` (300 bytes each).
@@ -199,12 +232,28 @@ pub async fn jobs_rig(site: Site) -> JobsRig {
     });
     let fake: Fake = r.fake.clone();
     let session = r.session.clone();
+    let reads = Arc::new(Reads::default());
     let deps = InstagramJobDeps {
         session: r.session.clone(),
-        find: Arc::new(move |link, cancel| {
-            let fake = fake.clone();
-            let cookies = session.read().unwrap().cookies();
-            async move { fake.find(&link, cookies, Some(&cancel)).await }.boxed()
+        find: Arc::new({
+            let (reads, clock) = (reads.clone(), r.clock.clone());
+            move |link, cancel| {
+                let (fake, reads, clock) = (fake.clone(), reads.clone(), clock.clone());
+                let cookies = session.read().unwrap().cookies();
+                async move {
+                    // each page's load, timed on the rig's clock: another could start meanwhile, were the reads
+                    // not one at a time
+                    let at = reads.start(clock.now());
+                    tokio::task::yield_now().await;
+                    let takes = reads.takes.load(Ordering::SeqCst);
+                    if takes > 0 {
+                        clock.wait(takes, None).await;
+                    }
+                    reads.end(at, clock.now());
+                    fake.find(&link, cookies, Some(&cancel)).await
+                }
+                .boxed()
+            }
         }),
         profiles: r.service.clone(),
         saved: saved.clone(),
@@ -237,6 +286,7 @@ pub async fn jobs_rig(site: Site) -> JobsRig {
         collections,
         manager,
         server,
+        reads,
     }
 }
 
