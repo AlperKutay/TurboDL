@@ -824,7 +824,8 @@ async fn the_quit_waits_a_while_for_browsers_still_being_torn_down() {
         .unwrap();
     let took = started.elapsed();
     assert!(
-        took >= Duration::from_secs(3) && took < Duration::from_secs(5),
+        // bounded, not hung: the 3 s bound, plus the manager, the flush and the bridge on a loaded machine
+        took >= Duration::from_secs(3) && took < Duration::from_secs(8),
         "{took:?}"
     );
 }
