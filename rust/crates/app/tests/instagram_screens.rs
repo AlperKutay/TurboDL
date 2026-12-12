@@ -19,7 +19,8 @@ use tokio_util::sync::CancellationToken;
 use turbodl_app::core::{AppCore, AppPaths, CoreEvent, Events, NoOpener, StartOptions};
 use turbodl_app::instagram::demo::DemoPlatform;
 use turbodl_app::instagram::platform::InstagramPlatform;
-use turbodl_app::instagram::view::InstagramFindResult;
+use turbodl_app::instagram::view::{InstagramFindResult, ProfileListText};
+use turbodl_app::notify::{Notifier, follow_completions};
 use turbodl_core::engine::http::Headers;
 use turbodl_core::instagram::agent::Agent;
 use turbodl_core::instagram::backup::{BackupState, BackupView, MediaFetch, SourceError};
@@ -31,6 +32,10 @@ use turbodl_core::instagram::options::{DEFAULT_SAVE_OPTIONS, ProfileSaveOptions}
 use turbodl_core::instagram::pacer::PaceClock;
 use turbodl_core::instagram::pacer::SLOW_DOWN;
 use turbodl_core::instagram::profile::{Highlight, InstagramProfile};
+use turbodl_core::instagram::profile_list::{
+    InvalidLine, ListRowState, ListState, ListWait, ParsedProfileList, ProfileListRow,
+    ProfileListView,
+};
 use turbodl_core::instagram::profile_pages::{ProfilePages, ProfileSource};
 use turbodl_core::instagram::profile_service::{HighlightResult, ProfileResult};
 use turbodl_core::instagram::saved::{SavedPage, SavedSource};
@@ -41,6 +46,8 @@ use turbodl_core::instagram::saved_service::{
 use turbodl_core::instagram::session::Crypt;
 use turbodl_core::instagram::tagged_feed::TaggedSource;
 use turbodl_core::instagram::texts::profile_showed_nothing;
+use turbodl_core::jobs::model::{JobReason, JobState};
+use turbodl_core::jobs::profile_lists::ListStart;
 use turbodl_core::jobs::screen_job::{ScreenBackupState, ScreenBackupView};
 use turbodl_core::manager::Mode;
 use turbodl_core::model::BrowserCookie;
@@ -1153,4 +1160,634 @@ async fn says_on_every_path_that_no_browser_could_be_opened() {
     };
     assert_eq!(error, NO_BROWSER);
     app.quit().await;
+}
+
+// --- profile lists ---
+
+const WAIT_PROBLEM: &str = "Waits are whole minutes from 0 to 1440, the most at least the least.";
+const NO_PART: &str = "Pick at least one of posts, highlights and tagged posts.";
+/// Nothing of a profile ticked (TS `NOTHING`).
+const NOTHING: ProfileSaveOptions = ProfileSaveOptions {
+    posts: false,
+    highlights: false,
+    tagged: false,
+    ..DEFAULT_SAVE_OPTIONS
+};
+
+/// A list of `usernames` as the dialog sends it (TS `list`): posts only, no wait.
+fn list(usernames: &[&str]) -> ListStart {
+    ListStart {
+        name: "friends.txt".into(),
+        usernames: usernames.iter().map(|u| u.to_string()).collect(),
+        options: POSTS_ONLY,
+        wait: ListWait { min: 0, max: 0 },
+    }
+}
+
+/// The settings' save options as a profile's (the same fields).
+fn remembered(settings: &turbodl_core::settings::Settings) -> ProfileSaveOptions {
+    let s = settings.instagram_save;
+    ProfileSaveOptions {
+        posts: s.posts,
+        highlights: s.highlights,
+        tagged: s.tagged,
+        photos: s.photos,
+        videos: s.videos,
+    }
+}
+
+fn list_file(app: &App) -> PathBuf {
+    app.data_dir().join("instagram-profile-list.json")
+}
+
+impl App {
+    /// The list once it no longer goes on by itself.
+    async fn list_ends(&self) -> ProfileListView {
+        for _ in 0..1000 {
+            let list = self.core.snapshot().profile_list;
+            if let Some(list) = list.filter(|l| {
+                !matches!(
+                    l.state,
+                    ListState::Running | ListState::Waiting | ListState::SlowedDown
+                )
+            }) {
+                return list;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the list goes on: {:?}", self.core.snapshot().profile_list);
+    }
+
+    /// The lists told so far, and the notices.
+    fn list_told(&mut self) -> (Vec<Option<ProfileListView>>, Vec<String>) {
+        let (mut lists, mut notices) = (Vec::new(), Vec::new());
+        for event in self.drain() {
+            match event {
+                CoreEvent::ProfileList(list) => lists.push(list.map(|l| *l)),
+                CoreEvent::ListNotice(text) => notices.push(text),
+                _ => {}
+            }
+        }
+        (lists, notices)
+    }
+
+    /// The Instagram jobs, newest first: their addresses and states.
+    fn jobs(&self) -> Vec<(String, JobState)> {
+        self.core
+            .instagram_jobs()
+            .into_iter()
+            .map(|j| (j.url, j.state))
+            .collect()
+    }
+}
+
+/// Notifications shown, as the system would show them.
+#[derive(Default)]
+struct Shown(Mutex<Vec<(String, String)>>);
+
+impl Notifier for Shown {
+    fn notify(&self, title: &str, body: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((title.to_string(), body.to_string()));
+    }
+}
+
+fn row(
+    username: &str,
+    state: ListRowState,
+    files: Option<u64>,
+    fetched: Option<u64>,
+) -> ProfileListRow {
+    ProfileListRow {
+        username: username.into(),
+        state,
+        note: None,
+        files,
+        fetched,
+    }
+}
+
+/// TS "runs a list of two profiles through profile jobs and finishes", through the app: every change told, the
+/// notice shown whatever `notifyOnComplete` says, its wait and options remembered for the next list, and files
+/// already in place counted as saved, not fetched.
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_a_list_of_two_profiles_through_profile_jobs_and_finishes() {
+    let mut app = start(Studio::new(false)).await;
+    app.core
+        .update_settings(json!({ "notifyOnComplete": false }))
+        .await;
+    let shown = Arc::new(Shown::default());
+    let follower = follow_completions(app.core.clone(), shown.clone());
+    app.drain();
+    // the names as Instagram's addresses have them
+    assert_eq!(
+        app.core
+            .start_profile_list(list(&["Demo.Person", "@demo.plain"]))
+            .await,
+        Ok(())
+    );
+    let view = app.list_ends().await;
+    assert_eq!(
+        view,
+        ProfileListView {
+            name: "friends.txt".into(),
+            rows: vec![
+                // files: what the Profiles list says each one's backups saved; fetched: this run's new files
+                row("demo.person", ListRowState::Done, Some(6), Some(6)),
+                row("demo.plain", ListRowState::Done, Some(3), Some(3)),
+            ],
+            index: 2,
+            state: ListState::Finished,
+            next_at: None,
+            message: None,
+            options: POSTS_ONLY,
+            wait: ListWait { min: 0, max: 0 },
+            progress: None,
+        }
+    );
+    assert_eq!(
+        files_in(&app.dl().join("Instagram").join("demo.plain")),
+        ["p1.png", "p2.mp4", "p3.png"]
+    );
+    // ordinary profile jobs, one per profile, none of them the screen's
+    assert_eq!(
+        app.jobs(),
+        [
+            (
+                "https://www.instagram.com/demo.plain/".to_string(),
+                JobState::Done
+            ),
+            (
+                "https://www.instagram.com/demo.person/".to_string(),
+                JobState::Done
+            ),
+        ]
+    );
+    let snapshot = app.core.snapshot();
+    assert_eq!(snapshot.screen_backup, None);
+    assert_eq!(snapshot.profile_list.as_ref(), Some(&view));
+    // its wait and options are what the next list starts with
+    assert_eq!(snapshot.settings.list_wait.min, 0);
+    assert_eq!(snapshot.settings.list_wait.max, 0);
+    assert_eq!(remembered(&snapshot.settings), POSTS_ONLY);
+    let events = app.drain();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, CoreEvent::Settings(s) if s.list_wait.max == 0))
+    );
+    // every change told
+    let lists: Vec<Option<ProfileListView>> = events
+        .iter()
+        .filter_map(|e| match e {
+            CoreEvent::ProfileList(list) => Some(list.as_deref().cloned()),
+            _ => None,
+        })
+        .collect();
+    let first = lists[0].as_ref().unwrap();
+    assert_eq!(
+        (first.name.as_str(), first.state, first.index),
+        ("friends.txt", ListState::Running, 0)
+    );
+    let row_states: Vec<String> = lists
+        .iter()
+        .map(|l| {
+            let rows = l.as_ref().unwrap().rows.iter();
+            rows.map(|r| format!("{:?}", r.state))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    assert!(
+        row_states.contains(&"Running Waiting".to_string()),
+        "{row_states:?}"
+    );
+    assert!(
+        row_states.contains(&"Done Running".to_string()),
+        "{row_states:?}"
+    );
+    assert_eq!(lists.last(), Some(&Some(view)));
+    let notices: Vec<&CoreEvent> = events
+        .iter()
+        .filter(|e| matches!(e, CoreEvent::ListNotice(_)))
+        .collect();
+    assert_eq!(
+        notices,
+        [&CoreEvent::ListNotice(
+            "Profile list finished: 2 backed up, 0 skipped.".into()
+        )]
+    );
+    for _ in 0..500 {
+        if !shown.0.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        *shown.0.lock().unwrap(),
+        [(
+            "Profile list finished".to_string(),
+            "2 backed up, 0 skipped.".to_string()
+        )]
+    );
+    follower.abort();
+
+    // files already in place count as saved, not as fetched: its ledger forgotten, its files kept
+    app.core
+        .remove_instagram_profile("5100000000000000007")
+        .await
+        .unwrap();
+    assert_eq!(app.core.close_profile_list().await, Ok(()));
+    assert_eq!(
+        app.core.start_profile_list(list(&["demo.person"])).await,
+        Ok(())
+    );
+    let again = app.list_ends().await;
+    assert_eq!(
+        (again.state, again.rows),
+        (
+            ListState::Finished,
+            vec![row("demo.person", ListRowState::Done, Some(6), Some(0))]
+        )
+    );
+    app.quit().await;
+}
+
+/// TS "stops the list when its running backup is stopped from the screen": the screen's Stop through the app
+/// stops the list's backup, so the list stops; Continue goes on from that profile.
+#[tokio::test(flavor = "multi_thread")]
+async fn stops_the_list_when_its_running_backup_is_stopped_from_the_screen() {
+    let mut app = start(Studio::new(false).held()).await;
+    assert_eq!(
+        app.core
+            .start_profile_list(list(&["demo.person", "demo.plain"]))
+            .await,
+        Ok(())
+    );
+    for _ in 0..500 {
+        if app
+            .core
+            .snapshot()
+            .instagram_backup
+            .is_some_and(|b| b.state == BackupState::Running)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let running = app.core.snapshot().instagram_backup.unwrap();
+    assert_eq!(
+        (running.name.as_str(), running.state),
+        ("demo.person", BackupState::Running)
+    );
+    app.core.stop_backup().await;
+    let stopped = app.list_ends().await;
+    assert_eq!((stopped.state, stopped.index), (ListState::Stopped, 0));
+    assert_eq!(
+        stopped.rows,
+        [
+            row("demo.person", ListRowState::Waiting, None, None),
+            row("demo.plain", ListRowState::Waiting, None, None)
+        ]
+    );
+    let jobs = app.core.instagram_jobs();
+    assert_eq!(
+        jobs.iter().map(|j| (j.state, j.reason)).collect::<Vec<_>>(),
+        [(JobState::Cancelled, Some(JobReason::Stopped))]
+    );
+    assert!(app.list_told().1.is_empty());
+    // Continue goes on from that profile
+    app.studio.cdn.let_go();
+    assert_eq!(app.core.continue_profile_list().await, Ok(()));
+    let finished = app.list_ends().await;
+    assert_eq!(
+        (finished.state, finished.rows),
+        (
+            ListState::Finished,
+            vec![
+                row("demo.person", ListRowState::Done, Some(6), Some(6)),
+                row("demo.plain", ListRowState::Done, Some(3), Some(3))
+            ]
+        )
+    );
+    assert_eq!(app.core.instagram_jobs().len(), 3);
+    app.quit().await;
+}
+
+/// TS "reads a list's .txt, and says why it can't".
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_a_lists_txt_and_says_why_it_cant() {
+    let app = start(Studio::new(false)).await;
+    let root = app.root.path();
+    let file = root.join("friends.txt");
+    std::fs::write(
+        &file,
+        "\u{feff}sample.user\r\n@Other.User\r\nnot a name!\r\n",
+    )
+    .unwrap();
+    assert_eq!(
+        app.core.read_profile_list(&file).await,
+        Ok(ProfileListText {
+            name: "friends.txt".into(),
+            list: ParsedProfileList {
+                usernames: vec!["sample.user".into(), "other.user".into()],
+                invalid: vec![InvalidLine {
+                    line: 3,
+                    text: "not a name!".into()
+                }],
+                too_many: false,
+            },
+        })
+    );
+    // .txt in any case
+    let upper = root.join("FRIENDS.TXT");
+    std::fs::write(&upper, "sample.user\n").unwrap();
+    assert_eq!(
+        app.core.read_profile_list(&upper).await,
+        Ok(ProfileListText {
+            name: "FRIENDS.TXT".into(),
+            list: ParsedProfileList {
+                usernames: vec!["sample.user".into()],
+                invalid: Vec::new(),
+                too_many: false,
+            },
+        })
+    );
+    let unreadable = Err("TurboDL couldn't read this file.".to_string());
+    assert_eq!(
+        app.core.read_profile_list(&root.join("missing.txt")).await,
+        unreadable
+    );
+    // a folder named like a list isn't read
+    std::fs::create_dir(root.join("folder.txt")).unwrap();
+    assert_eq!(
+        app.core.read_profile_list(&root.join("folder.txt")).await,
+        unreadable
+    );
+    // nothing but a .txt is read, whatever it holds
+    let not_text = Err("A list of profiles is a .txt file.".to_string());
+    let csv = root.join("friends.csv");
+    std::fs::write(&csv, "sample.user\n").unwrap();
+    assert_eq!(app.core.read_profile_list(&csv).await, not_text);
+    assert_eq!(app.core.read_profile_list(root).await, not_text);
+    assert_eq!(app.core.read_profile_list(Path::new("")).await, not_text);
+    let large = root.join("large.txt");
+    std::fs::write(&large, "sample.user\n".repeat(100_000)).unwrap();
+    assert_eq!(
+        app.core.read_profile_list(&large).await,
+        Err("This file is too large for a list of profiles (over 1 MB).".to_string())
+    );
+    app.quit().await;
+}
+
+/// TS "refuses a list with a bad wait or nothing to save": nothing of a refused list runs, is told, kept or
+/// remembered. (Its `{ min: 1.5 }` case can't be sent here: a wait is whole minutes by its type.)
+#[tokio::test(flavor = "multi_thread")]
+async fn refuses_a_list_with_a_bad_wait_or_nothing_to_save() {
+    let mut app = start(Studio::new(true)).await;
+    app.drain();
+    let with = |options: ProfileSaveOptions| ListStart {
+        options,
+        ..list(&["demo.plain"])
+    };
+    let refused = [
+        (
+            ListStart {
+                wait: ListWait { min: 5, max: 2 },
+                ..list(&["demo.plain"])
+            },
+            WAIT_PROBLEM,
+        ),
+        (with(NOTHING), NO_PART),
+        // signed out, tagged posts can't be saved: ticked alone, there is nothing to save
+        (
+            with(ProfileSaveOptions {
+                tagged: true,
+                ..NOTHING
+            }),
+            NO_PART,
+        ),
+        (
+            with(ProfileSaveOptions {
+                photos: false,
+                videos: false,
+                ..POSTS_ONLY
+            }),
+            "Pick photos, videos or both.",
+        ),
+        (list(&[]), "The list has no profiles."),
+        (
+            list(&["demo.plain", "not a name"]),
+            "\"not a name\" isn't a profile.",
+        ),
+    ];
+    for (start, error) in refused {
+        assert_eq!(
+            app.core.start_profile_list(start).await,
+            Err(error.to_string())
+        );
+    }
+    let many: Vec<String> = (0..1001).map(|k| format!("p{k}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert_eq!(
+        app.core.start_profile_list(list(&many)).await,
+        Err("A list can hold at most 1,000 profiles.".to_string())
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let snapshot = app.core.snapshot();
+    assert_eq!(snapshot.profile_list, None);
+    assert!(app.drain().is_empty());
+    assert!(app.core.instagram_jobs().is_empty());
+    assert!(app.studio.pages.opened().is_empty());
+    assert!(!list_file(&app).exists());
+    // nothing of a refused list is remembered
+    assert_eq!(
+        (
+            snapshot.settings.list_wait.min,
+            snapshot.settings.list_wait.max
+        ),
+        (2, 5)
+    );
+    assert_eq!(remembered(&snapshot.settings), DEFAULT_SAVE_OPTIONS);
+    app.quit().await;
+}
+
+/// TS "keeps tagged posts off in a list started signed out, as its dialog shows them, and remembers the tick for a
+/// session".
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_tagged_posts_off_in_a_list_started_signed_out_and_remembers_the_tick_for_a_session()
+{
+    let app = start(Studio::new(true)).await;
+    let ticked = ProfileSaveOptions {
+        tagged: true,
+        ..POSTS_ONLY
+    };
+    assert_eq!(
+        app.core
+            .start_profile_list(ListStart {
+                options: ticked,
+                ..list(&["demo.plain"])
+            })
+            .await,
+        Ok(())
+    );
+    assert_eq!(
+        app.core.snapshot().profile_list.map(|l| l.options),
+        Some(POSTS_ONLY)
+    );
+    let view = app.list_ends().await;
+    // nothing was ticked that couldn't be saved: no warning
+    assert_eq!(
+        (view.state, view.options, view.rows),
+        (
+            ListState::Finished,
+            POSTS_ONLY,
+            vec![row("demo.plain", ListRowState::Done, Some(3), Some(3))]
+        )
+    );
+    // signed out, Tagged can't be ticked or unticked: what was ticked before is kept
+    assert_eq!(remembered(&app.core.snapshot().settings), ticked);
+    app.quit().await;
+}
+
+/// TS "shows a list kept from before a restart as stopped, runs it on when continued, and forgets it with its file
+/// on Close".
+#[tokio::test(flavor = "multi_thread")]
+async fn shows_a_list_kept_from_before_a_restart_as_stopped_and_forgets_it_with_its_file_on_close()
+{
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("user");
+    std::fs::create_dir_all(&data).unwrap();
+    let stored = json!({
+        "name": "friends.txt",
+        "rows": [
+            { "username": "demo.person", "state": "done", "files": 6, "fetched": 6 },
+            { "username": "demo.plain", "state": "running" },
+        ],
+        "index": 1,
+        "state": "running",
+        "progress": { "done": 1, "total": 2 },
+        "options": POSTS_ONLY,
+        "wait": { "min": 0, "max": 0 },
+    });
+    let file = data.join("instagram-profile-list.json");
+    std::fs::write(&file, stored.to_string()).unwrap();
+    let mut app = start_in(root, Studio::new(false)).await;
+    assert_eq!(
+        app.core.snapshot().profile_list,
+        Some(ProfileListView {
+            name: "friends.txt".into(),
+            rows: vec![
+                row("demo.person", ListRowState::Done, Some(6), Some(6)),
+                row("demo.plain", ListRowState::Waiting, None, None),
+            ],
+            index: 1,
+            state: ListState::Stopped,
+            next_at: None,
+            message: None,
+            options: POSTS_ONLY,
+            wait: ListWait { min: 0, max: 0 },
+            progress: None,
+        })
+    );
+    // nothing runs by itself
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(app.core.instagram_jobs().is_empty());
+    app.drain();
+    assert_eq!(app.core.close_profile_list().await, Ok(()));
+    assert_eq!(app.core.snapshot().profile_list, None);
+    assert_eq!(app.list_told().0, [None]);
+    assert!(!file.exists());
+
+    assert_eq!(
+        app.core.start_profile_list(list(&["demo.plain"])).await,
+        Ok(())
+    );
+    let view = app.list_ends().await;
+    assert_eq!(
+        (view.state, view.rows),
+        (
+            ListState::Finished,
+            vec![row("demo.plain", ListRowState::Done, Some(3), Some(3))]
+        )
+    );
+    assert_eq!(
+        app.core.continue_profile_list().await,
+        Err("The list has finished.".to_string())
+    );
+    assert_eq!(app.core.close_profile_list().await, Ok(()));
+    // the deletion holds: no write still pending brings the file back
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!file.exists());
+    assert_eq!(app.list_told().0.last(), Some(&None));
+    app.quit().await;
+}
+
+/// TS "doesn't continue a list of tagged posts alone without a session": signed in through the app, it goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn doesnt_continue_a_list_of_tagged_posts_alone_without_a_session() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("user");
+    std::fs::create_dir_all(&data).unwrap();
+    let tagged = ProfileSaveOptions {
+        tagged: true,
+        ..NOTHING
+    };
+    let stored = json!({
+        "name": "friends.txt",
+        "rows": [{ "username": "demo.plain", "state": "waiting" }],
+        "index": 0,
+        "state": "stopped",
+        "options": tagged,
+        "wait": { "min": 0, "max": 0 },
+    });
+    std::fs::write(data.join("instagram-profile-list.json"), stored.to_string()).unwrap();
+    let app = start_in(root, Studio::new(true)).await;
+    assert_eq!(
+        app.core.continue_profile_list().await,
+        Err(NO_PART.to_string())
+    );
+    assert_eq!(
+        app.core.snapshot().profile_list.map(|l| l.state),
+        Some(ListState::Stopped)
+    );
+    assert!(app.core.instagram_jobs().is_empty());
+    // signed in, it goes on
+    assert_eq!(app.core.instagram_sign_in(None).await, Ok(true));
+    assert_eq!(app.core.continue_profile_list().await, Ok(()));
+    let view = app.list_ends().await;
+    assert_eq!(
+        (
+            view.state,
+            view.rows.iter().map(|r| r.state).collect::<Vec<_>>()
+        ),
+        (ListState::Finished, vec![ListRowState::Done])
+    );
+    app.quit().await;
+}
+
+/// TS "starts with no list when its file is broken or doesn't hold a list".
+#[tokio::test(flavor = "multi_thread")]
+async fn starts_with_no_list_when_its_file_is_broken_or_doesnt_hold_a_list() {
+    let texts = [
+        "{ not json".to_string(),
+        json!({ "name": "friends.txt", "rows": "sample.user", "index": 0, "state": "stopped" })
+            .to_string(),
+        "null".to_string(),
+    ];
+    for text in texts {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("user");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("instagram-profile-list.json"), text).unwrap();
+        let app = start_in(root, Studio::new(false)).await;
+        assert_eq!(app.core.snapshot().profile_list, None);
+        assert_eq!(
+            app.core.continue_profile_list().await,
+            Err("There is no list.".to_string())
+        );
+        app.quit().await;
+    }
 }

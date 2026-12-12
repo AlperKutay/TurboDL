@@ -22,7 +22,8 @@
 //!   `handle_media_request`, `probe_media_formats`, `probe_stream`, `confirm_media`,
 //!   `find_instagram`, `confirm_instagram`, `instagram_sign_in`, `instagram_account`,
 //!   `instagram_sign_out`, Saved's and the backup panel's commands in `core/instagram_saved.rs`,
-//!   the Profiles section's and a profile's screen's in `core/instagram_profiles.rs`,
+//!   the Profiles section's and a profile's screen's in `core/instagram_profiles.rs`, the
+//!   profile list's in `core/instagram_lists.rs`,
 //!   `shutdown`) are `async fn`s. The UI runs them with
 //!   [`AppCore::spawn`], which returns at once with a [`Reply`] it can poll each frame
 //!   (`try_take`) or drop (fire and forget).
@@ -112,6 +113,7 @@ use turbodl_core::settings::{Settings, merge_settings};
 use turbodl_core::store::JsonStore;
 
 mod instagram;
+mod instagram_lists;
 mod instagram_picker;
 mod instagram_profiles;
 mod instagram_saved;

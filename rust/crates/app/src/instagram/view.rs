@@ -1,8 +1,9 @@
 //! What the windows are told of Instagram (TS `AppSnapshot` and `AppEvent`'s Instagram parts that `AppCore` adds in
-//! this build, `OpenRequest`, `InstagramFindResult`).
+//! this build, `OpenRequest`, `InstagramFindResult`, `readProfileList`'s answer).
 
 use serde::{Deserialize, Serialize};
 use turbodl_core::instagram::media::InstagramItem;
+use turbodl_core::instagram::profile_list::ParsedProfileList;
 
 /// What the picker's page showed (TS `InstagramFindResult`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,4 +50,11 @@ pub struct InstagramState {
     /// sign-in that is kept, and by a sign-out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_note: Option<String>,
+}
+
+/// A profile list's .txt as read (TS `readProfileList`'s answer): named by its file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileListText {
+    pub name: String,
+    pub list: ParsedProfileList,
 }

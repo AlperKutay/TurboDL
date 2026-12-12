@@ -1,4 +1,5 @@
-//! "Download complete" notifications (TS `notifications.ts`, `CompletionNotifier.show`). The
+//! "Download complete" notifications (TS `notifications.ts`, `CompletionNotifier.show`), and the
+//! profile list's (`showText`, TS `notifyListFinished`). The
 //! preview never uses the Electron app's identity: its toasts carry [`APP_ID`], so Electron's
 //! Start Menu shortcut and toast activator are left alone.
 //!
@@ -68,8 +69,18 @@ impl Notifier for SystemNotifier {
     }
 }
 
+/// What a notification of a text shows (TS `noticeOf`): its title before the first `": "`, the
+/// rest as its body; a text without one is the body under "TurboDL".
+pub fn notice_of(text: &str) -> (String, String) {
+    match text.find(": ") {
+        Some(at) if at > 0 => (text[..at].to_string(), text[at + 2..].to_string()),
+        _ => ("TurboDL".to_string(), text.to_string()),
+    }
+}
+
 /// Shows a notification for every completed download while `notifyOnComplete` is on (the body
-/// is the file's name). Abort the returned task to end it.
+/// is the file's name), and one for every profile list's notice whatever that setting is (TS
+/// `showText`: a list finished, or stopped by itself). Abort the returned task to end it.
 pub fn follow_completions(core: Arc<AppCore>, notifier: Arc<dyn Notifier>) -> JoinHandle<()> {
     // subscribed before the snapshot is taken, so a change in between is not missed
     let mut events = core.subscribe();
@@ -85,6 +96,13 @@ pub fn follow_completions(core: Arc<AppCore>, notifier: Arc<dyn Notifier>) -> Jo
                     // a toast can take a moment: never on the task reading events
                     drop(tokio::task::spawn_blocking(move || {
                         notifier.notify(TITLE, &name);
+                    }));
+                }
+                CoreEvent::ListNotice(text) => {
+                    let notifier = notifier.clone();
+                    let (title, body) = notice_of(&text);
+                    drop(tokio::task::spawn_blocking(move || {
+                        notifier.notify(&title, &body);
                     }));
                 }
                 _ => {}

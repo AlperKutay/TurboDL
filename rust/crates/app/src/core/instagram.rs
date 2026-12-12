@@ -125,6 +125,8 @@ pub(crate) struct Instagram {
     pub(crate) saved: SavedService,
     pub(crate) profiles: ProfileService,
     pub(crate) screen: ScreenBackups,
+    /// The jobs a list's profiles and the screens' profile backups run as (the API's too, later).
+    pub(crate) jobs: Jobs,
     pub(crate) lists: ProfileLists,
     pub(crate) list_file: Arc<ProfileListFile>,
     /// What the windows show of the session, kept apart so the UI thread never waits on the session's lock.
@@ -319,6 +321,7 @@ impl Instagram {
             saved,
             profiles,
             screen,
+            jobs,
             lists,
             list_file,
             view: Arc::new(SessionView {

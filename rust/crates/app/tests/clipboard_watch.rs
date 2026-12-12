@@ -1,6 +1,7 @@
 //! `ClipboardWatcher`: port of `apps/desktop/test/clipboard-watcher.test.ts` (an injected reader
 //! and a paused clock, never the real clipboard), and the wiring that follows the
-//! `watchClipboard` setting. Completion notifications: `Completed` through an injected notifier.
+//! `watchClipboard` setting. Completion notifications: `Completed` through an injected notifier;
+//! a profile list's notice split as `notifications.test.ts`'s `noticeOf` says.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,7 +11,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use turbodl_app::clipboard::{ClipboardReader, ClipboardWatcher, follow_setting};
 use turbodl_app::core::{AppCore, AppPaths, CoreEvent, NoOpener, StartOptions};
-use turbodl_app::notify::{Notifier, TITLE, follow_completions};
+use turbodl_app::notify::{Notifier, TITLE, follow_completions, notice_of};
 use turbodl_core::manager::Mode;
 use turbodl_testkit::{FileSpec, TestServer};
 
@@ -377,4 +378,24 @@ fn the_notification_identity_is_registered_once() {
         });
     }
     assert_eq!(writes.load(Ordering::SeqCst), 1);
+}
+
+/// TS `noticeOf` "makes the words before the colon the title".
+#[test]
+fn a_notices_words_before_the_colon_are_its_title() {
+    let pair = |title: &str, body: &str| (title.to_string(), body.to_string());
+    assert_eq!(
+        notice_of("Profile list finished: 3 backed up, 0 skipped."),
+        pair("Profile list finished", "3 backed up, 0 skipped.")
+    );
+    assert_eq!(
+        notice_of("Profile list stopped: Instagram signed TurboDL out."),
+        pair("Profile list stopped", "Instagram signed TurboDL out.")
+    );
+    assert_eq!(
+        notice_of("Something happened."),
+        pair("TurboDL", "Something happened.")
+    );
+    // a colon first is no title
+    assert_eq!(notice_of(": odd"), pair("TurboDL", ": odd"));
 }
