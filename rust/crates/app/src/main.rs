@@ -25,10 +25,6 @@ use std::time::Duration;
 use eframe::egui;
 use turbodl_app::autostart::{self, Autostart, LaunchAtLogin};
 use turbodl_app::core::{AppCore, AppPaths, StartError, StartOptions};
-use turbodl_app::instagram::demo::DemoPlatform;
-use turbodl_app::instagram::platform::{
-    BrowserPlatform, BrowserPlatformOptions, InstagramPlatform,
-};
 use turbodl_app::instance::{self, ShowServer};
 use turbodl_app::native_host::{
     self,
@@ -113,7 +109,10 @@ fn main() {
         port: args.port,
         launch_at_login: system_launch_at_login(),
         power: power_runner(args.headless),
-        instagram: instagram_platform(&paths.data_dir),
+        // test runs (TURBODL_USER_DATA) never get the keyring (`for_run`)
+        instagram: turbodl_app::instagram::platform::for_run(&paths.data_dir, test_run(), |name| {
+            std::env::var(name).ok()
+        }),
         ..StartOptions::default()
     };
     let data_dir = paths.data_dir.clone();
@@ -306,30 +305,6 @@ fn register_with_browsers(data_dir: &std::path::Path) {
 /// A run with its own data folder (`TURBODL_USER_DATA`): tests and dev runs.
 fn test_run() -> bool {
     std::env::var_os("TURBODL_USER_DATA").is_some_and(|dir| !dir.is_empty())
-}
-
-/// What Instagram is read with (TS `index.ts`): the installed Chrome or Edge and the OS keyring. Test runs
-/// (`TURBODL_USER_DATA`) never use the keyring (its entry is per OS user, not per data folder: such a run's sign-out
-/// would forget the installed app's key) and may stand Instagram in with the demo (`TURBODL_INSTAGRAM_DEMO_BASE`,
-/// signed in unless `TURBODL_INSTAGRAM_DEMO_SIGNED_OUT=1`) or point the pages at a stand-in site
-/// (`TURBODL_INSTAGRAM_SITE`). `TURBODL_INSTAGRAM_REPORTS` keeps what a post's page held when nothing was found.
-fn instagram_platform(data_dir: &std::path::Path) -> Arc<dyn InstagramPlatform> {
-    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-    let test = test_run();
-    if test && let Some(base) = var("TURBODL_INSTAGRAM_DEMO_BASE") {
-        let signed_out = var("TURBODL_INSTAGRAM_DEMO_SIGNED_OUT").as_deref() == Some("1");
-        return Arc::new(DemoPlatform::new(&base, signed_out));
-    }
-    Arc::new(BrowserPlatform::new(BrowserPlatformOptions {
-        data_dir: data_dir.to_path_buf(),
-        keyring: !test,
-        test_site: if test {
-            var("TURBODL_INSTAGRAM_SITE")
-        } else {
-            None
-        },
-        reports_dir: var("TURBODL_INSTAGRAM_REPORTS").map(std::path::PathBuf::from),
-    }))
 }
 
 /// Launch at login under the preview's name; none for test runs (`TURBODL_USER_DATA`), which must

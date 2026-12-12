@@ -349,6 +349,34 @@ impl BrowserPlatform {
     }
 }
 
+/// What a run reads Instagram with (TS `index.ts`): the installed Chrome or Edge and the OS keyring. A test run
+/// (`TURBODL_USER_DATA`, `test_run`) never uses the keyring (its entry is per OS user, not per data folder: such a
+/// run's sign-out would forget the installed app's key) and may stand Instagram in with the demo
+/// (`TURBODL_INSTAGRAM_DEMO_BASE`, signed in unless `TURBODL_INSTAGRAM_DEMO_SIGNED_OUT=1`) or point the pages at a
+/// stand-in site (`TURBODL_INSTAGRAM_SITE`). `TURBODL_INSTAGRAM_REPORTS` keeps what a post's page held when nothing
+/// was found. `var` reads the environment.
+pub fn for_run(
+    data_dir: &Path,
+    test_run: bool,
+    var: impl Fn(&str) -> Option<String>,
+) -> Arc<dyn InstagramPlatform> {
+    let var = |name: &str| var(name).filter(|v| !v.is_empty());
+    if test_run && let Some(base) = var("TURBODL_INSTAGRAM_DEMO_BASE") {
+        let signed_out = var("TURBODL_INSTAGRAM_DEMO_SIGNED_OUT").as_deref() == Some("1");
+        return Arc::new(super::demo::DemoPlatform::new(&base, signed_out));
+    }
+    Arc::new(BrowserPlatform::new(BrowserPlatformOptions {
+        data_dir: data_dir.to_path_buf(),
+        keyring: !test_run,
+        test_site: if test_run {
+            var("TURBODL_INSTAGRAM_SITE")
+        } else {
+            None
+        },
+        reports_dir: var("TURBODL_INSTAGRAM_REPORTS").map(PathBuf::from),
+    }))
+}
+
 /// `<data dir>/instagram-reports`: the tagged pages' reports.
 fn tagged_reports(data_dir: &Path) -> PathBuf {
     data_dir.join("instagram-reports")
@@ -391,5 +419,48 @@ impl InstagramPlatform for BrowserPlatform {
     /// Against a stand-in site, the app starts signed in (TS `index.ts`).
     fn start_session(&self) -> Option<Vec<BrowserCookie>> {
         self.test_site.then(|| vec![super::demo::demo_cookie()])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only test runs are asked here: a normal run's platform holds the OS keyring, which tests never touch.
+    fn test_run_with(vars: &[(&str, &str)]) -> Arc<dyn InstagramPlatform> {
+        let vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        for_run(dir.path(), true, move |name| {
+            vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+        })
+    }
+
+    #[test]
+    fn a_test_run_keeps_the_session_in_memory_whatever_it_reads_instagram_with() {
+        let browser = test_run_with(&[]);
+        assert!(!browser.crypt().available());
+        assert_eq!(browser.start_session(), None);
+        // against a stand-in site, signed in from the start
+        let site = test_run_with(&[("TURBODL_INSTAGRAM_SITE", "http://127.0.0.1:9")]);
+        assert!(!site.crypt().available());
+        assert_eq!(
+            site.start_session(),
+            Some(vec![super::super::demo::demo_cookie()])
+        );
+        // the demo, signed in unless asked not to be
+        let demo = test_run_with(&[("TURBODL_INSTAGRAM_DEMO_BASE", "http://127.0.0.1:9")]);
+        assert!(!demo.crypt().available());
+        assert!(demo.start_session().is_some());
+        let signed_out = test_run_with(&[
+            ("TURBODL_INSTAGRAM_DEMO_BASE", "http://127.0.0.1:9"),
+            ("TURBODL_INSTAGRAM_DEMO_SIGNED_OUT", "1"),
+        ]);
+        assert_eq!(signed_out.start_session(), None);
+        // an empty value is none
+        let empty = test_run_with(&[("TURBODL_INSTAGRAM_DEMO_BASE", "")]);
+        assert_eq!(empty.start_session(), None);
     }
 }

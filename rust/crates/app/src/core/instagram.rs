@@ -112,7 +112,10 @@ pub(crate) struct Instagram {
     /// What the windows show of the session, kept here so the UI thread never waits on the session's lock (a
     /// sign-in holds it while the keyring saves).
     signed_in: AtomicBool,
-    memory_only: bool,
+    /// No keyring at start, or the last session taken couldn't be saved in it.
+    memory_only: AtomicBool,
+    /// No keyring at start: a session that is saved again is still kept in memory only.
+    no_keyring: bool,
     /// What each open picker was shown, where its page landed, and its read under way.
     pub(super) pickers: Mutex<Pickers>,
     /// The screen the last link asked for, until the main window takes it (TS `openRequest`).
@@ -303,22 +306,29 @@ impl Instagram {
             lists,
             list_file,
             signed_in: AtomicBool::new(signed_in),
-            memory_only: loaded.memory_only,
+            memory_only: AtomicBool::new(loaded.memory_only),
+            no_keyring: loaded.memory_only,
             pickers: Mutex::default(),
             open_request: Mutex::default(),
         }
     }
 
-    /// Keeps whether a session is kept; true when that changed.
-    fn set_signed_in(&self, signed_in: bool) -> bool {
-        self.signed_in.swap(signed_in, Ordering::SeqCst) != signed_in
+    /// Keeps whether a session is kept and whether it is in memory only (`saved`: the last one taken is in the
+    /// keyring, as far as there is one; `None`: nothing was saved); true when either changed.
+    fn set_state(&self, signed_in: bool, saved: Option<bool>) -> bool {
+        let mut changed = self.signed_in.swap(signed_in, Ordering::SeqCst) != signed_in;
+        if let Some(saved) = saved {
+            let memory_only = self.no_keyring || !saved;
+            changed |= self.memory_only.swap(memory_only, Ordering::SeqCst) != memory_only;
+        }
+        changed
     }
 
     /// What the windows show of the session (never waits on the session's lock).
     pub(crate) fn state(&self) -> InstagramState {
         InstagramState {
             signed_in: self.signed_in.load(Ordering::SeqCst),
-            memory_only: self.memory_only,
+            memory_only: self.memory_only.load(Ordering::SeqCst),
         }
     }
 
@@ -358,7 +368,8 @@ impl AppCore {
     /// Takes `jar`'s Instagram cookies as the session when they hold one (TS `instagramSession.take`): a sign-in's,
     /// or a browser's that came with a link. Saved on the blocking threads (the keyring may be asked) under the
     /// writers' gate, so it never lands between a sign-out's clear and its forgetting the key. A session that
-    /// couldn't be saved is kept in memory all the same (said on stderr). True when the jar held a session.
+    /// couldn't be saved is kept in memory all the same (said on stderr, and the windows are told it is
+    /// memory-only). True when the jar held a session.
     pub(crate) async fn take_instagram_session(&self, jar: Vec<BrowserCookie>) -> bool {
         let (session, writer) = (
             self.instagram.session.clone(),
@@ -372,18 +383,21 @@ impl AppCore {
                 (taken, session.signed_in())
             })
             .await;
-        let (taken, signed_in) = match taken {
-            Ok((Ok(taken), signed_in)) => (taken, signed_in),
+        let (taken, signed_in, saved) = match taken {
+            // a jar without a session changes nothing kept
+            Ok((Ok(taken), signed_in)) => (taken, signed_in, taken.then_some(true)),
             Ok((Err(err), signed_in)) => {
                 eprintln!(
                     "The Instagram session is kept until TurboDL quits: it couldn't be saved: {err}"
                 );
-                (true, signed_in)
+                (true, signed_in, Some(false))
             }
             // the runtime is shutting down
             Err(_) => return false,
         };
-        self.instagram_session_changed(signed_in);
+        if self.instagram.set_state(signed_in, saved) {
+            self.emit(CoreEvent::Instagram(self.instagram.state()));
+        }
         taken
     }
 
@@ -433,7 +447,7 @@ impl AppCore {
 
     /// Tells the windows when the session came or went.
     pub(crate) fn instagram_session_changed(&self, signed_in: bool) {
-        if self.instagram.set_signed_in(signed_in) {
+        if self.instagram.set_state(signed_in, None) {
             self.emit(CoreEvent::Instagram(self.instagram.state()));
         }
     }
@@ -575,5 +589,102 @@ mod tests {
         core.shutdown().await.unwrap();
         assert_eq!(unfinished(&dl), Vec::<PathBuf>::new());
         assert!(!core.instagram.backups.is_running());
+    }
+
+    /// The CDN stood in for: every item is a few bytes; held as long as anything holds the backups.
+    struct Cdn;
+
+    #[async_trait::async_trait]
+    impl turbodl_core::instagram::backup::MediaFetch for Cdn {
+        async fn fetch(
+            &self,
+            _url: &str,
+            file: &Path,
+            _headers: &Headers,
+            _progress: &(dyn Fn(f64) + Send + Sync),
+            _cancel: &tokio_util::sync::CancellationToken,
+        ) -> Result<(), turbodl_core::instagram::backup::SourceError> {
+            std::fs::write(file, b"item").map_err(Into::into)
+        }
+    }
+
+    /// The demo, its CDN shared with the test.
+    struct CountedDemo {
+        demo: DemoPlatform,
+        cdn: Arc<Cdn>,
+    }
+
+    impl InstagramPlatform for CountedDemo {
+        fn pages(&self) -> Arc<dyn ProfilePages> {
+            self.demo.pages()
+        }
+
+        fn sign_in_window(&self) -> Arc<dyn SignInWindow> {
+            self.demo.sign_in_window()
+        }
+
+        fn crypt(&self) -> Arc<dyn turbodl_core::instagram::session::Crypt> {
+            self.demo.crypt()
+        }
+
+        fn fetch(&self) -> Arc<dyn turbodl_core::instagram::backup::MediaFetch> {
+            self.cdn.clone()
+        }
+
+        fn clock(&self) -> Arc<dyn turbodl_core::instagram::pacer::PaceClock> {
+            self.demo.clock()
+        }
+
+        fn start_session(&self) -> Option<Vec<BrowserCookie>> {
+            self.demo.start_session()
+        }
+    }
+
+    /// The carry's cycle (the lane's `settled`, the backups, the last run, its page source, the reads, the lane)
+    /// can only form once a profile's backup ran: after one, quit and dropped, nothing holds the backups (whose
+    /// deps hold the CDN).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_profile_backup_run_leaves_no_cycle_once_quit_and_dropped() {
+        use turbodl_core::instagram::backup::BackupState;
+        use turbodl_core::instagram::media::InstagramMediaKind;
+        let root = tempfile::tempdir().unwrap();
+        let cdn = Arc::new(Cdn);
+        let platform = CountedDemo {
+            demo: DemoPlatform::new("http://127.0.0.1:9", false),
+            cdn: cdn.clone(),
+        };
+        let core = start(root.path(), Arc::new(platform)).await;
+        let profiles = &core.instagram.profiles;
+        profiles.load("demo.person").await;
+        let started = profiles
+            .start_backup(
+                "demo.person",
+                &[InstagramMediaKind::Image, InstagramMediaKind::Video],
+            )
+            .await;
+        assert!(started.is_ok(), "{started:?}");
+        let mut view = None;
+        for _ in 0..500 {
+            view = core
+                .instagram
+                .backups
+                .view()
+                .filter(|v| v.state != BackupState::Running);
+            if view.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let view = view.expect("the backup didn't end");
+        assert_eq!((view.state, view.done), (BackupState::Finished, 6));
+        core.shutdown().await.unwrap();
+        drop(core);
+        for _ in 0..500 {
+            if Arc::strong_count(&cdn) == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("still held {} times", Arc::strong_count(&cdn) - 1);
     }
 }

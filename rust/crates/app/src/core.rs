@@ -37,7 +37,8 @@
 //! 2. Open a confirmation window for every id in `Snapshot::pending`, then one per
 //!    `PendingOpened`, of its kind (`get_pending`, `get_pending_media`, `get_pending_instagram`).
 //! 3. On `OpenSaved` / `OpenProfile` show the main window and take the screen with
-//!    `take_open_request` (also once when the window is ready: the link may have come first).
+//!    `take_open_request` (also once when the window is ready, the link may have come first, and
+//!    after every `Resync`, which carries no `OpenSaved` / `OpenProfile` it replaced).
 //! 4. A [`CoreEvent::Resync`] replaces everything the UI holds (downloads, settings, bridge,
 //!    pending windows to open): it comes instead of events that were missed, because a receiver
 //!    fell behind or the core itself missed manager events.

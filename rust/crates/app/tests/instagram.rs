@@ -187,6 +187,8 @@ impl CollectionsSource for NoCollections {
 struct FakeStore {
     did: Mutex<Vec<&'static str>>,
     decrypts: bool,
+    /// False: the keyring refuses to keep the session.
+    encrypts: bool,
     /// Told when a forget starts; it then waits for `release`.
     forgetting: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }
@@ -196,6 +198,7 @@ impl FakeStore {
         Self {
             did: Mutex::default(),
             decrypts: true,
+            encrypts: true,
             forgetting: Mutex::default(),
         }
     }
@@ -212,6 +215,9 @@ impl Crypt for FakeStore {
 
     fn encrypt(&self, plain: &[u8]) -> io::Result<Vec<u8>> {
         self.did.lock().unwrap().push("encrypt");
+        if !self.encrypts {
+            return Err(io::Error::other("the keyring is locked"));
+        }
         Ok(plain.iter().map(|b| b ^ 0x5a).collect())
     }
 
@@ -515,6 +521,32 @@ async fn reads_the_kept_session_through_the_platforms_store_and_starts_signed_ou
     let app = start_in(root, Arc::new(FakePlatform(fake))).await;
     assert!(!app.core.snapshot().instagram.signed_in);
     assert!(app.data_dir().join("instagram-session.bin").exists());
+    app.quit().await;
+}
+
+/// A keyring that refuses the session: it is kept in memory all the same (signed in until TurboDL quits), and the
+/// windows are told it is memory-only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_the_keyring_refuses_is_kept_in_memory_and_said_to_be() {
+    let store = FakeStore {
+        encrypts: false,
+        ..FakeStore::new()
+    };
+    let fake = Arc::new(
+        Fake::nothing()
+            .signs_in(session_jar())
+            .with_crypt(Arc::new(store)),
+    );
+    let mut app = start_fake(&fake).await;
+    assert!(!app.core.snapshot().instagram.memory_only);
+    assert_eq!(app.core.instagram_sign_in(None).await, Ok(true));
+    let kept = InstagramState {
+        signed_in: true,
+        memory_only: true,
+    };
+    assert_eq!(app.core.snapshot().instagram, kept);
+    assert_eq!(app.told(), [kept]);
+    assert!(!app.data_dir().join("instagram-session.bin").exists());
     app.quit().await;
 }
 

@@ -6,6 +6,7 @@ use std::path::Path;
 
 use eframe::egui::{self, Color32, load::SizeHint};
 use turbodl_app::core::{BridgeStatus, CoreEvent, Snapshot};
+use turbodl_app::instagram::view::InstagramState;
 use turbodl_app::ui::icons::{self, IconName};
 use turbodl_app::ui::model::category_icon;
 use turbodl_app::ui::state::UiState;
@@ -393,6 +394,38 @@ fn countdown_events_replace_it() {
     fresh.countdown = Some(running);
     state.apply(CoreEvent::Resync(Box::new(fresh)));
     assert_eq!(state.countdown, Some(running));
+}
+
+#[test]
+fn instagram_session_events_replace_it() {
+    let mut state = UiState::new(snapshot(vec![], vec![]));
+    assert_eq!(state.instagram, InstagramState::default());
+    let kept = InstagramState {
+        signed_in: true,
+        memory_only: true,
+    };
+    state.apply(CoreEvent::Instagram(kept));
+    assert_eq!(state.instagram, kept);
+    let mut fresh = snapshot(vec![], vec![]);
+    fresh.instagram.signed_in = false;
+    state.apply(CoreEvent::Resync(Box::new(fresh)));
+    assert_eq!(state.instagram, InstagramState::default());
+}
+
+/// TS `openSaved` / `openProfile`'s `showMain`: a saved or profile link brings the main window
+/// forward, once per link.
+#[test]
+fn a_link_to_an_instagram_screen_shows_the_main_window_once() {
+    let mut state = UiState::new(snapshot(vec![], vec![]));
+    assert!(!state.take_show_main());
+    state.apply(CoreEvent::OpenSaved);
+    assert!(state.take_show_main());
+    assert!(!state.take_show_main());
+    state.apply(CoreEvent::OpenProfile("sample.user".into()));
+    assert!(state.take_show_main());
+    // the session changing is no reason to show it
+    state.apply(CoreEvent::Instagram(InstagramState::default()));
+    assert!(!state.take_show_main());
 }
 
 #[test]
