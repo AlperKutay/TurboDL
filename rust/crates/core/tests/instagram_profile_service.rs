@@ -499,6 +499,25 @@ async fn continues_a_tagged_backup_through_a_tagged_page_of_its_own() {
     assert_eq!(rig.fake.log().tagged_opened.len(), 2);
 }
 
+/// TS: a sign-out clears the pages' partition. Here a tagged backup going on from a tagged page opened with the
+/// session (one started in the sign-out's gap, after its stop of the backups) is stopped, and its page goes when it
+/// has ended.
+#[tokio::test]
+async fn stops_a_tagged_backup_whose_page_was_opened_with_the_session_when_signed_out() {
+    let rig = signed_in(with_tagged(Ok(vec![vec![photo_post("t1")]])));
+    let _held = rig.cdn.hold();
+    assert!(
+        rig.service
+            .start_tagged_backup("sample.user", KINDS)
+            .await
+            .is_ok()
+    );
+    rig.session.write().unwrap().clear().unwrap();
+    rig.service.reopen_signed_out();
+    assert_eq!(rig.backup_ends().await.state, BackupState::Stopped);
+    assert_eq!(rig.fake.log().tagged_closed, ["sample.user"]);
+}
+
 #[tokio::test]
 async fn opens_the_tagged_page_in_the_accounts_pace_after_the_profiles() {
     let rig = signed_in(with_tagged(Ok(vec![vec![photo_post("t1")]])));
