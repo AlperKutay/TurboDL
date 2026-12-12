@@ -24,12 +24,15 @@ use turbodl_core::engine::http::Headers;
 use turbodl_core::instagram::agent::Agent;
 use turbodl_core::instagram::backup::{BackupState, BackupView, MediaFetch, SourceError};
 use turbodl_core::instagram::backups::{BACKUP_RUNNING, StartReason, StartResult};
-use turbodl_core::instagram::driver::SignInWindow;
+use turbodl_core::instagram::driver::{NO_BROWSER, SignInWindow};
 use turbodl_core::instagram::finder::FindOutcome;
 use turbodl_core::instagram::links::InstagramLink;
+use turbodl_core::instagram::options::{DEFAULT_SAVE_OPTIONS, ProfileSaveOptions};
 use turbodl_core::instagram::pacer::PaceClock;
+use turbodl_core::instagram::pacer::SLOW_DOWN;
 use turbodl_core::instagram::profile::{Highlight, InstagramProfile};
 use turbodl_core::instagram::profile_pages::{ProfilePages, ProfileSource};
+use turbodl_core::instagram::profile_service::{HighlightResult, ProfileResult};
 use turbodl_core::instagram::saved::{SavedPage, SavedSource};
 use turbodl_core::instagram::saved_client::HttpGet;
 use turbodl_core::instagram::saved_service::{
@@ -37,6 +40,9 @@ use turbodl_core::instagram::saved_service::{
 };
 use turbodl_core::instagram::session::Crypt;
 use turbodl_core::instagram::tagged_feed::TaggedSource;
+use turbodl_core::instagram::texts::profile_showed_nothing;
+use turbodl_core::jobs::screen_job::{ScreenBackupState, ScreenBackupView};
+use turbodl_core::manager::Mode;
 use turbodl_core::model::BrowserCookie;
 
 // --- Instagram stood in for: the demo, its pages recorded, its CDN a fake ---
@@ -134,6 +140,48 @@ impl ProfilePages for RecordedPages {
     }
 }
 
+impl RecordedPages {
+    fn opened(&self) -> Vec<(String, Vec<String>)> {
+        self.opened.lock().unwrap().clone()
+    }
+
+    fn closed(&self) -> Vec<String> {
+        self.closed.lock().unwrap().clone()
+    }
+
+    /// A look at a link finds what `find` says instead, when it says something.
+    fn instead(
+        &self,
+        find: impl Fn(&InstagramLink) -> Option<FindOutcome> + Send + Sync + 'static,
+    ) {
+        *self.find.lock().unwrap() = Some(Arc::new(find));
+    }
+
+    /// The posts' codes looked at, in order.
+    fn posts_looked(&self) -> Vec<String> {
+        self.looked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|link| match link {
+                InstagramLink::Post { code } => Some(code.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Waits a moment for `n` pages to have closed (a page closes on the blocking threads).
+    async fn until_closed(&self, n: usize) -> Vec<String> {
+        for _ in 0..500 {
+            if self.closed().len() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.closed()
+    }
+}
+
 /// Instagram's CDN stood in for: every item is a few bytes; every address asked is kept. Held, each fetch waits
 /// until it is let go or its run is stopped.
 struct Cdn {
@@ -154,6 +202,10 @@ impl Cdn {
 
     fn let_go(&self) {
         self.open.send_replace(true);
+    }
+
+    fn fetched(&self) -> Vec<String> {
+        self.fetched.lock().unwrap().clone()
     }
 }
 
@@ -280,6 +332,21 @@ impl App {
         self.root.path().join("dl")
     }
 
+    fn data_dir(&self) -> PathBuf {
+        self.root.path().join("user")
+    }
+
+    /// The screens' backup views told so far.
+    fn screen_told(&mut self) -> Vec<Option<ScreenBackupView>> {
+        self.drain()
+            .into_iter()
+            .filter_map(|e| match e {
+                CoreEvent::ScreenBackup(view) => Some(view.map(|v| *v)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Events received so far, without waiting.
     fn drain(&mut self) -> Vec<CoreEvent> {
         let mut out = Vec::new();
@@ -380,6 +447,13 @@ async fn start_in(root: tempfile::TempDir, studio: Studio) -> App {
 async fn start(studio: Studio) -> App {
     start_in(tempfile::tempdir().unwrap(), studio).await
 }
+
+/// A profile's own posts alone (TS `POSTS_ONLY`).
+const POSTS_ONLY: ProfileSaveOptions = ProfileSaveOptions {
+    highlights: false,
+    tagged: false,
+    ..DEFAULT_SAVE_OPTIONS
+};
 
 fn ids(found: InstagramFindResult) -> Vec<String> {
     match found {
@@ -531,5 +605,552 @@ async fn opens_saved_picks_in_the_picker_their_items_in_pick_order_without_readi
         Err("Nothing was picked.".to_string())
     );
     assert!(app.opened().is_empty());
+    app.quit().await;
+}
+
+// --- profiles ---
+
+/// TS "opens picked posts in the picker, into the profile's own folder".
+#[tokio::test(flavor = "multi_thread")]
+async fn opens_picked_posts_in_the_picker_into_the_profiles_own_folder() {
+    let mut app = start(Studio::new(false)).await;
+    let ProfileResult::Profile { profile, .. } = app.core.profile_load("demo.person").await else {
+        panic!("no profile");
+    };
+    assert_eq!(profile.id, "5100000000000000007");
+    let SavedPageResult::Page { page } = app.core.profile_page("demo.person", None).await else {
+        panic!("no page");
+    };
+    assert_eq!(page.posts.len(), 3);
+    assert_eq!(
+        app.core.open_profile_picks("demo.person", Vec::new()).await,
+        Err("Nothing was picked.".to_string())
+    );
+    assert_eq!(
+        app.core
+            .open_profile_picks("demo.person", vec!["p2".into(), "p1".into()])
+            .await,
+        Ok(())
+    );
+    let opened = app.opened();
+    assert_eq!(opened.len(), 1);
+    let pending = app.core.get_pending_instagram(&opened[0]).unwrap();
+    assert_eq!(
+        pending.link,
+        InstagramLink::Profile {
+            username: "demo.person".into()
+        }
+    );
+    assert_eq!(pending.page_url, "https://www.instagram.com/demo.person/");
+    assert_eq!(
+        PathBuf::from(&pending.default_dir),
+        app.dl().join("Instagram").join("demo.person")
+    );
+    assert_eq!(
+        pending.keeps_folder.as_deref(),
+        Some("Instagram › demo.person")
+    );
+    assert_eq!(ids(app.core.find_instagram(&opened[0]).await), ["p2", "p1"]);
+    assert!(app.studio.pages.posts_looked().is_empty());
+    app.quit().await;
+}
+
+/// TS "backs a profile up into its username's folder, keyed by the account's number, and lists it" and "forgets a
+/// profile from the list along with its ledger", through the app: the screens hear of the job to its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn backs_a_profile_up_lists_it_and_forgets_it_along_with_its_ledger() {
+    let mut app = start(Studio::new(false)).await;
+    app.core.profile_load("demo.person").await;
+    assert_eq!(
+        app.core
+            .start_profile_backup("demo.person", POSTS_ONLY)
+            .await,
+        StartResult::Ok
+    );
+    let view = app.backup_ends().await;
+    assert_eq!(
+        (view.state, view.name.as_str(), view.done, view.saved),
+        (BackupState::Finished, "demo.person", 6, 6)
+    );
+    let folder = app.dl().join("Instagram").join("demo.person");
+    assert_eq!(
+        files_in(&folder),
+        ["p1.png", "p2.png", "p3.png", "p4.png", "p5.png", "p6.png"]
+    );
+    let ledger = app
+        .data_dir()
+        .join("instagram-backups")
+        .join("profile-5100000000000000007.json");
+    assert!(ledger.exists());
+    let listed = app.core.instagram_profiles().await;
+    assert_eq!(
+        listed
+            .iter()
+            .map(|p| (p.id.as_str(), p.username.as_str(), p.saved))
+            .collect::<Vec<_>>(),
+        [("5100000000000000007", "demo.person", 6)]
+    );
+    // the screen heard of its job to its end, and the snapshot shows how it ended
+    let mut ended = None;
+    for _ in 0..500 {
+        ended = app
+            .core
+            .snapshot()
+            .screen_backup
+            .filter(|v| v.state != ScreenBackupState::Running);
+        if ended.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let ended = ended.expect("the screen's job didn't end");
+    assert_eq!(
+        (ended.username.as_str(), ended.state, ended.ran),
+        ("demo.person", ScreenBackupState::Done, true)
+    );
+    let told = app.screen_told();
+    assert_eq!(
+        told.first().and_then(|v| v.as_ref().map(|v| v.state)),
+        Some(ScreenBackupState::Running)
+    );
+    assert_eq!(told.last(), Some(&Some(ended)));
+    assert_eq!(
+        app.core
+            .remove_instagram_profile("5100000000000000007")
+            .await,
+        Ok(())
+    );
+    assert!(app.core.instagram_profiles().await.is_empty());
+    assert!(!ledger.exists());
+    // its files stay
+    assert_eq!(files_in(&folder).len(), 6);
+    app.quit().await;
+}
+
+/// TS "doesn't download a picked post again that is already in the profile's folder".
+#[tokio::test(flavor = "multi_thread")]
+async fn doesnt_download_a_picked_post_again_that_is_already_in_the_profiles_folder() {
+    let mut app = start(Studio::new(false)).await;
+    app.core.profile_load("demo.person").await;
+    app.core
+        .start_profile_backup("demo.person", POSTS_ONLY)
+        .await;
+    app.backup_ends().await;
+    app.core.profile_page("demo.person", None).await;
+    app.drain();
+    app.core
+        .open_profile_picks("demo.person", vec!["p1".into(), "p2".into()])
+        .await
+        .unwrap();
+    let all = app.opened().remove(0);
+    app.core.find_instagram(&all).await;
+    assert_eq!(
+        app.core
+            .confirm_instagram(&all, Vec::new(), Mode::Now)
+            .await,
+        Err("These are already in Instagram › demo.person.".to_string())
+    );
+    assert!(app.core.snapshot().downloads.is_empty());
+    let folder = app.dl().join("Instagram").join("demo.person");
+    std::fs::remove_file(folder.join("p2.png")).unwrap();
+    app.core
+        .open_profile_picks("demo.person", vec!["p1".into(), "p2".into()])
+        .await
+        .unwrap();
+    let some = app.opened().remove(0);
+    app.core.find_instagram(&some).await;
+    assert_eq!(
+        app.core
+            .confirm_instagram(&some, Vec::new(), Mode::Now)
+            .await,
+        Ok(())
+    );
+    let names: Vec<String> = app
+        .core
+        .snapshot()
+        .downloads
+        .into_iter()
+        .map(|d| d.record.filename)
+        .collect();
+    assert_eq!(names, ["p2.png"]);
+    app.quit().await;
+}
+
+/// TS "says why a backup can't start", through the app's commands: a screen's profile backup is answered with the
+/// error its job ended with; Saved's and the Highlights tab's own backups are refused while the screen's job runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn says_why_a_backup_cant_start() {
+    let app = start(Studio::new(false).held()).await;
+    app.core.saved_collections(true).await;
+    assert_eq!(
+        app.core.start_profile_backup("nobody", POSTS_ONLY).await,
+        StartResult::failed(profile_showed_nothing("nobody"))
+    );
+    assert_eq!(
+        app.core
+            .start_profile_backup("demo.locked", POSTS_ONLY)
+            .await,
+        StartResult::failed("This account is private.")
+    );
+    assert_eq!(
+        app.core
+            .start_highlights_backup("demo.plain", true, true)
+            .await,
+        StartResult::refused("This profile has no highlights.", StartReason::Empty)
+    );
+    assert_eq!(
+        app.core
+            .start_highlights_backup("demo.person", false, false)
+            .await,
+        StartResult::refused("Pick photos, videos or both.", StartReason::Error)
+    );
+    assert_eq!(
+        app.core
+            .start_profile_backup("demo.person", POSTS_ONLY)
+            .await,
+        StartResult::Ok
+    );
+    let busy = StartResult::refused(BACKUP_RUNNING, StartReason::Busy);
+    assert_eq!(
+        app.core
+            .start_profile_backup("demo.person", POSTS_ONLY)
+            .await,
+        StartResult::failed(BACKUP_RUNNING)
+    );
+    assert_eq!(
+        app.core
+            .start_highlights_backup("demo.person", true, true)
+            .await,
+        busy
+    );
+    assert_eq!(app.core.start_backup("demo-trips").await, busy);
+    app.core.stop_backup().await;
+    app.quit().await;
+}
+
+/// TS "keeps a backed-up profile's page open until its backup ends, even when another profile opens", and
+/// `closeProfile`: the screen's page goes when the screen closes, a backup's when the backup ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn closes_the_screens_page_but_not_a_running_backups() {
+    let app = start(Studio::new(false).held()).await;
+    let pages = &app.studio.pages;
+    app.core.profile_load("demo.person").await;
+    app.core
+        .start_profile_backup("demo.person", POSTS_ONLY)
+        .await;
+    app.core.profile_load("demo.plain").await;
+    assert!(pages.closed().is_empty());
+    app.core.close_profile("demo.plain").await;
+    assert_eq!(pages.until_closed(1).await, ["demo.plain"]);
+    app.core.stop_backup().await;
+    assert_eq!(pages.until_closed(2).await, ["demo.plain", "demo.person"]);
+    app.quit().await;
+}
+
+/// TS "opens the profile's page afresh with the session on the screen's next load once signed in, its grid paging
+/// on until then": the sign-in through the app lets the page seen signed out go at the next load.
+#[tokio::test(flavor = "multi_thread")]
+async fn opens_the_profiles_page_afresh_with_the_session_on_the_screens_next_load_once_signed_in() {
+    let app = start(Studio::new(true)).await;
+    let pages = &app.studio.pages;
+    let ProfileResult::Profile { limited, .. } = app.core.profile_load("demo.open").await else {
+        panic!("no profile");
+    };
+    assert_eq!(limited, Some(true));
+    assert_eq!(app.core.instagram_sign_in(None).await, Ok(true));
+    assert!(matches!(
+        app.core.profile_page("demo.open", Some("1".into())).await,
+        SavedPageResult::Page { .. }
+    ));
+    assert!(pages.closed().is_empty());
+    app.core.profile_load("demo.open").await;
+    assert_eq!(pages.until_closed(1).await, ["demo.open"]);
+    assert_eq!(
+        pages.opened(),
+        [
+            ("demo.open".to_string(), Vec::new()),
+            ("demo.open".to_string(), vec!["sessionid".to_string()])
+        ]
+    );
+    app.quit().await;
+}
+
+/// TS "backs up from a page of its own with the session when signed in after the screen opened the profile signed
+/// out": the backup's page goes with it; the screen's stays until its next load.
+#[tokio::test(flavor = "multi_thread")]
+async fn backs_up_from_a_page_of_its_own_with_the_session_when_signed_in_after_the_screen_opened_the_profile_signed_out()
+ {
+    let app = start(Studio::new(true)).await;
+    let pages = &app.studio.pages;
+    app.core.profile_load("demo.open").await;
+    assert_eq!(app.core.instagram_sign_in(None).await, Ok(true));
+    assert_eq!(
+        app.core.start_profile_backup("demo.open", POSTS_ONLY).await,
+        StartResult::Ok
+    );
+    let view = app.backup_ends().await;
+    assert_eq!((view.state, view.done), (BackupState::Finished, 3));
+    assert_eq!(
+        pages.opened(),
+        [
+            ("demo.open".to_string(), Vec::new()),
+            ("demo.open".to_string(), vec!["sessionid".to_string()])
+        ]
+    );
+    assert_eq!(pages.until_closed(1).await, ["demo.open"]);
+    assert!(matches!(
+        app.core.profile_page("demo.open", Some("1".into())).await,
+        SavedPageResult::Page { .. }
+    ));
+    app.quit().await;
+}
+
+/// A post's own page landing on the login wall.
+fn wall_on_do2(link: &InstagramLink) -> Option<FindOutcome> {
+    match link {
+        InstagramLink::Post { code } if code == "DO2" => Some(FindOutcome::SignedOut { at: None }),
+        _ => None,
+    }
+}
+
+/// TS "opens no picker with part of the picks when Instagram pushes back partway": without a session, the login
+/// wall on a post's page holds the account; with one, the session expired.
+#[tokio::test(flavor = "multi_thread")]
+async fn opens_no_picker_with_part_of_the_picks_when_instagram_pushes_back_partway() {
+    let mut app = start(Studio::new(true)).await;
+    app.studio.pages.instead(wall_on_do2);
+    app.core.profile_load("demo.open").await;
+    app.core.profile_page("demo.open", None).await;
+    app.drain();
+    let picks = || vec!["DO1-post".to_string(), "DO2-post".to_string()];
+    assert_eq!(
+        app.core.open_profile_picks("demo.open", picks()).await,
+        Err(SLOW_DOWN.to_string())
+    );
+    assert_eq!(app.studio.pages.posts_looked(), ["DO1", "DO2"]);
+    assert!(app.opened().is_empty());
+    // the account is held: nothing more is asked
+    assert_eq!(
+        app.core
+            .open_profile_picks("demo.open", vec!["DO1-post".into()])
+            .await,
+        Err(SLOW_DOWN.to_string())
+    );
+    assert_eq!(app.studio.pages.posts_looked().len(), 2);
+    app.quit().await;
+    // with a session (the demo's clock can't wait the hold out: a run of its own)
+    let mut app = start(Studio::new(false)).await;
+    app.studio.pages.instead(wall_on_do2);
+    app.core.profile_load("demo.open").await;
+    app.core.profile_page("demo.open", None).await;
+    app.drain();
+    assert_eq!(
+        app.core.open_profile_picks("demo.open", picks()).await,
+        Err("Instagram signed TurboDL out. Sign in to Instagram again.".to_string())
+    );
+    assert!(app.opened().is_empty());
+    // nothing is held: the next pick is read
+    assert_eq!(
+        app.core
+            .open_profile_picks("demo.open", vec!["DO1-post".into()])
+            .await,
+        Ok(())
+    );
+    app.quit().await;
+}
+
+// --- highlights ---
+
+/// TS "opens the picked highlights' stories in the picker, in pick order, into the highlights folder", "skips a
+/// highlight that shows nothing, and says so when none could be read" and "answers signed out when a highlight's
+/// page is Instagram's sign-in page".
+#[tokio::test(flavor = "multi_thread")]
+async fn opens_the_picked_highlights_stories_in_the_picker_in_pick_order_into_the_highlights_folder()
+ {
+    let mut app = start(Studio::new(false)).await;
+    app.studio.pages.instead(|link| match link {
+        InstagramLink::Highlight { id } if id == "17900000000000004" => Some(FindOutcome::Nothing),
+        _ => None,
+    });
+    app.core.profile_load("demo.person").await;
+    for id in ["17900000000000003", "17900000000000002"] {
+        assert_eq!(
+            app.core.load_highlight("demo.person", id).await,
+            HighlightResult::Stories { count: 2 }
+        );
+    }
+    assert_eq!(
+        app.core
+            .load_highlight("demo.person", "17900000000000004")
+            .await,
+        HighlightResult::Nothing
+    );
+    assert_eq!(
+        app.core
+            .load_highlight("demo.person", "17900000000000099")
+            .await,
+        HighlightResult::SignedOut
+    );
+    app.drain();
+    let picked = [
+        "17900000000000003",
+        "17900000000000004",
+        "17900000000000002",
+    ];
+    assert_eq!(
+        app.core
+            .open_highlight_picks("demo.person", picked.map(String::from).to_vec())
+            .await,
+        Ok(())
+    );
+    let opened = app.opened();
+    assert_eq!(opened.len(), 1);
+    let pending = app.core.get_pending_instagram(&opened[0]).unwrap();
+    assert_eq!(
+        pending.link,
+        InstagramLink::Highlight {
+            id: "17900000000000003".into()
+        }
+    );
+    assert_eq!(
+        pending.page_url,
+        "https://www.instagram.com/stories/highlights/17900000000000003/"
+    );
+    assert_eq!(
+        PathBuf::from(&pending.default_dir),
+        app.dl()
+            .join("Instagram")
+            .join("demo.person")
+            .join("Highlights")
+    );
+    assert_eq!(
+        pending.keeps_folder.as_deref(),
+        Some("Instagram › demo.person · Highlights")
+    );
+    assert_eq!(
+        ids(app.core.find_instagram(&opened[0]).await),
+        [
+            "h17900000000000003-1",
+            "h17900000000000003-2",
+            "h17900000000000002-1",
+            "h17900000000000002-2"
+        ]
+    );
+    assert_eq!(
+        app.core
+            .open_highlight_picks("demo.person", vec!["17900000000000004".into()])
+            .await,
+        Err("Couldn't read these highlights.".to_string())
+    );
+    assert!(app.opened().is_empty());
+    app.quit().await;
+}
+
+/// TS "backs every highlight up into its folder, by story, counting highlights", through the app, with the plans
+/// the confirmations show.
+#[tokio::test(flavor = "multi_thread")]
+async fn backs_every_highlight_up_into_its_folder_by_story_counting_highlights() {
+    let app = start(Studio::new(false)).await;
+    app.core.profile_load("demo.person").await;
+    let plan = app.core.highlights_backup_plan("demo.person").await;
+    assert_eq!((plan.count, plan.resumes), (Some(2), false));
+    assert_eq!(
+        app.core
+            .start_highlights_backup("demo.person", true, true)
+            .await,
+        StartResult::Ok
+    );
+    let view = app.backup_ends().await;
+    assert_eq!(
+        (
+            view.state,
+            view.name.as_str(),
+            view.done,
+            view.left,
+            view.saved
+        ),
+        (
+            BackupState::Finished,
+            "demo.person · Highlights",
+            2,
+            Some(0),
+            4
+        )
+    );
+    let folder = app
+        .dl()
+        .join("Instagram")
+        .join("demo.person")
+        .join("Highlights");
+    assert_eq!(files_in(&folder).len(), 4);
+    assert_eq!(app.studio.cdn.fetched().len(), 4);
+    let ledger = app
+        .data_dir()
+        .join("instagram-backups")
+        .join("highlights-5100000000000000007.json");
+    assert!(ledger.exists());
+    let plan = app.core.profile_backup_plan("demo.person").await;
+    assert_eq!(plan.count, Some(6));
+    app.quit().await;
+}
+
+// --- no browser ---
+
+/// The saved page couldn't be opened: no browser.
+struct NoBrowserCollections;
+
+#[async_trait]
+impl CollectionsSource for NoBrowserCollections {
+    async fn collections(
+        &self,
+        _username: &str,
+        _cookies: Vec<BrowserCookie>,
+    ) -> Result<Option<Vec<turbodl_core::instagram::saved::SavedCollection>>, String> {
+        Err(NO_BROWSER.to_string())
+    }
+}
+
+/// Without a browser no page opens: every path says why, where the TS gives its answer (the collections' error, a
+/// pick's, a highlight's, a backup's).
+#[tokio::test(flavor = "multi_thread")]
+async fn says_on_every_path_that_no_browser_could_be_opened() {
+    let studio = Studio {
+        collections: Some(Arc::new(NoBrowserCollections)),
+        ..Studio::new(false)
+    };
+    let mut app = start(studio).await;
+    app.studio
+        .pages
+        .instead(|_| Some(FindOutcome::Failed(NO_BROWSER.to_string())));
+    assert_eq!(
+        app.core.saved_collections(true).await,
+        CollectionsResult::List {
+            list: Vec::new(),
+            error: Some(NO_BROWSER.to_string())
+        }
+    );
+    app.core.profile_load("demo.open").await;
+    app.core.profile_page("demo.open", None).await;
+    app.drain();
+    assert_eq!(
+        app.core
+            .open_profile_picks("demo.open", vec!["DO1-post".into()])
+            .await,
+        Err(NO_BROWSER.to_string())
+    );
+    assert!(app.opened().is_empty());
+    assert_eq!(
+        app.core
+            .load_highlight("demo.person", "17900000000000002")
+            .await,
+        HighlightResult::Failed {
+            message: NO_BROWSER.to_string()
+        }
+    );
+    let error = match app.core.start_profile_backup("demo.open", POSTS_ONLY).await {
+        StartResult::Refused { error, .. } => error,
+        StartResult::Ok => app.backup_ends().await.error.unwrap_or_default(),
+    };
+    assert_eq!(error, NO_BROWSER);
     app.quit().await;
 }
