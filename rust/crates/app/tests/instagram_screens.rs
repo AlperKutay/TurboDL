@@ -354,6 +354,21 @@ impl App {
             .collect()
     }
 
+    /// Events from now on, until `done` says they hold what is waited for (a view is told a moment after the
+    /// snapshot shows it: the services tell with their locks released).
+    async fn events_until(&mut self, done: impl Fn(&[CoreEvent]) -> bool) -> Vec<CoreEvent> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        while !done(&seen) {
+            match tokio::time::timeout_at(deadline, self.events.recv()).await {
+                Ok(Some(event)) => seen.push(event),
+                Ok(None) => panic!("events ended"),
+                Err(_) => panic!("not told within 10 s: {seen:?}"),
+            }
+        }
+        seen
+    }
+
     /// Events received so far, without waiting.
     fn drain(&mut self) -> Vec<CoreEvent> {
         let mut out = Vec::new();
@@ -503,8 +518,10 @@ async fn backs_a_collection_up_into_its_folder_and_reports_its_progress() {
         files_in(&app.dl().join("Instagram").join("Saved").join("Trips")),
         ["t1.png", "t2.png", "t3.png"]
     );
+    let ended = |e: &CoreEvent| matches!(e, CoreEvent::InstagramBackup(v) if v.state != BackupState::Running);
     let told: Vec<BackupView> = app
-        .drain()
+        .events_until(|seen| seen.iter().any(ended))
+        .await
         .into_iter()
         .filter_map(|e| match e {
             CoreEvent::InstagramBackup(view) => Some(*view),
@@ -1332,7 +1349,15 @@ async fn runs_a_list_of_two_profiles_through_profile_jobs_and_finishes() {
     assert_eq!(snapshot.settings.list_wait.min, 0);
     assert_eq!(snapshot.settings.list_wait.max, 0);
     assert_eq!(remembered(&snapshot.settings), POSTS_ONLY);
-    let events = app.drain();
+    let events = app
+        .events_until(|seen| {
+            let notice = seen.iter().any(|e| matches!(e, CoreEvent::ListNotice(_)));
+            let finished = seen.iter().any(
+                |e| matches!(e, CoreEvent::ProfileList(Some(l)) if l.state == ListState::Finished),
+            );
+            notice && finished
+        })
+        .await;
     assert!(
         events
             .iter()
@@ -1836,5 +1861,92 @@ async fn a_links_request_is_taken_once_its_screen_acts_on_it() {
     app.core.saved_collections(false).await;
     assert_eq!(app.core.snapshot().open_request, None);
     assert_eq!(app.core.take_open_request(), None);
+    app.quit().await;
+}
+
+// --- the screens' backup, and signing in meanwhile ---
+
+/// TS "forgets the screen's ended backup once another backup starts": the screens hear the backups' views through
+/// the app, so Saved's backup running makes the screen's ended job old news.
+#[tokio::test(flavor = "multi_thread")]
+async fn forgets_the_screens_ended_backup_once_another_backup_starts() {
+    let mut app = start(Studio::new(false)).await;
+    app.core.saved_collections(true).await;
+    app.core.profile_load("demo.person").await;
+    assert_eq!(
+        app.core
+            .start_profile_backup("demo.person", POSTS_ONLY)
+            .await,
+        StartResult::Ok
+    );
+    let done = |e: &CoreEvent| matches!(e, CoreEvent::ScreenBackup(Some(v)) if v.state == ScreenBackupState::Done);
+    app.events_until(|seen| seen.iter().any(done)).await;
+    app.backup_ends().await;
+    assert_eq!(
+        app.core.snapshot().screen_backup.map(|v| v.state),
+        Some(ScreenBackupState::Done)
+    );
+    assert_eq!(app.core.start_backup("demo-trips").await, StartResult::Ok);
+    let forgotten = |e: &CoreEvent| matches!(e, CoreEvent::ScreenBackup(None));
+    app.events_until(|seen| seen.iter().any(forgotten)).await;
+    assert_eq!(app.core.snapshot().screen_backup, None);
+    app.backup_ends().await;
+    app.quit().await;
+}
+
+/// TS "keeps a running signed-out backup's page when signed in meanwhile": a sign-in through the app lets the
+/// screen's page go only once the backup using it has ended, at the screen's next load.
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_a_running_signed_out_backups_page_when_signed_in_meanwhile() {
+    let app = start(Studio::new(true).held()).await;
+    let pages = &app.studio.pages;
+    app.core.profile_load("demo.open").await;
+    assert_eq!(
+        app.core.start_profile_backup("demo.open", POSTS_ONLY).await,
+        StartResult::Ok
+    );
+    assert_eq!(app.core.instagram_sign_in(None).await, Ok(true));
+    assert!(pages.closed().is_empty());
+    app.studio.cdn.let_go();
+    let view = app.backup_ends().await;
+    assert_eq!((view.state, view.done), (BackupState::Finished, 3));
+    assert_eq!(pages.opened().len(), 1);
+    // once that backup ends, the screen's next load opens the profile afresh with the session
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(pages.closed().is_empty());
+    app.core.profile_load("demo.open").await;
+    assert_eq!(pages.until_closed(1).await, ["demo.open"]);
+    assert_eq!(
+        pages.opened(),
+        [
+            ("demo.open".to_string(), Vec::new()),
+            ("demo.open".to_string(), vec!["sessionid".to_string()])
+        ]
+    );
+    app.quit().await;
+}
+
+/// Without a browser, a list's profile whose posts can't be read fails, its row saying why; the list goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_says_no_browser_could_be_opened() {
+    let app = start(Studio::new(true)).await;
+    app.studio
+        .pages
+        .instead(|_| Some(FindOutcome::Failed(NO_BROWSER.to_string())));
+    assert_eq!(
+        app.core.start_profile_list(list(&["demo.open"])).await,
+        Ok(())
+    );
+    let view = app.list_ends().await;
+    assert_eq!(
+        (view.state, view.rows),
+        (
+            ListState::Finished,
+            vec![ProfileListRow {
+                note: Some(NO_BROWSER.to_string()),
+                ..row("demo.open", ListRowState::Failed, None, None)
+            }]
+        )
+    );
     app.quit().await;
 }
