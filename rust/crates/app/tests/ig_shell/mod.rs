@@ -384,6 +384,8 @@ pub struct SignIn {
     demo: Arc<dyn SignInWindow>,
     pub answer: Mutex<Option<Result<Option<Vec<BrowserCookie>>, String>>>,
     pub opened_at: Mutex<Vec<Option<String>>>,
+    /// Each sign-in answers only once it is open (the window stays up until then).
+    pub gate: Gate,
 }
 
 #[async_trait]
@@ -394,6 +396,7 @@ impl SignInWindow for SignIn {
         cookies: &[BrowserCookie],
     ) -> Result<Option<Vec<BrowserCookie>>, String> {
         self.opened_at.lock().unwrap().push(at.map(str::to_string));
+        self.gate.pass().await;
         let answer = self.answer.lock().unwrap().clone();
         match answer {
             Some(answer) => answer,
@@ -452,6 +455,7 @@ impl TestIg {
                 demo: demo.sign_in_window(),
                 answer: Mutex::default(),
                 opened_at: Mutex::default(),
+                gate: Gate::new(true),
             }),
             pace: Arc::new(PaceAhead {
                 demo: demo.clock(),

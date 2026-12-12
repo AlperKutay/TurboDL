@@ -13,6 +13,7 @@ use ig_shell::{Shell, has, has_text, numbered, top};
 use turbodl_app::instagram::view::InstagramFindResult;
 use turbodl_app::ui::instagram::pictures::MAX_IN_FLIGHT;
 use turbodl_app::ui::instagram::saved_view::{MEMORY_ONLY, SIGN_IN_PROMPT};
+use turbodl_core::instagram::backup::BackupState;
 use turbodl_core::instagram::driver::NO_BROWSER;
 
 /// Shows Saved from the sidebar and waits for its grid's first posts.
@@ -345,4 +346,42 @@ fn a_saved_link_shows_saved_and_its_request_is_taken() {
     let out = s.until("Saved", |out| has(out, "Signed in as @demo.user"));
     assert_eq!(top(&out, "Saved").toggled, Some(true));
     assert_eq!(s.core.snapshot().open_request, None);
+}
+
+/// TS `BackupPanel.signIn`: signed out midway, the panel's sign-in goes on to Continue in the same task, so the
+/// backup continues even when its screen was left while the sign-in window was open.
+#[test]
+fn the_panels_sign_in_continues_the_backup_even_after_its_screen_was_left() {
+    let mut s = Shell::start(false);
+    saved(&mut s);
+    let out = s.until("the collections", |out| has(out, "Trips"));
+    s.click_on(&out, "Trips");
+    let out = s.until("Trips' posts", |out| {
+        numbered(out, "Post").len() == 3 && has(out, "Back up this collection")
+    });
+    s.click_on(&out, "Back up this collection");
+    let out = s.until("the dialog", |out| has(out, "Back up Trips"));
+    // Instagram turns the session away at the backup's first page
+    *s.feed.status.lock().unwrap() = Some(401);
+    s.click_on(&out, "Start backup");
+    let out = s.until("the panel signed out", |out| {
+        has_text(out, "Sign in again, then continue.")
+    });
+    // the sign-in window stays open while the screen is left
+    s.ig.sign_in.gate.hold();
+    s.click_on(&out, "Sign in to Instagram");
+    let sign_in = s.ig.sign_in.clone();
+    s.until("the sign-in window", |_| {
+        !sign_in.opened_at.lock().unwrap().is_empty()
+    });
+    let out = s.frame(vec![]);
+    s.click_on(&out, "All downloads");
+    *s.feed.status.lock().unwrap() = None;
+    s.ig.sign_in.gate.open();
+    let core = s.core.clone();
+    s.until("the backup continued to its end", |_| {
+        core.snapshot()
+            .instagram_backup
+            .is_some_and(|b| b.state == BackupState::Finished)
+    });
 }

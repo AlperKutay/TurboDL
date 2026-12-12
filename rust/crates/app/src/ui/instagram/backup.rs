@@ -180,43 +180,65 @@ pub enum PanelEvent {
     SignedIn,
 }
 
+/// The sign-in's answer and, once it signed in, Continue's.
+type SignedInThenResumed = (Result<bool, String>, Result<(), String>);
+
 /// The backup panel's own state (TS `BackupPanel`'s `error` and `busy`) and the commands it waits for.
 #[derive(Default)]
 pub struct BackupPanel {
     pub error: Option<String>,
     busy: bool,
     resume: Option<Reply<Result<(), String>>>,
-    sign_in: Option<Reply<Result<bool, String>>>,
+    sign_in: Option<Reply<SignedInThenResumed>>,
     /// Continue goes to the list (the backup is the list's).
     listed: Option<Listed>,
 }
 
+/// Continue: the list's when the backup is the list's own, else the backup's.
+async fn resume(core: Arc<AppCore>, listed: bool) -> Result<(), String> {
+    if listed {
+        core.continue_profile_list().await
+    } else {
+        start_error(core.continue_backup().await)
+    }
+}
+
 impl BackupPanel {
-    /// Continue: the list's when the backup is the list's own, else the backup's.
     fn resume(&mut self, core: &Arc<AppCore>) {
         self.error = None;
-        self.resume = Some(if self.listed == Some(Listed::Resumable) {
-            core.spawn(|c| async move { c.continue_profile_list().await })
-        } else {
-            core.spawn(|c| async move { start_error(c.continue_backup().await) })
-        });
+        let listed = self.listed == Some(Listed::Resumable);
+        self.resume = Some(core.spawn(move |c| resume(c, listed)));
+    }
+
+    /// Signed out midway: sign in again, then go on where it stopped, in one task (TS `signIn`'s one async
+    /// closure), so the backup goes on even when the panel is gone meanwhile (its screen left). What Continue goes
+    /// to is taken now, at the click.
+    fn sign_in(&mut self, core: &Arc<AppCore>) {
+        self.busy = true;
+        let listed = self.listed == Some(Listed::Resumable);
+        self.sign_in = Some(core.spawn(move |c| async move {
+            match c.instagram_sign_in(None).await {
+                Ok(true) => (Ok(true), resume(c, listed).await),
+                other => (other, Ok(())),
+            }
+        }));
     }
 
     /// Takes the answers that came.
-    fn poll(&mut self, core: &Arc<AppCore>) -> Option<PanelEvent> {
+    fn poll(&mut self) -> Option<PanelEvent> {
         if let Some(answer) = self.resume.as_mut().and_then(Reply::try_take) {
             self.resume = None;
             if let Err(err) = answer {
                 self.error = Some(err);
             }
         }
-        let answer = self.sign_in.as_mut().and_then(Reply::try_take)?;
+        let (answer, resumed) = self.sign_in.as_mut().and_then(Reply::try_take)?;
         self.sign_in = None;
         self.busy = false;
         match answer {
             Ok(true) => {
-                // signed out midway: sign in again, then go on where it stopped
-                self.resume(core);
+                // went on where it stopped, in the sign-in's task
+                self.error = resumed.err();
                 Some(PanelEvent::SignedIn)
             }
             Ok(false) => {
@@ -244,7 +266,7 @@ impl BackupPanel {
         list: Option<&ProfileListView>,
         username: Option<&str>,
     ) -> Option<PanelEvent> {
-        let event = self.poll(core);
+        let event = self.poll();
         let p = palette_of(ui);
         let shown = panel_state(backup, screen);
         self.listed = list_owns_backup(backup, list);
@@ -286,11 +308,7 @@ impl BackupPanel {
                                     ButtonKind::Primary,
                                     !self.busy,
                                 ) {
-                                    self.busy = true;
-                                    self.sign_in =
-                                        Some(core.spawn(|c| async move {
-                                            c.instagram_sign_in(None).await
-                                        }));
+                                    self.sign_in(core);
                                 }
                             }
                             BackupAction::None => {}
