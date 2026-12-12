@@ -336,7 +336,7 @@ async fn saved_job(job: &JobRecord, deps: &InstagramJobDeps) {
     if deps.pacer.held() {
         return fail(job, deps, JobReason::RateLimited, SLOW_DOWN);
     }
-    // the saved page couldn't be opened (no browser): what was known already is all there is
+    // the list couldn't be read: no browser, or Instagram's error. What was known already is all there is
     let missing = |reason: JobReason, error: String| match &unopened {
         Some(why) => fail(job, deps, JobReason::Error, why),
         None => fail(job, deps, reason, &error),
