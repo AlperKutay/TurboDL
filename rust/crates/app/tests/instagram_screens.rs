@@ -21,9 +21,11 @@ use turbodl_app::instagram::demo::DemoPlatform;
 use turbodl_app::instagram::platform::InstagramPlatform;
 use turbodl_app::instagram::view::{InstagramFindResult, OpenRequest, ProfileListText};
 use turbodl_app::notify::{Notifier, follow_completions};
-use turbodl_core::engine::http::Headers;
+use turbodl_core::engine::http::{EngineError, Headers};
 use turbodl_core::instagram::agent::Agent;
-use turbodl_core::instagram::backup::{BackupState, BackupView, MediaFetch, SourceError};
+use turbodl_core::instagram::backup::{
+    BackupKind, BackupState, BackupView, MediaFetch, SourceError,
+};
 use turbodl_core::instagram::backups::{BACKUP_RUNNING, StartReason, StartResult};
 use turbodl_core::instagram::driver::{NO_BROWSER, SignInWindow};
 use turbodl_core::instagram::finder::FindOutcome;
@@ -38,8 +40,8 @@ use turbodl_core::instagram::profile_list::{
 };
 use turbodl_core::instagram::profile_pages::{ProfilePages, ProfileSource};
 use turbodl_core::instagram::profile_service::{HighlightResult, ProfileResult};
-use turbodl_core::instagram::saved::{SavedPage, SavedSource};
-use turbodl_core::instagram::saved_client::HttpGet;
+use turbodl_core::instagram::saved::{SavedCollection, SavedPage, SavedSource};
+use turbodl_core::instagram::saved_client::{HttpAnswer, HttpGet};
 use turbodl_core::instagram::saved_service::{
     CollectionsResult, CollectionsSource, SavedPageResult,
 };
@@ -54,16 +56,48 @@ use turbodl_core::model::BrowserCookie;
 
 // --- Instagram stood in for: the demo, its pages recorded, its CDN a fake ---
 
-/// A demo profile's page, saying when it closes.
+/// Holds what passes it until it is opened.
+struct Gate(watch::Sender<bool>);
+
+impl Gate {
+    fn new(open: bool) -> Self {
+        Self(watch::Sender::new(open))
+    }
+
+    fn open(&self) {
+        self.0.send_replace(true);
+    }
+
+    fn hold(&self) {
+        self.0.send_replace(false);
+    }
+
+    /// Resolves once the gate is open.
+    async fn pass(&self) {
+        let mut open = self.0.subscribe();
+        let _ = open.wait_for(|open| *open).await;
+    }
+}
+
+/// A demo profile's page, saying when it closes; its profile and its pages wait at its gates, and its profile fails
+/// with `fails`.
 struct RecordedPage {
     username: String,
     page: Arc<dyn ProfileSource>,
     closed: Arc<Mutex<Vec<String>>>,
+    gates: Vec<Arc<Gate>>,
+    fails: Option<String>,
 }
 
 #[async_trait]
 impl ProfileSource for RecordedPage {
     async fn profile(&self) -> Result<InstagramProfile, SourceError> {
+        for gate in &self.gates {
+            gate.pass().await;
+        }
+        if let Some(message) = &self.fails {
+            return Err(message.clone().into());
+        }
         self.page.profile().await
     }
 
@@ -84,6 +118,9 @@ impl ProfileSource for RecordedPage {
         cursor: Option<&str>,
         cancel: Option<&CancellationToken>,
     ) -> Result<SavedPage, SourceError> {
+        for gate in &self.gates {
+            gate.pass().await;
+        }
         self.page.page(cursor, cancel).await
     }
 
@@ -104,27 +141,40 @@ impl ProfileSource for RecordedPage {
 type FindOverride = Arc<dyn Fn(&InstagramLink) -> Option<FindOutcome> + Send + Sync>;
 
 /// The demo's pages: every profile page opened (its username, the session's cookies' names) and closed, and every
-/// link looked at.
+/// link looked at. Every profile and every look waits at `reads`; the page opened `nth` waits at its own gate too.
 struct RecordedPages {
     demo: Arc<dyn ProfilePages>,
     opened: Mutex<Vec<(String, Vec<String>)>>,
     closed: Arc<Mutex<Vec<String>>>,
     looked: Mutex<Vec<InstagramLink>>,
     find: Mutex<Option<FindOverride>>,
+    reads: Arc<Gate>,
+    nth: Mutex<Option<(usize, Arc<Gate>)>>,
+    /// Pages opened from now on fail to load, saying this.
+    fails: Mutex<Option<String>>,
 }
 
 #[async_trait]
 impl ProfilePages for RecordedPages {
     fn open(&self, username: &str, cookies: Vec<BrowserCookie>) -> Arc<dyn ProfileSource> {
         let names = cookies.iter().map(|c| c.name.clone()).collect();
-        self.opened
-            .lock()
-            .unwrap()
-            .push((username.to_string(), names));
+        let number = {
+            let mut opened = self.opened.lock().unwrap();
+            opened.push((username.to_string(), names));
+            opened.len()
+        };
+        let mut gates = vec![self.reads.clone()];
+        if let Some((nth, gate)) = &*self.nth.lock().unwrap()
+            && *nth == number
+        {
+            gates.push(gate.clone());
+        }
         Arc::new(RecordedPage {
             username: username.to_string(),
             page: self.demo.open(username, cookies),
             closed: self.closed.clone(),
+            gates,
+            fails: self.fails.lock().unwrap().clone(),
         })
     }
 
@@ -139,6 +189,7 @@ impl ProfilePages for RecordedPages {
         cancel: Option<&CancellationToken>,
     ) -> FindOutcome {
         self.looked.lock().unwrap().push(link.clone());
+        self.reads.pass().await;
         let instead = self.find.lock().unwrap().clone();
         if let Some(outcome) = instead.and_then(|find| find(link)) {
             return outcome;
@@ -164,6 +215,13 @@ impl RecordedPages {
         *self.find.lock().unwrap() = Some(Arc::new(find));
     }
 
+    /// The page opened `nth` (from 1) loads only once the returned gate opens.
+    fn hold_open(&self, nth: usize) -> Arc<Gate> {
+        let gate = Arc::new(Gate::new(false));
+        *self.nth.lock().unwrap() = Some((nth, gate.clone()));
+        gate
+    }
+
     /// The posts' codes looked at, in order.
     fn posts_looked(&self) -> Vec<String> {
         self.looked
@@ -187,28 +245,36 @@ impl RecordedPages {
         }
         self.closed()
     }
+
+    /// Waits a moment for `n` pages to have been opened, and `looks` links looked at.
+    async fn until_opened(&self, n: usize, looks: usize) {
+        for _ in 0..500 {
+            if self.opened().len() >= n && self.looked.lock().unwrap().len() >= looks {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{n} pages never opened: {:?}", self.opened());
+    }
 }
 
 /// Instagram's CDN stood in for: every item is a few bytes; every address asked is kept. Held, each fetch waits
 /// until it is let go or its run is stopped.
 struct Cdn {
     fetched: Mutex<Vec<String>>,
-    open: watch::Sender<bool>,
-    /// Addresses ending so fail.
-    fails: Mutex<Vec<String>>,
+    open: Gate,
 }
 
 impl Cdn {
     fn new(held: bool) -> Self {
         Self {
             fetched: Mutex::default(),
-            open: watch::Sender::new(!held),
-            fails: Mutex::default(),
+            open: Gate::new(!held),
         }
     }
 
     fn let_go(&self) {
-        self.open.send_replace(true);
+        self.open.open();
     }
 
     fn fetched(&self) -> Vec<String> {
@@ -226,22 +292,52 @@ impl MediaFetch for Cdn {
         _progress: &(dyn Fn(f64) + Send + Sync),
         cancel: &CancellationToken,
     ) -> Result<(), SourceError> {
-        let mut open = self.open.subscribe();
         tokio::select! {
-            _ = open.wait_for(|open| *open) => {}
+            () = self.open.pass() => {}
             () = cancel.cancelled() => return Err("Cancelled.".into()),
-        }
-        if self
-            .fails
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|end| url.ends_with(end))
-        {
-            return Err("The file is gone.".into());
         }
         self.fetched.lock().unwrap().push(url.to_string());
         std::fs::write(file, b"item").map_err(Into::into)
+    }
+}
+
+/// Saved's REST answers: the demo's, held at `reads`, its collection's feed `trips` when given.
+struct SavedGet {
+    demo: Box<dyn HttpGet>,
+    reads: Arc<Gate>,
+    trips: Option<String>,
+}
+
+#[async_trait]
+impl HttpGet for SavedGet {
+    async fn get(
+        &self,
+        url: &str,
+        headers: &Headers,
+        cancel: &CancellationToken,
+    ) -> Result<HttpAnswer, EngineError> {
+        self.reads.pass().await;
+        match &self.trips {
+            Some(feed) if url.contains("/feed/collection/") => Ok(HttpAnswer {
+                status: 200,
+                body: feed.clone(),
+            }),
+            _ => self.demo.get(url, headers, cancel).await,
+        }
+    }
+}
+
+/// The account's collections as given.
+struct Collections(Vec<SavedCollection>);
+
+#[async_trait]
+impl CollectionsSource for Collections {
+    async fn collections(
+        &self,
+        _username: &str,
+        _cookies: Vec<BrowserCookie>,
+    ) -> Result<Option<Vec<SavedCollection>>, String> {
+        Ok(Some(self.0.clone()))
     }
 }
 
@@ -251,6 +347,8 @@ struct Studio {
     pages: Arc<RecordedPages>,
     cdn: Arc<Cdn>,
     collections: Option<Arc<dyn CollectionsSource>>,
+    /// Saved's "Trips" feed instead of the demo's.
+    trips: Option<String>,
 }
 
 impl Studio {
@@ -263,12 +361,16 @@ impl Studio {
             closed: Arc::default(),
             looked: Mutex::default(),
             find: Mutex::default(),
+            reads: Arc::new(Gate::new(true)),
+            nth: Mutex::default(),
+            fails: Mutex::default(),
         });
         Self {
             demo,
             pages,
             cdn: Arc::new(Cdn::new(false)),
             collections: None,
+            trips: None,
         }
     }
 
@@ -276,6 +378,45 @@ impl Studio {
     fn held(self) -> Self {
         Self {
             cdn: Arc::new(Cdn::new(true)),
+            ..self
+        }
+    }
+
+    /// Saved's collections: All, and Trips holding `count` posts, whose feed is two carousels (TS `fakeSaved`'s
+    /// posts): a video and a photo, then a video and two photos.
+    fn with_trips(self, count: i64) -> Self {
+        let collection = |id: &str, name: &str, count: i64, is_all: bool| SavedCollection {
+            id: id.into(),
+            name: name.into(),
+            count: Some(count),
+            cover: None,
+            is_all,
+        };
+        let picture = |name: &str| json!({ "candidates": [{ "url": format!("http://127.0.0.1:9/ig/{name}.jpg"), "width": 640, "height": 640 }] });
+        let photo = |pk: &str| json!({ "pk": pk, "code": format!("C{pk}"), "image_versions2": picture(pk) });
+        let video = |pk: &str| {
+            json!({
+                "pk": pk,
+                "code": format!("C{pk}"),
+                "image_versions2": picture(&format!("{pk}-cover")),
+                "video_versions": [{ "url": format!("http://127.0.0.1:9/ig/{pk}.mp4"), "width": 640, "height": 640 }],
+            })
+        };
+        let carousel = |pk: &str, children: Vec<serde_json::Value>| json!({ "pk": pk, "code": format!("C{pk}"), "image_versions2": picture(pk), "carousel_media": children });
+        let feed = json!({
+            "items": [
+                { "media": carousel("3", vec![video("31"), photo("32")]) },
+                { "media": carousel("4", vec![video("41"), photo("42"), photo("43")]) },
+            ],
+            "more_available": false,
+            "status": "ok",
+        });
+        Self {
+            collections: Some(Arc::new(Collections(vec![
+                collection("demo-all", "All posts", 40, true),
+                collection("demo-trips", "Trips", count, false),
+            ]))),
+            trips: Some(feed.to_string()),
             ..self
         }
     }
@@ -302,7 +443,11 @@ impl InstagramPlatform for StudioPlatform {
     }
 
     fn get(&self) -> Box<dyn HttpGet> {
-        self.0.demo.get()
+        Box::new(SavedGet {
+            demo: self.0.demo.get(),
+            reads: self.0.pages.reads.clone(),
+            trips: self.0.trips.clone(),
+        })
     }
 
     fn collections(&self) -> Arc<dyn CollectionsSource> {
@@ -490,10 +635,11 @@ fn ids(found: InstagramFindResult) -> Vec<String> {
 // --- Saved ---
 
 /// TS "backs a collection up into its folder and reports its progress": the collections come from the account's
-/// saved page, the backup's views come as events, and the snapshot shows the last.
+/// saved page, the backup's views come as events, and the snapshot shows the last. Trips holds two carousels: posts
+/// done and files saved are told apart.
 #[tokio::test(flavor = "multi_thread")]
 async fn backs_a_collection_up_into_its_folder_and_reports_its_progress() {
-    let mut app = start(Studio::new(false)).await;
+    let mut app = start(Studio::new(false).with_trips(2)).await;
     let CollectionsResult::List { list, error } = app.core.saved_collections(true).await else {
         panic!("signed out");
     };
@@ -512,11 +658,11 @@ async fn backs_a_collection_up_into_its_folder_and_reports_its_progress() {
             view.left,
             view.saved
         ),
-        (BackupState::Finished, "Trips", 3, Some(0), 3)
+        (BackupState::Finished, "Trips", 2, Some(0), 5)
     );
     assert_eq!(
         files_in(&app.dl().join("Instagram").join("Saved").join("Trips")),
-        ["t1.png", "t2.png", "t3.png"]
+        ["31.mp4", "32.jpg", "41.mp4", "42.jpg", "43.jpg"]
     );
     let ended = |e: &CoreEvent| matches!(e, CoreEvent::InstagramBackup(v) if v.state != BackupState::Running);
     let told: Vec<BackupView> = app
@@ -564,10 +710,11 @@ async fn backs_up_only_the_owners_collections_one_at_a_time() {
     app.quit().await;
 }
 
-/// TS "estimates a backup from the posts loaded so far": the plan is read off the UI's thread.
+/// TS "estimates a backup from the posts loaded so far": a collection of 10 with 2 posts loaded (a video and a photo,
+/// then a video and two photos) is estimated at 10 × (2 videos + 3 photos) / 2; the plan is read off the UI's thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn estimates_a_backup_from_the_posts_loaded_so_far() {
-    let app = start(Studio::new(false)).await;
+    let app = start(Studio::new(false).with_trips(10)).await;
     app.core.saved_collections(true).await;
     let source = SavedSource::Collection {
         id: "demo-trips".into(),
@@ -575,11 +722,16 @@ async fn estimates_a_backup_from_the_posts_loaded_so_far() {
     let SavedPageResult::Page { page } = app.core.saved_page(source, None).await else {
         panic!("no page");
     };
-    assert_eq!(page.posts.len(), 3);
+    assert_eq!(page.posts.len(), 2);
     let plan = app.core.backup_plan("demo-trips").await;
     assert_eq!(
-        (plan.count, plan.large, plan.resumes),
-        (Some(3), false, false)
+        (plan.count, plan.bytes, plan.large, plan.resumes),
+        (
+            Some(10),
+            Some(10.0 * (2.0 * 8_000_000.0 + 3.0 * 600_000.0) / 2.0),
+            false,
+            false
+        )
     );
     assert!(plan.free_bytes.is_some_and(|free| free > 0));
     app.quit().await;
@@ -828,6 +980,10 @@ async fn says_why_a_backup_cant_start() {
             .await,
         StartResult::refused("Pick photos, videos or both.", StartReason::Error)
     );
+    // the pages opened only for those are closed again
+    let mut closed = app.studio.pages.until_closed(3).await;
+    closed.sort();
+    assert_eq!(closed, ["demo.locked", "demo.plain", "nobody"]);
     assert_eq!(
         app.core
             .start_profile_backup("demo.person", POSTS_ONLY)
@@ -1135,7 +1291,7 @@ impl CollectionsSource for NoBrowserCollections {
 }
 
 /// Without a browser no page opens: every path says why, where the TS gives its answer (the collections' error, a
-/// pick's, a highlight's, a backup's).
+/// pick's, a highlight's, a backup's, a profile's load).
 #[tokio::test(flavor = "multi_thread")]
 async fn says_on_every_path_that_no_browser_could_be_opened() {
     let studio = Studio {
@@ -1171,11 +1327,24 @@ async fn says_on_every_path_that_no_browser_could_be_opened() {
             message: NO_BROWSER.to_string()
         }
     );
-    let error = match app.core.start_profile_backup("demo.open", POSTS_ONLY).await {
-        StartResult::Refused { error, .. } => error,
-        StartResult::Ok => app.backup_ends().await.error.unwrap_or_default(),
-    };
-    assert_eq!(error, NO_BROWSER);
+    // the backup starts (its profile's page opened), and fails at its first post's page, saying why
+    assert_eq!(
+        app.core.start_profile_backup("demo.open", POSTS_ONLY).await,
+        StartResult::Ok
+    );
+    let view = app.backup_ends().await;
+    assert_eq!(
+        (view.state, view.error.as_deref()),
+        (BackupState::Failed, Some(NO_BROWSER))
+    );
+    // a profile's own page that can't be opened
+    *app.studio.pages.fails.lock().unwrap() = Some(NO_BROWSER.to_string());
+    assert_eq!(
+        app.core.profile_load("demo.plain").await,
+        ProfileResult::Failed {
+            message: NO_BROWSER.to_string()
+        }
+    );
     app.quit().await;
 }
 
@@ -1342,6 +1511,15 @@ async fn runs_a_list_of_two_profiles_through_profile_jobs_and_finishes() {
             ),
         ]
     );
+    // the Profiles list, newest run first
+    let listed = app.core.instagram_profiles().await;
+    assert_eq!(
+        listed
+            .iter()
+            .map(|p| (p.username.as_str(), p.saved))
+            .collect::<Vec<_>>(),
+        [("demo.plain", 3), ("demo.person", 6)]
+    );
     let snapshot = app.core.snapshot();
     assert_eq!(snapshot.screen_backup, None);
     assert_eq!(snapshot.profile_list.as_ref(), Some(&view));
@@ -1464,8 +1642,8 @@ async fn stops_the_list_when_its_running_backup_is_stopped_from_the_screen() {
     }
     let running = app.core.snapshot().instagram_backup.unwrap();
     assert_eq!(
-        (running.name.as_str(), running.state),
-        ("demo.person", BackupState::Running)
+        (running.kind, running.name.as_str(), running.state),
+        (BackupKind::Profile, "demo.person", BackupState::Running)
     );
     app.core.stop_backup().await;
     let stopped = app.list_ends().await;
@@ -1568,7 +1746,9 @@ async fn reads_a_lists_txt_and_says_why_it_cant() {
 }
 
 /// TS "refuses a list with a bad wait or nothing to save": nothing of a refused list runs, is told, kept or
-/// remembered. (Its `{ min: 1.5 }` case can't be sent here: a wait is whole minutes by its type.)
+/// remembered. Its `{ min: 1.5 }` case can't be sent here (a wait is whole minutes by its type); JSON input is
+/// checked by the core's `wait_problem` (`core/tests/instagram_profile_list.rs` `refuses_everything_else`) and a
+/// stored list's by `is_profile_list_view` (`core/tests/profile_lists.rs` `refuses_anything_else`, its `1.5` row).
 #[tokio::test(flavor = "multi_thread")]
 async fn refuses_a_list_with_a_bad_wait_or_nothing_to_save() {
     let mut app = start(Studio::new(true)).await;
@@ -1949,4 +2129,238 @@ async fn a_list_says_no_browser_could_be_opened() {
         )
     );
     app.quit().await;
+}
+
+// --- the screen job's Continue, and the list's own Stop ---
+
+/// Posts, then highlights: the parts a signed-out backup can save (TS `POSTS_AND_HIGHLIGHTS`).
+const POSTS_AND_HIGHLIGHTS: ProfileSaveOptions = ProfileSaveOptions {
+    tagged: false,
+    ..DEFAULT_SAVE_OPTIONS
+};
+
+/// The screens' job once it no longer runs.
+async fn screen_job_ends(app: &App) -> ScreenBackupView {
+    for _ in 0..1000 {
+        if let Some(view) = app
+            .core
+            .snapshot()
+            .screen_backup
+            .filter(|v| v.state != ScreenBackupState::Running)
+        {
+            return view;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "the screen's job goes on: {:?}",
+        app.core.snapshot().screen_backup
+    );
+}
+
+/// TS "continues the last backup, of whatever kind, even after its profile was left" and "continues a stopped
+/// screen backup through every part", through the app: Continue starts the screen's profile job again, which runs
+/// its posts (saved before, so fast) and then its highlights.
+#[tokio::test(flavor = "multi_thread")]
+async fn continues_a_stopped_screen_backup_through_every_part_even_after_its_profile_was_left() {
+    let app = start(Studio::new(false).held()).await;
+    app.core.profile_load("demo.person").await;
+    assert_eq!(
+        app.core
+            .start_profile_backup("demo.person", POSTS_AND_HIGHLIGHTS)
+            .await,
+        StartResult::Ok
+    );
+    app.core.profile_load("demo.plain").await;
+    app.core.stop_backup().await;
+    assert_eq!(app.backup_ends().await.state, BackupState::Stopped);
+    assert_eq!(
+        screen_job_ends(&app).await.state,
+        ScreenBackupState::Cancelled
+    );
+    assert_eq!(app.core.continue_backup().await, StartResult::Ok);
+    let running = app.core.snapshot().instagram_backup.unwrap();
+    assert_eq!(
+        (running.kind, running.name.as_str(), running.state),
+        (BackupKind::Profile, "demo.person", BackupState::Running)
+    );
+    app.studio.cdn.let_go();
+    let ended = screen_job_ends(&app).await;
+    assert_eq!(
+        (ended.username.as_str(), ended.state, ended.ran),
+        ("demo.person", ScreenBackupState::Done, true)
+    );
+    let folder = app.dl().join("Instagram").join("demo.person");
+    assert_eq!(
+        files_in(&folder).len(),
+        7,
+        "six posts and the Highlights folder"
+    );
+    assert_eq!(files_in(&folder.join("Highlights")).len(), 4);
+    // the job started again: two of them, the newest done
+    let jobs = app.core.instagram_jobs();
+    assert_eq!(
+        jobs.iter().map(|j| j.state).collect::<Vec<_>>(),
+        [JobState::Done, JobState::Cancelled]
+    );
+    app.quit().await;
+}
+
+/// TS "the list's Stop stops it between a profile's parts, the screen's Stop doesn't", through the app: between
+/// the posts' backup and the highlights' (the second page opened waits), the screen's Stop leaves the list's job
+/// going, the list's own Stop cancels it and stops the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lists_stop_stops_it_between_a_profiles_parts_the_screens_stop_doesnt() {
+    let app = start(Studio::new(false)).await;
+    let pages = app.studio.pages.clone();
+    let second = pages.hold_open(2);
+    let started = ListStart {
+        options: POSTS_AND_HIGHLIGHTS,
+        ..list(&["demo.person", "demo.plain"])
+    };
+    assert_eq!(app.core.start_profile_list(started).await, Ok(()));
+    pages.until_opened(2, 0).await;
+    // between the parts: the posts' backup finished, no backup runs
+    let backup = app.core.snapshot().instagram_backup.unwrap();
+    assert_eq!(
+        (backup.kind, backup.state),
+        (BackupKind::Profile, BackupState::Finished)
+    );
+    let job = app.core.instagram_jobs().remove(0);
+    // the screen's Stop: nothing of the screen's goes on
+    app.core.stop_backup().await;
+    assert_eq!(app.core.instagram_jobs()[0].state, JobState::Running);
+    let list_now = app.core.snapshot().profile_list.unwrap();
+    assert_eq!((list_now.state, list_now.index), (ListState::Running, 0));
+    // the list's
+    let stopping = tokio::spawn({
+        let core = app.core.clone();
+        async move { core.stop_profile_list().await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    second.open();
+    tokio::time::timeout(Duration::from_secs(10), stopping)
+        .await
+        .expect("the list's Stop hung")
+        .unwrap();
+    let jobs = app.core.instagram_jobs();
+    assert_eq!(
+        jobs.iter()
+            .map(|j| (j.id.as_str(), j.state))
+            .collect::<Vec<_>>(),
+        [(job.id.as_str(), JobState::Cancelled)]
+    );
+    let stopped = app.core.snapshot().profile_list.unwrap();
+    assert_eq!(
+        (stopped.state, stopped.index, stopped.rows),
+        (
+            ListState::Stopped,
+            0,
+            vec![
+                row("demo.person", ListRowState::Waiting, None, None),
+                row("demo.plain", ListRowState::Waiting, None, None)
+            ]
+        )
+    );
+    let highlights = app
+        .dl()
+        .join("Instagram")
+        .join("demo.person")
+        .join("Highlights");
+    assert!(files_in(&highlights).is_empty());
+    app.quit().await;
+}
+
+// --- quitting ---
+
+const QUITTING: &str = "TurboDL is quitting.";
+
+/// Quits, and says how long the quit took.
+async fn quit_timed(app: &App) -> Duration {
+    let began = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(20), app.core.shutdown())
+        .await
+        .expect("the quit hung")
+        .unwrap();
+    began.elapsed()
+}
+
+/// A profile backup that waits for its first backup (its profile's page doesn't load) answers that TurboDL is
+/// quitting as the quit begins: it holds the quit no longer than the commands' wait (`quit_wait`, 5 s).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_screen_backup_waiting_for_its_start_answers_that_turbodl_is_quitting() {
+    let app = start(Studio::new(false).held()).await;
+    let pages = app.studio.pages.clone();
+    pages.reads.hold();
+    let mut started = app
+        .core
+        .spawn(|core| async move { core.start_profile_backup("demo.person", POSTS_ONLY).await });
+    pages.until_opened(1, 0).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(started.try_take(), None);
+    let took = quit_timed(&app).await;
+    assert!(took < Duration::from_secs(4), "the quit took {took:?}");
+    assert_eq!(started.try_take(), Some(StartResult::failed(QUITTING)));
+}
+
+/// The screens' long reads (a profile's page, its next posts, picks read from their pages, a highlight, Saved's
+/// collections and feed) are called off as the quit begins, answering that TurboDL is quitting, as a picker's read
+/// is: none holds the quit.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_screens_long_reads_are_called_off_when_the_app_quits() {
+    let app = start(Studio::new(false)).await;
+    let pages = app.studio.pages.clone();
+    app.core.profile_load("demo.open").await;
+    app.core.profile_page("demo.open", None).await;
+    let (opened, looked) = (pages.opened().len(), pages.looked.lock().unwrap().len());
+    pages.reads.hold();
+    let mut load = app
+        .core
+        .spawn(|core| async move { core.profile_load("demo.open").await });
+    let mut next = app
+        .core
+        .spawn(|core| async move { core.profile_page("demo.open", Some("1".into())).await });
+    let mut picks = app.core.spawn(|core| async move {
+        core.open_profile_picks("demo.open", vec!["DO1-post".into()])
+            .await
+    });
+    let mut highlight = app.core.spawn(|core| async move {
+        core.load_highlight("demo.person", "17900000000000002")
+            .await
+    });
+    let mut collections = app
+        .core
+        .spawn(|core| async move { core.saved_collections(true).await });
+    let mut feed = app
+        .core
+        .spawn(|core| async move { core.saved_page(SavedSource::All, None).await });
+    pages.until_opened(opened, looked + 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let took = quit_timed(&app).await;
+    assert!(took < Duration::from_secs(4), "the quit took {took:?}");
+    let failed = || SavedPageResult::Failed {
+        message: QUITTING.into(),
+    };
+    assert_eq!(
+        load.try_take(),
+        Some(ProfileResult::Failed {
+            message: QUITTING.into()
+        })
+    );
+    assert_eq!(next.try_take(), Some(failed()));
+    assert_eq!(picks.try_take(), Some(Err(QUITTING.to_string())));
+    assert_eq!(
+        highlight.try_take(),
+        Some(HighlightResult::Failed {
+            message: QUITTING.into()
+        })
+    );
+    assert_eq!(
+        collections.try_take(),
+        Some(CollectionsResult::List {
+            list: Vec::new(),
+            error: Some(QUITTING.into())
+        })
+    );
+    assert_eq!(feed.try_take(), Some(failed()));
 }

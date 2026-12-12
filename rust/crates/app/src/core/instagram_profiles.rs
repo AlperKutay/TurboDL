@@ -2,8 +2,10 @@
 //! `openProfilePicks`, `loadHighlight`, `openHighlightPicks`, `highlightsBackupPlan`, `startHighlightsBackup`,
 //! `profileBackupPlan`, `startProfileBackup`, `instagramProfiles`, `removeInstagramProfile`, `closeProfile`). Each
 //! is an `async fn` the UI runs with [`AppCore::spawn`]: the profile's pages, the ledgers and the Profiles index are
-//! never touched on its thread, and a page let go closes on the blocking threads.
+//! never touched on its thread, and a page let go closes on the blocking threads. The long reads and the screen
+//! job's start are called off as the app quits (see `core/instagram_saved.rs`).
 
+use futures_util::FutureExt;
 use turbodl_core::instagram::backups::{BackupPlan, StartResult};
 use turbodl_core::instagram::links::InstagramLink;
 use turbodl_core::instagram::media::InstagramItem;
@@ -13,9 +15,9 @@ use turbodl_core::instagram::profile_index::ProfileEntry;
 use turbodl_core::instagram::profile_service::{HighlightResult, ProfileResult};
 use turbodl_core::instagram::saved_service::SavedPageResult;
 
-use super::AppCore;
 use super::instagram_picker::{NOTHING_PICKED, Picks};
-use super::instagram_saved::no_plan;
+use super::instagram_saved::{no_plan, quit_page};
+use super::{AppCore, QUITTING};
 use crate::instagram::view::OpenRequest;
 
 /// TS `openProfilePicks`: what a session Instagram no longer takes answers.
@@ -31,15 +33,17 @@ impl AppCore {
         self.screen_acts(&OpenRequest::Profiles {
             username: username.to_string(),
         });
-        self.instagram.profiles.load(username).await
+        let quit = ProfileResult::Failed {
+            message: QUITTING.to_string(),
+        };
+        self.until_quit(self.instagram.profiles.load(username), quit)
+            .await
     }
 
     /// TS `profilePage`: a page of the open profile's posts, next pages in the account's pace.
     pub async fn profile_page(&self, username: &str, cursor: Option<String>) -> SavedPageResult {
-        self.instagram
-            .profiles
-            .page(username, cursor.as_deref())
-            .await
+        let read = self.instagram.profiles.page(username, cursor.as_deref());
+        self.until_quit(read, quit_page()).await
     }
 
     /// TS `openProfilePicks`: the picker over the picked posts' items, in pick order, into the profile's own folder
@@ -54,9 +58,11 @@ impl AppCore {
             return Err(NOTHING_PICKED.to_string());
         }
         let profiles = &self.instagram.profiles;
-        let items: Vec<InstagramItem> = match profiles.read_picks(&post_ids).await {
-            Ok(items) => items,
-            Err(err) => {
+        let read = profiles.read_picks(&post_ids).map(Some);
+        let items: Vec<InstagramItem> = match self.until_quit(read, None).await {
+            None => return Err(QUITTING.to_string()),
+            Some(Ok(items)) => items,
+            Some(Err(err)) => {
                 return Err(match failed_page(&*err) {
                     FailedPage::RateLimited => SLOW_DOWN.to_string(),
                     FailedPage::SignedOut => SIGNED_OUT.to_string(),
@@ -81,7 +87,11 @@ impl AppCore {
 
     /// TS `loadHighlight`: one highlight's stories from its own page, in the account's pace; kept for its picks.
     pub async fn load_highlight(&self, _username: &str, id: &str) -> HighlightResult {
-        self.instagram.profiles.load_highlight(id).await
+        let quit = HighlightResult::Failed {
+            message: QUITTING.to_string(),
+        };
+        self.until_quit(self.instagram.profiles.load_highlight(id), quit)
+            .await
     }
 
     /// TS `openHighlightPicks`: the picker over the read highlights' stories, in pick order, into the highlights
@@ -148,12 +158,12 @@ impl AppCore {
         username: &str,
         options: ProfileSaveOptions,
     ) -> StartResult {
-        self.unless_quitting(
-            self.instagram
-                .screen
-                .start_profile_backup(username, &options),
-        )
-        .await
+        let started = self
+            .instagram
+            .screen
+            .start_profile_backup(username, &options);
+        self.until_quit(started, StartResult::failed(QUITTING))
+            .await
     }
 
     /// TS `instagramProfiles`: the backed-up profiles, newest run first (the index and the ledgers, read on the

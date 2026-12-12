@@ -17,7 +17,9 @@ pub const SLOW_DOWN_WAIT_MINUTES: u64 = 15;
 /// The longest wait between a list's profiles, in minutes.
 const WAIT_MAX_MINUTES: f64 = 1440.0;
 
-/// The random wait between a list's profiles, in minutes.
+/// The random wait between a list's profiles, in minutes. Whole minutes by its type: input from outside the app (the
+/// API's JSON) must be checked with [`wait_problem`] on its JSON values before serde reads it into this: otherwise a
+/// `1.5` or a `-1` is refused by serde as unreadable JSON instead of with the TS message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListWait {
     pub min: u32,

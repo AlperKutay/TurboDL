@@ -60,7 +60,8 @@
 //! video page's probes (the tools download, yt-dlp, a playlist) are called off at once instead
 //! (they answer `TurboDL is quitting.`, yt-dlp's tree is killed): nothing of theirs is saved. The
 //! weekly yt-dlp update started with the app is called off too, and so are a picker's page read
-//! (it answers `Gone`) and an open sign-in window (its browser closes). Then, as the TS quits, the
+//! (it answers `Gone`) and an open sign-in window (its browser closes); so are the Instagram
+//! screens' long reads and a screen job's start or Continue (they answer `TurboDL is quitting.`). Then, as the TS quits, the
 //! profile list stops (the profile it was at comes back as waiting), the Instagram backup's item
 //! in flight is dropped (each for at most 3 s) and the profiles' pages close.
 //! New `spawn`s from then on never run. A settings change still running then (e.g. stuck in a

@@ -108,8 +108,9 @@ impl AppCore {
         self.instagram.lists.close()
     }
 
-    /// The Instagram jobs the app ran, newest first (TS `jobs.list()`): a list's profiles and the screens' profile
-    /// backups. The jobs API serves them with the CLI/API slice.
+    /// Tests only, for now: the Instagram jobs the app ran, newest first (TS `jobs.list()`), a list's profiles and the
+    /// screens' profile backups. The CLI/API slice exposes them (its jobs handlers).
+    #[doc(hidden)]
     pub fn instagram_jobs(&self) -> Vec<Job> {
         self.instagram.jobs.list()
     }
