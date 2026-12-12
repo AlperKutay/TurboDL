@@ -150,8 +150,23 @@ impl Jobs {
         request: JobRequest,
         listener: impl Fn(&JobEvent) + Send + Sync + 'static,
     ) -> (Job, Unsubscribe) {
-        let (job, unsubscribe) = self.start(request, Some(Box::new(listener)));
+        let (job, unsubscribe, _) = self.start(request, Some(Box::new(listener)));
         (job, unsubscribe.expect("a listener was given"))
+    }
+
+    /// As [`Self::create_followed`], with the job once it has ended (as [`Self::ended`]), from its record: the job's
+    /// end comes even when the registry no longer keeps it (a later start may let go of a job that has ended).
+    pub fn create_followed_with_end(
+        &self,
+        request: JobRequest,
+        listener: impl Fn(&JobEvent) + Send + Sync + 'static,
+    ) -> (Job, Unsubscribe, BoxFuture<'static, Job>) {
+        let (job, unsubscribe, record) = self.start(request, Some(Box::new(listener)));
+        (
+            job,
+            unsubscribe.expect("a listener was given"),
+            record.ended().boxed(),
+        )
     }
 
     #[allow(clippy::type_complexity)]
@@ -159,7 +174,7 @@ impl Jobs {
         &self,
         request: JobRequest,
         listener: Option<Box<dyn Fn(&JobEvent) + Send + Sync>>,
-    ) -> (Job, Option<Unsubscribe>) {
+    ) -> (Job, Option<Unsubscribe>, JobRecord) {
         let inner = &self.inner;
         let kind = job_kind_of(&request.url);
         let record = JobRecord::new((inner.new_id)(), request, kind, inner.now.clone());
@@ -173,7 +188,9 @@ impl Jobs {
         self.records()
             .insert(record.id().to_string(), record.clone());
         let guard = EndsTheJob(record.clone());
-        let mut run = AssertUnwindSafe((inner.run)(record)).catch_unwind().boxed();
+        let mut run = AssertUnwindSafe((inner.run)(record.clone()))
+            .catch_unwind()
+            .boxed();
         // as the TS runner, it runs here up to its first wait: jobs created one after the other take their places
         // (in the lane above all) in that order; the rest runs on a task of its own, which polls it again at once
         let mut first = Context::from_waker(Waker::noop());
@@ -187,7 +204,7 @@ impl Jobs {
             }
         }
         self.trim(&created.id);
-        (created, unsubscribe)
+        (created, unsubscribe, record)
     }
 
     /// Newest first.

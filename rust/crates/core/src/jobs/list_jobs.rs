@@ -19,7 +19,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::job_record::{JobClock, NO_RESULT};
+use super::job_record::JobClock;
 use super::model::{JobEvent, JobEventBody, JobRequest};
 use super::profile_lists::{ProfileListsDeps, ProfileRun, ProgressSink, RunEnded};
 use super::registry::Jobs;
@@ -134,14 +134,9 @@ pub fn run_list_profile(
             _ => {}
         }
     };
-    let (job, unsubscribe) = jobs.create_followed(request, listener);
-    // a job just created is kept
-    let ended = jobs.ended(&job.id);
+    // its end from its record: a job another start let go of still ends
+    let (job, unsubscribe, ended) = jobs.create_followed_with_end(request, listener);
     let ended = async move {
-        let Some(ended) = ended else {
-            unsubscribe.unsubscribe();
-            return Err(NO_RESULT.to_string());
-        };
         let job = ended.await;
         unsubscribe.unsubscribe();
         Ok(RunEnded {

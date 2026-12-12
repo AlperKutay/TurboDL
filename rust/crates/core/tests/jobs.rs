@@ -785,3 +785,20 @@ async fn frees_the_lane_before_anyone_hears_that_the_job_holding_it_ended() {
         assert!(!lane.busy());
     }
 }
+
+#[tokio::test]
+async fn hands_a_followed_job_its_end_even_once_it_is_no_longer_kept() {
+    let jobs = make(
+        runner(|job| async move { job.end(JobOutcome::done()) }),
+        Some(1),
+    );
+    let (_seen, push) = events();
+    let (first, _unsubscribe, ended) = jobs.create_followed_with_end(JobRequest::url(URL_A), push);
+    // the next job's start lets go of the first, which has ended
+    jobs.create(JobRequest::url(URL_A));
+    assert!(jobs.get(&first.id).is_none());
+    let job = tokio::time::timeout(Duration::from_secs(5), ended)
+        .await
+        .expect("its end");
+    assert_eq!((job.id, job.state), (first.id, JobState::Done));
+}
