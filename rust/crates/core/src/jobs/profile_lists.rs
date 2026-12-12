@@ -346,7 +346,7 @@ struct Inner {
     runtime: Handle,
 }
 
-/// The app's one list of profiles to back up. Dropping it stops the list's run.
+/// The app's one list of profiles to back up. Dropping it stops the list's run as Stop does, without waiting for it.
 pub struct ProfileLists {
     inner: Arc<Inner>,
 }
@@ -558,8 +558,16 @@ impl ProfileLists {
 
 impl Drop for ProfileLists {
     fn drop(&mut self) {
-        if let Some(halt) = &self.inner.state().halt {
-            halt.cancel();
+        let cancel = {
+            let state = self.inner.state();
+            if let Some(halt) = &state.halt {
+                halt.cancel();
+            }
+            state.run.as_ref().and_then(|r| r.cancel.clone())
+        };
+        // as Stop does, with the lock released
+        if let Some(cancel) = cancel {
+            let _ = cancel();
         }
     }
 }

@@ -267,7 +267,11 @@ struct Fake {
     clock_broke: AtomicBool,
     /// deleting the list's file fails
     undeletable: AtomicBool,
+    /// runs inside `run_profile` with the run's progress sink, as a job's runner's first steps do
+    starting: Mutex<Option<StartingHook>>,
 }
+
+type StartingHook = Arc<dyn Fn(&ProgressSink) + Send + Sync>;
 
 impl ProfileListsDeps for Fake {
     fn run_profile(
@@ -286,6 +290,10 @@ impl ProfileListsDeps for Fake {
             progress,
         });
         self.runs.lock().unwrap().push(run.clone());
+        let starting = self.starting.lock().unwrap().clone();
+        if let Some(starting) = starting {
+            starting(&run.progress);
+        }
         let next = self
             .script
             .lock()
@@ -1676,6 +1684,88 @@ async fn begins_a_list_only_with_names_a_wait_and_something_to_save() {
     );
     h.settle().await;
     assert_eq!(h.ran(), ["sample.user", "other.user"]);
+}
+
+#[tokio::test]
+async fn starts_a_profile_with_the_list_unlocked_and_stops_it_when_stop_came_as_it_started() {
+    let Harness { fake, lists } = harness(Setup {
+        script: vec![("first.one", vec![Outcome::Hold])],
+        ..Setup::default()
+    });
+    let lists = Arc::new(lists);
+    let seen: Arc<Mutex<Vec<Option<ListState>>>> = Arc::default();
+    *fake.starting.lock().unwrap() = Some(Arc::new({
+        let (lists, seen) = (Arc::downgrade(&lists), seen.clone());
+        move |progress: &ProgressSink| {
+            let lists = lists.upgrade().unwrap();
+            // the job's first steps may read the list and report progress at once: the list isn't locked
+            seen.lock().unwrap().push(lists.view().map(|l| l.state));
+            progress(&JobProgress {
+                done: 1,
+                ..JobProgress::default()
+            });
+            // a Stop as it starts: there is no run to cancel yet
+            drop(lists.stop());
+        }
+    }));
+    lists
+        .start(ListStart {
+            name: "friends.txt".into(),
+            usernames: vec!["first.one".into(), "second.one".into()],
+            options: OPTIONS,
+            wait: ListWait { min: 0, max: 0 },
+        })
+        .unwrap();
+    flush().await;
+    assert_eq!(*seen.lock().unwrap(), [Some(ListState::Running)]);
+    let told_progress = fake
+        .changes
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .any(|v| v.progress.as_ref().is_some_and(|p| p.done == 1));
+    assert!(told_progress);
+    // the run was cancelled once it had started: the list stopped at its row
+    let runs = fake.runs.lock().unwrap().clone();
+    assert_eq!(runs.len(), 1);
+    assert!(runs[0].cancelled.load(Ordering::SeqCst));
+    let view = lists.view().unwrap();
+    assert_eq!(
+        (view.state, view.index, states(&view), view.progress),
+        (ListState::Stopped, 0, vec![RWaiting, RWaiting], None)
+    );
+}
+
+#[tokio::test]
+async fn stops_its_run_when_it_is_dropped() {
+    let Harness { fake, lists } = harness(Setup {
+        script: vec![("first.one", vec![Outcome::Hold])],
+        ..Setup::default()
+    });
+    lists
+        .start(ListStart {
+            name: "friends.txt".into(),
+            usernames: vec!["first.one".into(), "second.one".into()],
+            options: OPTIONS,
+            wait: ListWait { min: 0, max: 0 },
+        })
+        .unwrap();
+    flush().await;
+    drop(lists);
+    flush().await;
+    let runs = fake.runs.lock().unwrap().clone();
+    assert_eq!(runs.len(), 1);
+    assert!(runs[0].cancelled.load(Ordering::SeqCst));
+    let last = fake
+        .saved
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .flatten()
+        .unwrap();
+    assert_eq!((last.state, last.index), (ListState::Stopped, 0));
 }
 
 #[allow(dead_code)]

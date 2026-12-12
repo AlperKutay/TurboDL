@@ -25,6 +25,7 @@ use turbodl_core::instagram::saved::SavedPost;
 use turbodl_core::jobs::list_jobs::{LIST_FILE, ListDeps, ProfileListFile, continue_problem};
 use turbodl_core::jobs::model::{JobReason, JobRequest, JobState};
 use turbodl_core::jobs::profile_lists::{ListStart, ProfileLists};
+use turbodl_core::jobs::screen_job::{ScreenBackupView, ScreenBackups, ScreenBackupsDeps};
 
 const POSTS_ONLY: ProfileSaveOptions = ProfileSaveOptions {
     highlights: false,
@@ -373,7 +374,7 @@ async fn stops_the_list_when_its_running_backup_is_stopped_from_the_screen() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_lists_stop_stops_it_between_a_profiles_parts() {
+async fn the_lists_stop_stops_it_between_a_profiles_parts_the_screens_stop_doesnt() {
     let l = list_rig(profiles(vec![sample(), other()]), None).await;
     // the second page opened is the highlights part's: its start waits for it until the test lets it load
     let (let_in, gate) = watch::channel(false);
@@ -397,8 +398,21 @@ async fn the_lists_stop_stops_it_between_a_profiles_parts() {
     );
     let job = l.r.jobs.list()[0].id.clone();
     assert_eq!(l.r.jobs.get(&job).unwrap().state, JobState::Running);
+    // the screen's Stop: nothing of the screen's goes on
+    let screen = ScreenBackups::new(ScreenBackupsDeps {
+        jobs: l.r.jobs.clone(),
+        backups: l.r.r.backups.clone(),
+        lane: l.r.r.lane.clone(),
+        session: l.r.r.session.clone(),
+        profiles: l.r.r.service.clone(),
+        saved: l.r.saved.clone(),
+        tell: Arc::new(|_: Option<&ScreenBackupView>| {}),
+    });
+    screen.stop_backup().await;
+    assert_eq!(l.r.jobs.get(&job).unwrap().state, JobState::Running);
     let view = l.view().unwrap();
     assert_eq!((view.state, view.index), (ListState::Running, 0));
+    // the list's
     let stopped = l.lists.stop();
     let_in.send_replace(true);
     tokio::time::timeout(Duration::from_secs(20), stopped)
