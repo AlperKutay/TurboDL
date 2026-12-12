@@ -31,6 +31,8 @@ eframe = { version = "0.38", default-features = false, features = ["accesskit", 
 egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
 futures-util.workspace = true
 getrandom = "0.4"
+# decodes Instagram's covers and thumbnails for the screens' grids, off the UI thread
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 keyring = "4"
 notify-rust = "4.19.0"
 opener = { version = "0.9", features = ["reveal"] }

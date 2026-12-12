@@ -45,6 +45,7 @@ use turbodl_core::model::BrowserCookie;
 
 use super::instagram_picker::Pickers;
 use super::{AppCore, CoreEvent, QUITTING, lock};
+use crate::instagram::pictures::PictureFetch;
 use crate::instagram::platform::InstagramPlatform;
 use crate::instagram::view::{InstagramState, OpenRequest};
 use crate::settings_io::SharedSettings;
@@ -121,6 +122,8 @@ pub(crate) struct Instagram {
     pub(crate) sign_in_window: Arc<dyn SignInWindow>,
     /// What Instagram's CDN sees with the picker's downloads.
     pub(crate) agent: Agent,
+    /// The screens' pictures (covers, thumbnails).
+    pub(crate) pictures: Arc<dyn PictureFetch>,
     pub(crate) backups: Backups,
     pub(crate) saved: SavedService,
     pub(crate) profiles: ProfileService,
@@ -317,6 +320,7 @@ impl Instagram {
             pages,
             sign_in_window: platform.sign_in_window(),
             agent,
+            pictures: platform.pictures(),
             backups,
             saved,
             profiles,

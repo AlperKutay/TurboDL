@@ -7,7 +7,8 @@
 //! them, with or without the session: demo.public (seven posts on three pages; two highlights, the second on the
 //! tray's next page) and demo.open (three posts on two pages, none hidden, no highlights). demo.public's DP5 answers
 //! `SignInOnly` whatever the cookies are, as if Instagram showed it only to signed-in visitors. A profile's tagged
-//! page shows its first two posts. Waits are short.
+//! page shows its first two posts. Waits are short. The screens' pictures (covers, thumbnails) are made in memory, a
+//! colour per `<n>`: only the backups' and downloads' fetches go to `<base>`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -35,6 +36,7 @@ use turbodl_core::instagram::tagged_feed::TaggedSource;
 use turbodl_core::model::BrowserCookie;
 use url::Url;
 
+use super::pictures::{PictureFetch, png_of};
 use super::platform::{InstagramPlatform, MemoryCrypt};
 
 /// The demo's session (TS `DEMO_COOKIE`).
@@ -607,6 +609,38 @@ impl PaceClock for ShortWaits {
     }
 }
 
+/// A colour per demo picture.
+const COLOURS: [[u8; 3]; 6] = [
+    [232, 93, 117],
+    [86, 140, 245],
+    [244, 180, 64],
+    [72, 187, 140],
+    [155, 105, 230],
+    [64, 190, 210],
+];
+
+/// The demo's pictures for the screens, made in memory: `<base>/ig/<n>.png` is one colour of its own.
+struct DemoPictures {
+    base: String,
+}
+
+#[async_trait]
+impl PictureFetch for DemoPictures {
+    async fn picture(
+        &self,
+        url: &str,
+        _headers: &Headers,
+        _cancel: &CancellationToken,
+    ) -> Result<Vec<u8>, String> {
+        let n = url
+            .strip_prefix(&format!("{}/ig/", self.base))
+            .and_then(|rest| rest.strip_suffix(".png"))
+            .and_then(|n| n.parse::<usize>().ok())
+            .ok_or_else(|| format!("The demo has no picture at {url}."))?;
+        Ok(png_of(480, 480, COLOURS[n % COLOURS.len()]))
+    }
+}
+
 /// Instagram stood in for, its pictures served at `<base>/ig/<n>.png` (see the module).
 pub struct DemoPlatform {
     demo: Arc<Demo>,
@@ -669,6 +703,12 @@ impl InstagramPlatform for DemoPlatform {
 
     fn clock(&self) -> Arc<dyn PaceClock> {
         Arc::new(ShortWaits(SystemClock::new()))
+    }
+
+    fn pictures(&self) -> Arc<dyn PictureFetch> {
+        Arc::new(DemoPictures {
+            base: self.demo.base.clone(),
+        })
     }
 
     fn start_session(&self) -> Option<Vec<BrowserCookie>> {

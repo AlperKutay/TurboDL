@@ -35,6 +35,7 @@ use turbodl_core::instagram::tagged_feed::{TaggedFeedOptions, TaggedSource};
 use turbodl_core::jobs::job_record::JobClock;
 use turbodl_core::model::BrowserCookie;
 
+use super::pictures::{HttpPictures, PictureFetch};
 use crate::instagram_browser::{BrowserOptions, CdpBrowser, profiles_root};
 use crate::session_crypt::KeyringCrypt;
 
@@ -64,6 +65,10 @@ pub trait InstagramPlatform: Send + Sync {
     /// Backups: one photo or video to disk (TS `fetch`).
     fn fetch(&self) -> Arc<dyn MediaFetch> {
         Arc::new(HttpMediaFetch(HttpClient::new()))
+    }
+    /// The screens' pictures: covers, thumbnails, the large preview (the renderer's `<img>` in TS).
+    fn pictures(&self) -> Arc<dyn PictureFetch> {
+        Arc::new(HttpPictures(HttpClient::new()))
     }
     /// The pace's clock and waits (TS `wait`, and `now` as the pacer reads it).
     fn clock(&self) -> Arc<dyn PaceClock> {
@@ -244,6 +249,18 @@ impl MediaFetch for Refuses {
     }
 }
 
+#[async_trait]
+impl PictureFetch for Refuses {
+    async fn picture(
+        &self,
+        _url: &str,
+        _headers: &turbodl_core::engine::http::Headers,
+        _cancel: &CancellationToken,
+    ) -> Result<Vec<u8>, String> {
+        Err(NOT_READ.into())
+    }
+}
+
 /// Without Instagram: the sign-in window is closed at once.
 struct NoSignIn;
 
@@ -259,7 +276,8 @@ impl SignInWindow for NoSignIn {
 }
 
 /// Reads nothing of Instagram (TS `NO_INSTAGRAM`): links find nothing, sign-in gives nothing, the session stays in
-/// memory, and no request reaches the network (Saved's REST calls and the CDN fetches fail with [`NOT_READ`]).
+/// memory, and no request reaches the network (Saved's REST calls, the CDN fetches and the screens' pictures fail with
+/// [`NOT_READ`]).
 /// What `StartOptions` holds unless the app (or a test) brings a platform.
 pub struct NoInstagram;
 
@@ -281,6 +299,10 @@ impl InstagramPlatform for NoInstagram {
     }
 
     fn fetch(&self) -> Arc<dyn MediaFetch> {
+        Arc::new(Refuses)
+    }
+
+    fn pictures(&self) -> Arc<dyn PictureFetch> {
         Arc::new(Refuses)
     }
 }
@@ -495,6 +517,10 @@ impl InstagramPlatform for BrowserPlatform {
 
     fn fetch(&self) -> Arc<dyn MediaFetch> {
         Arc::new(HttpMediaFetch(self.client.clone()))
+    }
+
+    fn pictures(&self) -> Arc<dyn PictureFetch> {
+        Arc::new(HttpPictures(self.client.clone()))
     }
 
     /// The hidden pages keep nothing: each runs in a temporary profile deleted with it.
