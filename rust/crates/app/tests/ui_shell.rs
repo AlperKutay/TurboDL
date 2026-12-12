@@ -6,7 +6,7 @@ use std::path::Path;
 
 use eframe::egui::{self, Color32, load::SizeHint};
 use turbodl_app::core::{BridgeStatus, CoreEvent, Snapshot};
-use turbodl_app::instagram::view::InstagramState;
+use turbodl_app::instagram::view::{InstagramState, OpenRequest};
 use turbodl_app::ui::icons::{self, IconName};
 use turbodl_app::ui::model::category_icon;
 use turbodl_app::ui::state::UiState;
@@ -317,6 +317,7 @@ fn snapshot(downloads: Vec<DownloadView>, pending: Vec<&str>) -> Snapshot {
         pending: pending.into_iter().map(String::from).collect(),
         countdown: None,
         instagram: Default::default(),
+        open_request: None,
     }
 }
 
@@ -426,6 +427,35 @@ fn a_link_to_an_instagram_screen_shows_the_main_window_once() {
     // the session changing is no reason to show it
     state.apply(CoreEvent::Instagram(InstagramState::default()));
     assert!(!state.take_show_main());
+}
+
+/// A `Resync` replaces the events it stands for: a link's request to show the main window survives it, and a
+/// screen a link asked for (still waiting in the snapshot) shows the window too.
+#[test]
+fn a_resync_keeps_a_links_request_to_show_the_main_window() {
+    let mut state = UiState::new(snapshot(vec![], vec![]));
+    state.apply(CoreEvent::OpenSaved);
+    state.apply(CoreEvent::Resync(Box::new(snapshot(vec![], vec![]))));
+    assert!(state.take_show_main());
+    let mut asked = snapshot(vec![], vec![]);
+    asked.open_request = Some(OpenRequest::Profiles {
+        username: "sample.user".into(),
+    });
+    state.apply(CoreEvent::Resync(Box::new(asked)));
+    assert!(state.take_show_main());
+    assert!(!state.take_show_main());
+}
+
+/// A window that opens after the link (TS: the window a link started takes its screen when it is ready) shows
+/// itself for the screen waiting in the snapshot.
+#[test]
+fn a_window_opened_after_a_link_shows_itself_for_its_screen() {
+    let mut asked = snapshot(vec![], vec![]);
+    asked.open_request = Some(OpenRequest::Saved);
+    let mut state = UiState::new(asked);
+    assert!(state.take_show_main());
+    assert!(!state.take_show_main());
+    assert!(!UiState::new(snapshot(vec![], vec![])).take_show_main());
 }
 
 #[test]

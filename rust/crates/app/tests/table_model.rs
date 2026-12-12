@@ -61,6 +61,7 @@ fn snapshot(downloads: Vec<DownloadView>) -> Snapshot {
         pending: Vec::new(),
         countdown: None,
         instagram: Default::default(),
+        open_request: None,
     }
 }
 

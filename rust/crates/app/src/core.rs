@@ -37,8 +37,9 @@
 //! 2. Open a confirmation window for every id in `Snapshot::pending`, then one per
 //!    `PendingOpened`, of its kind (`get_pending`, `get_pending_media`, `get_pending_instagram`).
 //! 3. On `OpenSaved` / `OpenProfile` show the main window and take the screen with
-//!    `take_open_request` (also once when the window is ready, the link may have come first, and
-//!    after every `Resync`, which carries no `OpenSaved` / `OpenProfile` it replaced).
+//!    `take_open_request`. A link may come before the window, and a `Resync` carries no
+//!    `OpenSaved` / `OpenProfile` it replaced: `Snapshot::open_request` shows the screen still
+//!    waiting (not taken), so the window shows itself for it then too (`UiState` does both).
 //! 4. A [`CoreEvent::Resync`] replaces everything the UI holds (downloads, settings, bridge,
 //!    pending windows to open): it comes instead of events that were missed, because a receiver
 //!    fell behind or the core itself missed manager events.
@@ -112,7 +113,7 @@ use crate::controller::{
     BridgeAdapter, build_headers, category_dir, is_instagram_page, item_headers, without_cookie,
 };
 use crate::instagram::platform::{InstagramPlatform, NoInstagram};
-use crate::instagram::view::InstagramState;
+use crate::instagram::view::{InstagramState, OpenRequest};
 use crate::paths;
 use crate::pending::{DownloadDecision, PendingDownload, PendingList};
 use crate::power::{PowerAction, PowerRunner, RecordingPowerRunner};
@@ -292,6 +293,9 @@ pub struct Snapshot {
     pub countdown: Option<CountdownState>,
     /// The Instagram session as the windows show it.
     pub instagram: InstagramState,
+    /// The screen a link asked for, until the main window takes it (`take_open_request`): shown
+    /// here, not taken, for a window opened (or resynced) after the link.
+    pub open_request: Option<OpenRequest>,
 }
 
 /// What changed (TS `AppEvent`, this slice's part, plus `openPending`).
@@ -613,6 +617,7 @@ impl AppCore {
             pending: self.pending.ids(),
             countdown: self.scheduler.countdown(),
             instagram: self.instagram.state(),
+            open_request: lock(&self.instagram.open_request).clone(),
         }
     }
 

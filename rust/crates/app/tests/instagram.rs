@@ -1540,12 +1540,14 @@ async fn keeps_a_links_request_to_open_a_screen_until_the_main_window_takes_it_o
         Some(session_jar()),
     )
     .await;
-    assert_eq!(
-        app.core.take_open_request(),
-        Some(OpenRequest::Profiles {
-            username: "sample.user".into()
-        })
-    );
+    let profile = Some(OpenRequest::Profiles {
+        username: "sample.user".into(),
+    });
+    // the snapshot shows it (for a window opened, or resynced, after the link) without taking it
+    assert_eq!(app.core.snapshot().open_request, profile);
+    assert_eq!(app.core.snapshot().open_request, profile);
+    assert_eq!(app.core.take_open_request(), profile);
+    assert_eq!(app.core.snapshot().open_request, None);
     assert_eq!(app.core.take_open_request(), None);
     app.link(
         "https://www.instagram.com/sample.user/saved/",

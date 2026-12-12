@@ -41,7 +41,8 @@ impl UiState {
             countdown: snapshot.countdown,
             instagram: snapshot.instagram,
             pending: snapshot.pending,
-            show_main: false,
+            // a screen a link asked for before this window (or this state) was there
+            show_main: snapshot.open_request.is_some(),
         };
         state.reindex();
         state
@@ -90,7 +91,10 @@ impl UiState {
             }
             CoreEvent::Resync(snapshot) => {
                 let revision = self.revision;
+                // a link's request to show the window is no event the snapshot carries
+                let show_main = self.show_main;
                 *self = UiState::new(*snapshot);
+                self.show_main |= show_main;
                 self.revision = revision + 1;
             }
         }
