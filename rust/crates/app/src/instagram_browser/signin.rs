@@ -117,6 +117,7 @@ pub(crate) async fn sign_in(
         app: Some("about:blank"),
         cache: true,
         profiles: &shared.profiles,
+        running: &shared.running,
     })
     .await?;
     let Some(page) = window_page(&chrome).await else {

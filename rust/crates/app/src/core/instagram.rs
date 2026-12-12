@@ -48,6 +48,7 @@ use super::{AppCore, CoreEvent, QUITTING, lock};
 use crate::instagram::pictures::PictureFetch;
 use crate::instagram::platform::InstagramPlatform;
 use crate::instagram::view::{InstagramState, OpenRequest};
+use crate::instagram_browser::RunningBrowsers;
 use crate::settings_io::SharedSettings;
 
 /// The session's file in the data folder: the Rust app's own sealed format (see `InstagramSession`), never the
@@ -138,6 +139,8 @@ pub(crate) struct Instagram {
     pub(super) pickers: Mutex<Pickers>,
     /// The screen the last link asked for, until the main window takes it (TS `openRequest`).
     pub(super) open_request: Mutex<Option<OpenRequest>>,
+    /// The platform's browsers running or being torn down, which the quit waits for.
+    running: RunningBrowsers,
 }
 
 /// What [`Instagram::new`] is built from.
@@ -336,6 +339,7 @@ impl Instagram {
             }),
             pickers: Mutex::default(),
             open_request: Mutex::default(),
+            running: platform.running_browsers(),
         }
     }
 
@@ -346,13 +350,18 @@ impl Instagram {
 
     /// TS `shutdown`'s Instagram steps, in its order: the list first (the profile it is at comes back as waiting,
     /// not as an outcome of the quit), then a backup's item in flight (it removes its temporary file), each for at
-    /// most 3 s; then every page the profiles hold, and the closes under way (a page still closing when the runtime
-    /// goes is torn down when dropped).
+    /// most 3 s; then every page the profiles hold, and, for at most 3 s more, every teardown under way: the
+    /// profiles' closes and every browser of the platform's still running or being torn down (a picker's or Saved's
+    /// read called off by the quit, a sign-in window closed by it). A teardown still going after that is cut short
+    /// when the runtime goes: its browser is killed (Windows' Job Object, Linux's parent-death signal), and a
+    /// profile folder left behind is removed by the next start's sweep.
     pub(crate) async fn shut_down(&self) {
         let _ = tokio::time::timeout(QUIT_STEP, self.lists.stop()).await;
         let _ = tokio::time::timeout(QUIT_STEP, self.backups.stop()).await;
         self.profiles.close_all();
-        let _ = tokio::time::timeout(QUIT_STEP, self.profiles.pages_closed()).await;
+        let torn_down =
+            futures_util::future::join(self.profiles.pages_closed(), self.running.none_left());
+        let _ = tokio::time::timeout(QUIT_STEP, torn_down).await;
     }
 
     /// The list's last change on disk now (an unfinished list shows as stopped at the next start).

@@ -36,7 +36,7 @@ use turbodl_core::jobs::job_record::JobClock;
 use turbodl_core::model::BrowserCookie;
 
 use super::pictures::{HttpPictures, PictureFetch};
-use crate::instagram_browser::{BrowserOptions, CdpBrowser, profiles_root};
+use crate::instagram_browser::{BrowserOptions, CdpBrowser, RunningBrowsers, profiles_root};
 use crate::session_crypt::KeyringCrypt;
 
 /// Instagram's pages, sign-in and session as the app reads them (TS `InstagramDeps`). Each method is asked once, as
@@ -85,6 +85,11 @@ pub trait InstagramPlatform: Send + Sync {
     /// End-to-end and demo runs only: the session the app starts with (TS `index.ts` takes `DEMO_COOKIE`).
     fn start_session(&self) -> Option<Vec<BrowserCookie>> {
         None
+    }
+    /// The browsers the platform started that are running or still being torn down; the quit waits (for a while)
+    /// for none to be left. None by default (no browser of its own).
+    fn running_browsers(&self) -> RunningBrowsers {
+        RunningBrowsers::default()
     }
 }
 
@@ -534,6 +539,11 @@ impl InstagramPlatform for BrowserPlatform {
     /// Against a stand-in site, the app starts signed in (TS `index.ts`).
     fn start_session(&self) -> Option<Vec<BrowserCookie>> {
         self.test_site.then(|| vec![super::demo::demo_cookie()])
+    }
+
+    /// Every page's, sign-in window's and agent's browser of the one `CdpBrowser`.
+    fn running_browsers(&self) -> RunningBrowsers {
+        self.browser.running()
     }
 }
 

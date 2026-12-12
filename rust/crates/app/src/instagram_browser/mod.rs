@@ -22,6 +22,7 @@ use turbodl_core::instagram::signed_out::{OperationIds, operation_ids};
 use turbodl_core::model::BrowserCookie;
 use url::Url;
 
+pub use launch::{Counted, RunningBrowsers};
 pub use page::CdpPage;
 pub use signin::NO_WINDOW;
 pub use sweep::{sweep_at_start, sweep_profiles};
@@ -131,6 +132,8 @@ pub(crate) struct Shared {
     /// A page's scripts were fetched again for the signed-out queries' ids: once per `CdpBrowser`, so once per run
     /// as long as the app shares one `CdpBrowser` (TS: once per app run).
     pub rescanned: AtomicBool,
+    /// Every browser started for it, counted until torn down.
+    pub running: RunningBrowsers,
     /// The browser's user agent without what marks it as headless, once a page has run.
     pub user_agent: Mutex<Option<String>>,
 }
@@ -168,6 +171,7 @@ impl CdpBrowser {
                 profiles: o.profiles,
                 headless_sign_in: o.headless_sign_in,
                 rescanned: AtomicBool::new(false),
+                running: RunningBrowsers::default(),
                 user_agent: Mutex::new(None),
             }),
         }
@@ -185,6 +189,11 @@ impl CdpBrowser {
             return Ok(agent);
         }
         page::browser_agent(&self.shared).await
+    }
+
+    /// The browsers it started that are running or still being torn down (pages, sign-in windows, the agent's).
+    pub fn running(&self) -> RunningBrowsers {
+        self.shared.running.clone()
     }
 
     /// The user agent a page of this browser already sent, if one ran; never starts a browser.

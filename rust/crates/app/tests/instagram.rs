@@ -24,6 +24,7 @@ use turbodl_app::core::{AppCore, AppPaths, CoreEvent, Events, NoOpener, StartOpt
 use turbodl_app::instagram::demo::DemoPlatform;
 use turbodl_app::instagram::platform::{InstagramPlatform, MemoryCrypt, NoInstagram};
 use turbodl_app::instagram::view::{InstagramFindResult, InstagramState, OpenRequest};
+use turbodl_app::instagram_browser::RunningBrowsers;
 use turbodl_core::engine::http::{EngineError, Headers};
 use turbodl_core::instagram::driver::{NO_BROWSER, SignInWindow};
 use turbodl_core::instagram::finder::FindOutcome;
@@ -256,6 +257,8 @@ struct Fake {
     get: Arc<FakeGet>,
     crypt: Arc<dyn Crypt>,
     sign_outs: Arc<AtomicUsize>,
+    /// The platform's browsers, as a test counts them.
+    running: RunningBrowsers,
 }
 
 impl Fake {
@@ -273,6 +276,7 @@ impl Fake {
             get: Arc::default(),
             crypt: Arc::new(MemoryCrypt),
             sign_outs: Arc::default(),
+            running: RunningBrowsers::default(),
         }
     }
 
@@ -326,6 +330,10 @@ impl InstagramPlatform for FakePlatform {
             sign_outs.fetch_add(1, Ordering::SeqCst);
             async {}.boxed()
         })
+    }
+
+    fn running_browsers(&self) -> RunningBrowsers {
+        self.0.running.clone()
     }
 }
 
@@ -781,6 +789,44 @@ async fn the_accounts_look_at_the_session_waits_for_a_sign_out_under_way() {
     let told: Vec<bool> = app.told().into_iter().map(|s| s.signed_in).collect();
     assert_eq!(told, [true, false]);
     app.quit().await;
+}
+
+/// The quit waits for the platform's browsers still being torn down (a sign-in window it closed, a read it called
+/// off), so the runtime's end doesn't cut a teardown short; for a while only (3 s), then it goes on without them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_quit_waits_a_while_for_browsers_still_being_torn_down() {
+    let fake = Arc::new(Fake::nothing());
+    let app = start_fake(&fake).await;
+    let tearing_down = fake.running.count();
+    let core = app.core.clone();
+    let quitting = tokio::spawn(async move { core.shutdown().await });
+    // a negative check: a short settle, then the quit still waits
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!quitting.is_finished());
+    let let_go = std::time::Instant::now();
+    drop(tearing_down);
+    tokio::time::timeout(Duration::from_secs(2), quitting)
+        .await
+        .expect("the quit went on waiting")
+        .unwrap()
+        .unwrap();
+    assert!(let_go.elapsed() < Duration::from_secs(2));
+    drop(app);
+
+    // a teardown that never ends holds the quit 3 s at most
+    let fake = Arc::new(Fake::nothing());
+    let app = start_fake(&fake).await;
+    let _stuck = fake.running.count();
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(10), app.core.shutdown())
+        .await
+        .expect("the quit hung")
+        .unwrap();
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(3) && took < Duration::from_secs(5),
+        "{took:?}"
+    );
 }
 
 /// The sign-in window doesn't hold the quit: it closes, and the sign-in answers that TurboDL is quitting.

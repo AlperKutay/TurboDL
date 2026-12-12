@@ -119,6 +119,13 @@ impl Rig {
             "a browser profile was left in {}",
             dir.display()
         );
+        // and none of the rig's browsers is counted as running (what the app's quit waits for)
+        let running = self.browser.running();
+        assert!(
+            wait_for(Duration::from_secs(20), || running.now() == 0).await,
+            "{} browsers still counted as running",
+            running.now()
+        );
         // the job's processes end a moment after the kill
         let browsers = || {
             processes_running_from(dir)
@@ -1005,6 +1012,11 @@ async fn no_browser_is_a_clear_message() {
     // the sign-in window says so too, instead of looking closed
     let error = browser.sign_in(None, &[]).await.unwrap_err();
     assert!(error.starts_with("Couldn't start the browser"), "{error}");
+    // the profiles made for them are removed off the runtime's threads, a moment later
+    let running = browser.running();
+    tokio::time::timeout(Duration::from_secs(20), running.none_left())
+        .await
+        .expect("still counted as running");
     assert!(std::fs::read_dir(profiles.path()).unwrap().next().is_none());
 }
 
