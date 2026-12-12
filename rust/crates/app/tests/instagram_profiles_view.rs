@@ -144,7 +144,18 @@ fn backed_up_profiles_are_listed_newest_run_first_and_removed_after_asking() {
         .unwrap()
         .with_timezone(&chrono::Local)
         .format("%d/%m/%Y");
-    assert!(has(&out, &format!("3 saved · last backup {day}")));
+    let line = top(&out, &format!("3 saved · last backup {day}")).rect;
+    // the row reads left to right: the names, then the line at its right end, both inside the window
+    let names = nodes(&out, "@demo.plain")
+        .into_iter()
+        .map(|n| n.rect)
+        .min_by(|a, b| a.width().total_cmp(&b.width()))
+        .unwrap();
+    assert!(names.min.x > 300.0, "names at {names:?}");
+    assert!(
+        line.min.x > names.max.x,
+        "line at {line:?}, names at {names:?}"
+    );
     // demo.person's Remove asks first; Cancel leaves it
     let person = top(&out, "@demo.person").rect;
     let remove = |out: &FullOutput| {

@@ -268,7 +268,9 @@ fn profile_row(ui: &mut egui::Ui, pictures: &Pictures, entry: &ProfileEntry) -> 
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(width - 20.0);
-            ui.horizontal(|ui| {
+            // left to right, whatever the row it sits in (its Remove is laid out from the right)
+            let size = vec2(width - 20.0, 56.0);
+            ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 let (rect, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
                 let texture = entry
