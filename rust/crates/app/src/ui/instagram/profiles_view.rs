@@ -294,21 +294,9 @@ impl Question {
     /// `Some(true)`: Remove; `Some(false)`: Cancel.
     fn show(ui: &mut egui::Ui, width: f32) -> Option<bool> {
         let p = palette_of(ui);
-        let one_line = Self::width(ui) <= width + 0.5;
-        let words = egui::WidgetText::from(RichText::new(ASK_REMOVE).color(p.text)).into_galley(
-            ui,
-            Some(egui::TextWrapMode::Wrap),
-            width,
-            egui::TextStyle::Body,
-        );
-        let line = ui.text_style_height(&egui::TextStyle::Body);
-        let height = if one_line {
-            line
-        } else {
-            words.size().y + ui.spacing().item_spacing.y + line
-        };
         let mut answer = None;
         let links = |ui: &mut egui::Ui, answer: &mut Option<bool>| {
+            ui.spacing_mut().item_spacing.x = QUESTION_GAP;
             if link_button(ui, "Remove") {
                 *answer = Some(true);
             }
@@ -316,16 +304,31 @@ impl Question {
                 *answer = Some(false);
             }
         };
+        let words = RichText::new(ASK_REMOVE).color(p.text);
+        if Self::width(ui) <= width + 0.5 {
+            // on the row's own line, each centred on it
+            ui.spacing_mut().item_spacing.x = QUESTION_GAP;
+            ui.label(words);
+            links(ui, &mut answer);
+            return answer;
+        }
+        // the words wrapped, the links under them: the whole measured first, to centre it
+        let words = egui::WidgetText::from(words).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Wrap),
+            width,
+            egui::TextStyle::Body,
+        );
+        let spacing = ui.spacing();
+        let links_height = spacing
+            .interact_size
+            .y
+            .max(ui.text_style_height(&egui::TextStyle::Body));
+        let height = words.size().y + spacing.item_spacing.y + links_height;
         ui.allocate_ui_with_layout(vec2(width, height), Layout::top_down(Align::Min), |ui| {
             ui.set_width(width);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = QUESTION_GAP;
-                ui.add(Label::new(words));
-                if !one_line {
-                    ui.end_row();
-                }
-                links(ui, &mut answer);
-            });
+            ui.add(Label::new(words));
+            ui.horizontal(|ui| links(ui, &mut answer));
         });
         answer
     }

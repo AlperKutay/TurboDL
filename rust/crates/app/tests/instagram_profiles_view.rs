@@ -215,6 +215,28 @@ fn backed_up_profiles_are_listed_newest_run_first_and_removed_after_asking() {
         "{question:?} beside {asking:?}"
     );
     assert_eq!(row_of(&out, "demo.plain"), plain, "the other row stays");
+    // a wide window: the question and its links on one line, centred on the row
+    s.size = Vec2::new(1500.0, 700.0);
+    s.frame(vec![]);
+    let out = s.frame(vec![]);
+    let wide = row_of(&out, "demo.person");
+    assert!((wide.min.x - person.min.x).abs() < 0.5, "{wide:?}");
+    let question = top(&out, ASK_REMOVE).rect;
+    assert!(question.height() < 20.0, "one line: {question:?}");
+    assert!(question.min.x > wide.max.x, "{question:?} beside {wide:?}");
+    let links = [remove_beside(&out, wide), top(&out, "Cancel").rect];
+    for link in [question].iter().chain(&links) {
+        assert!(
+            (link.center().y - wide.center().y).abs() < 1.5,
+            "{link:?} beside {wide:?}"
+        );
+        assert!(link.max.x <= 1500.0, "{link:?}");
+    }
+    assert!(
+        links[0].min.x > question.max.x,
+        "{links:?} after {question:?}"
+    );
+    assert!(links[1].min.x > links[0].max.x, "{links:?}");
     // a narrow window: the question wraps rather than squeeze the row
     s.size = Vec2::new(760.0, 700.0);
     s.frame(vec![]);
