@@ -106,7 +106,7 @@ fn ends(job: &JobRecord, outcome: std::thread::Result<()>) {
 }
 
 /// A panic's message, as a thrown error's.
-fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
     panic
         .downcast_ref::<&str>()
         .map(|s| (*s).to_string())
@@ -132,8 +132,13 @@ impl Jobs {
     }
 
     /// Starts a job for `request`; the job as it was created. Its runner runs here up to its first wait, as the TS
-    /// one does (a profile job takes its place in the lane before this returns), then on a task of its own. Needs a
-    /// Tokio runtime; call it with nothing locked that the job's listeners take, as they may hear of it at once.
+    /// one does (a profile job takes its place in the lane before this returns), then on a task of its own.
+    ///
+    /// The runner's first steps run in the caller, and may go further than the TS's first `await` (a Rust future
+    /// that is ready doesn't wait): they may end the job and tell its listeners before this returns. So:
+    /// - never call it holding a lock the job's listeners (or `create_followed`'s listener) take: it deadlocks;
+    /// - call it only from a Tokio runtime task, never from the UI thread: the runner's first steps may take as long
+    ///   as a page read that happens to be ready, and need the runtime.
     pub fn create(&self, request: JobRequest) -> Job {
         self.start(request, None).0
     }

@@ -19,6 +19,7 @@ use super::backup_follower::BackupFollower;
 use super::follow_downloads::{FollowOutcome, follow_downloads};
 use super::job_record::{JobOutcome, JobRecord};
 use super::model::JobReason;
+use super::registry::panic_text;
 use crate::format::format_bytes;
 use crate::instagram::backup::{BackupState, BackupView};
 use crate::instagram::backups::{BackupPlan, Backups, StartReason, StartResult};
@@ -210,7 +211,10 @@ async fn profile_job(job: &JobRecord, username: &str, deps: &InstagramJobDeps) {
     let mut missed_posts = 0;
     if parts.posts {
         let start = || profiles.start_backup(username, &kinds);
-        let plan = plan_told(job, profiles, username);
+        let plan = plan_told(job, {
+            let (profiles, username) = (profiles.clone(), username.to_string());
+            move || profiles.plan(&username)
+        });
         match backup(job, deps, &start, Some(plan), Some(&mut sign_in_only)).await {
             Part::Ended => return,
             Part::Refused { error, reason } => return refused(job, deps, &error, reason),
@@ -271,14 +275,38 @@ async fn profile_job(job: &JobRecord, username: &str, deps: &InstagramJobDeps) {
 
 /// The posts' plan, told as a warning once the backup runs (it reads the ledger and the disk: off the runtime's
 /// threads).
-fn plan_told(job: &JobRecord, profiles: &ProfileService, username: &str) -> BoxFuture<'static, ()> {
-    let (job, profiles, username) = (job.clone(), profiles.clone(), username.to_string());
+fn plan_told(
+    job: &JobRecord,
+    plan: impl FnOnce() -> BackupPlan + Send + 'static,
+) -> BoxFuture<'static, Result<(), String>> {
+    let job = job.clone();
     async move {
-        if let Ok(plan) = tokio::task::spawn_blocking(move || profiles.plan(&username)).await {
-            job.warn(&plan_warning(&plan));
+        match tokio::task::spawn_blocking(plan).await {
+            Ok(plan) => {
+                job.warn(&plan_warning(&plan));
+                Ok(())
+            }
+            // the TS `profiles.plan` throws into the runner, which ends the job failed with its message
+            Err(failed) if failed.is_panic() => Err(panic_text(&*failed.into_panic())),
+            Err(failed) => Err(failed.to_string()),
         }
     }
     .boxed()
+}
+
+/// What told once the backup runs came to: false when it failed, the job ended failed with its error (the TS
+/// runner's throw).
+async fn started(job: &JobRecord, started: Option<BoxFuture<'static, Result<(), String>>>) -> bool {
+    match started {
+        Some(started) => match started.await {
+            Ok(()) => true,
+            Err(error) => {
+                job.end(JobOutcome::failed(JobReason::Error, error));
+                false
+            }
+        },
+        None => true,
+    }
 }
 
 /// Saved: the account's own collections picked by name (or all of them), backed up one after another.
@@ -361,7 +389,7 @@ async fn backup(
     job: &JobRecord,
     deps: &InstagramJobDeps,
     start: Start<'_>,
-    started: Option<BoxFuture<'static, ()>>,
+    started: Option<BoxFuture<'static, Result<(), String>>>,
     sign_in_only: Option<&mut u64>,
 ) -> Part {
     let (lane, pacer) = (&deps.lane, &deps.pacer);
@@ -386,6 +414,12 @@ async fn backup(
                     follower.listen();
                     let answer = start().await;
                     if answer.is_ok() {
+                        // A window the TS doesn't have (one thread there): between `Backups::start` answering Ok and
+                        // this bind, the service still keeps the run's page and writes the Profiles list's file. Were
+                        // the job's run to end in that window and another backup (a screen's) start in the slot,
+                        // `bind` would take the other run's target and settling: the job would follow that run, end
+                        // as it ends, and lose its own run's last view. Closing it needs `Backups::start` to hand back
+                        // the run it started, through every service's start: not done here.
                         follower.bind();
                     } else {
                         follower.close();
@@ -409,8 +443,8 @@ async fn backup(
             // running before anything the backup reported is told
             job.start();
             follower.claim();
-            if let Some(started) = started {
-                started.await;
+            if !self::started(job, started).await {
+                return Part::Ended;
             }
             let view = follower.settled().await;
             finished(job, deps, view.as_ref(), sign_in_only)
@@ -642,5 +676,54 @@ fn described(collection: &SavedCollection) -> String {
     match collection.count {
         Some(count) => format!("{} ({count} posts)", collection.name),
         None => collection.name.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::model::{JobKind, JobRequest, JobState};
+
+    fn job() -> JobRecord {
+        JobRecord::new(
+            "j1",
+            JobRequest::url("https://www.instagram.com/sample.user/"),
+            JobKind::InstagramProfile,
+            Arc::new(|| 0),
+        )
+    }
+
+    fn plan() -> BackupPlan {
+        BackupPlan {
+            count: Some(3),
+            bytes: None,
+            free_bytes: None,
+            large: false,
+            resumes: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn tells_the_posts_plan_once_the_backup_runs() {
+        let job = job();
+        assert!(started(&job, Some(plan_told(&job, plan))).await);
+        assert_eq!(job.view().warnings, ["Backing up 3 posts."]);
+        assert!(!job.is_ended());
+    }
+
+    #[tokio::test]
+    async fn ends_the_job_failed_when_its_plan_cant_be_read_as_the_ts_runners_throw_does() {
+        let job = job();
+        let told = plan_told(&job, || -> BackupPlan { panic!("The disk is gone.") });
+        assert!(!started(&job, Some(told)).await);
+        let view = job.view();
+        assert_eq!(
+            (view.state, view.reason, view.error.as_deref()),
+            (
+                JobState::Failed,
+                Some(JobReason::Error),
+                Some("The disk is gone.")
+            )
+        );
     }
 }

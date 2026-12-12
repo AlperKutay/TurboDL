@@ -158,7 +158,8 @@ impl Inner {
                         }
                     }
                     Pending::Ended(job) => {
-                        // the lane gives up the job's turn before anyone hears of the end
+                        // the listeners heard `end` (it was queued before this); now the lane gives up the job's turn,
+                        // and only then does `ended()` resolve: whoever awaits it finds the lane free
                         self.lane.end();
                         self.ended.send_replace(Some(job));
                     }
