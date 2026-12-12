@@ -1020,7 +1020,7 @@ async fn the_start_sweep_keeps_a_running_browser_s_profile_and_removes_left_ones
         html(r#"<script type="application/json">{"still":1}</script>"#),
     );
     // a profiles folder with a space and non-ASCII letters in its path, as under a user's own folder
-    let root = rig.profiles.path().join("Çalışma ü");
+    let root = rig.profiles.path().join("Ünïcødé ü");
     let browser = CdpBrowser::new(BrowserOptions {
         executable: test_browser(),
         test_site: Some(rig.base.clone()),

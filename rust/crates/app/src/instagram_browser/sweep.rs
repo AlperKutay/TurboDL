@@ -538,9 +538,9 @@ mod tests {
         );
         assert_eq!(
             data_dirs(
-                r#""C:\E\msedge.exe" --type=utility --user-data-dir="C:\U\ü ş\turbodl-browser-x" --skip"#
+                r#""C:\E\msedge.exe" --type=utility --user-data-dir="C:\U\ü é\turbodl-browser-x" --skip"#
             ),
-            [r"C:\U\ü ş\turbodl-browser-x"]
+            [r"C:\U\ü é\turbodl-browser-x"]
         );
         assert_eq!(
             data_dirs(
@@ -670,7 +670,7 @@ mod tests {
     fn the_listing_keeps_non_ascii_command_lines_as_they_are() {
         // a process whose command line holds a path with a space and non-ASCII letters, as a profile under a user's
         // own folder would; the process itself (no child of its own) is what is listed and killed
-        let marker = "--user-data-dir=/tmp/Çalışma ü ş 中/turbodl-browser-ğ";
+        let marker = "--user-data-dir=/tmp/Ünïcødé ü 中/turbodl-browser-é";
         #[cfg(windows)]
         let mut child = {
             use std::os::windows::process::CommandExt;
