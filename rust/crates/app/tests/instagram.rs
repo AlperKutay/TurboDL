@@ -584,9 +584,9 @@ async fn a_session_the_keyring_refuses_is_kept_in_memory_and_said_to_be() {
     assert_eq!(app.told(), [in_memory]);
     // the older session is gone from disk: the next start can't read it back
     assert!(!file.exists());
-    // a sign-out leaves nothing to say
+    // a sign-out leaves nothing to say, and nothing kept in memory only
     app.core.instagram_sign_out().await.unwrap();
-    assert_eq!(app.core.snapshot().instagram.session_note, None);
+    assert_eq!(app.core.snapshot().instagram, InstagramState::default());
     app.quit().await;
 }
 
@@ -1323,7 +1323,10 @@ async fn a_read_that_panics_answers_nothing_and_the_picker_reads_again() {
         .await
         .unwrap();
     assert_eq!(first, Some(InstagramFindResult::Nothing));
+    // no read is left under way for it
+    assert_eq!(app.core.instagram_reads_under_way(), 0);
     assert!(is_items(&app.core.find_instagram(&id).await));
+    assert_eq!(app.core.instagram_reads_under_way(), 0);
     app.quit().await;
 }
 

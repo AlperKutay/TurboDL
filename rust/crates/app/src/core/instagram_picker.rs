@@ -130,6 +130,12 @@ impl AppCore {
         lock(&self.instagram.open_request).take()
     }
 
+    /// Tests only: the pickers' page reads still kept as under way.
+    #[doc(hidden)]
+    pub fn instagram_reads_under_way(&self) -> usize {
+        self.instagram.pickers().searches.len()
+    }
+
     /// The Instagram picker `pending_id`; `None` when it is gone or of another kind.
     pub fn get_pending_instagram(&self, pending_id: &str) -> Option<PendingInstagram> {
         self.pending.get_instagram(pending_id)

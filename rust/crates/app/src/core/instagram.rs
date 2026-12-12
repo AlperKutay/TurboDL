@@ -127,15 +127,8 @@ pub(crate) struct Instagram {
     pub(crate) screen: ScreenBackups,
     pub(crate) lists: ProfileLists,
     pub(crate) list_file: Arc<ProfileListFile>,
-    /// What the windows show of the session, kept here so the UI thread never waits on the session's lock (a
-    /// sign-in holds it while the keyring saves).
-    signed_in: AtomicBool,
-    /// No keyring at start, or the last session taken couldn't be saved in it.
-    memory_only: AtomicBool,
-    /// No keyring at start: a session that is saved again is still kept in memory only.
-    no_keyring: bool,
-    /// What the windows should know about the kept session (`InstagramState::session_note`).
-    note: Mutex<Option<String>>,
+    /// What the windows show of the session, kept apart so the UI thread never waits on the session's lock.
+    view: Arc<SessionView>,
     /// What each open picker was shown, where its page landed, and its read under way.
     pub(super) pickers: Mutex<Pickers>,
     /// The screen the last link asked for, until the main window takes it (TS `openRequest`).
@@ -328,42 +321,20 @@ impl Instagram {
             screen,
             lists,
             list_file,
-            signed_in: AtomicBool::new(signed_in),
-            memory_only: AtomicBool::new(loaded.memory_only),
-            no_keyring: loaded.memory_only,
-            note: Mutex::new(loaded.note),
+            view: Arc::new(SessionView {
+                signed_in: AtomicBool::new(signed_in),
+                memory_only: AtomicBool::new(loaded.memory_only),
+                no_keyring: loaded.memory_only,
+                note: Mutex::new(loaded.note),
+            }),
             pickers: Mutex::default(),
             open_request: Mutex::default(),
         }
     }
 
-    /// Keeps whether a session is kept and whether it is in memory only (`saved`: how the last one taken was
-    /// saved, `Err` with what to tell; `None`: nothing was saved); true when anything the windows show changed.
-    fn set_state(&self, signed_in: bool, saved: Option<Result<(), String>>) -> bool {
-        let mut changed = self.signed_in.swap(signed_in, Ordering::SeqCst) != signed_in;
-        if let Some(saved) = saved {
-            let memory_only = self.no_keyring || saved.is_err();
-            changed |= self.memory_only.swap(memory_only, Ordering::SeqCst) != memory_only;
-            changed |= self.set_note(saved.err());
-        }
-        changed
-    }
-
-    /// Keeps what the windows should know about the session; true when it changed.
-    fn set_note(&self, note: Option<String>) -> bool {
-        let mut kept = lock(&self.note);
-        let changed = *kept != note;
-        *kept = note;
-        changed
-    }
-
     /// What the windows show of the session (never waits on the session's lock).
     pub(crate) fn state(&self) -> InstagramState {
-        InstagramState {
-            signed_in: self.signed_in.load(Ordering::SeqCst),
-            memory_only: self.memory_only.load(Ordering::SeqCst),
-            session_note: lock(&self.note).clone(),
-        }
+        self.view.state()
     }
 
     /// TS `shutdown`'s Instagram steps, in its order: the list first (the profile it is at comes back as waiting,
@@ -387,6 +358,12 @@ impl Instagram {
 /// not be known yet (after a restart Saved's collections come from their file, with no request that would ask
 /// for it): each fetch asks for the agent first, in the run's own task, which may start a short headless browser
 /// the first time (never while the app starts). One point for every start and Continue.
+///
+/// An agent that can't be had (no browser) is not kept: each fetch asks again (quickly: with no browser installed
+/// nothing is started) and goes out with the Referer alone, as the cookie-less CDN allows. That is out of reach in a
+/// real run today: a backup's posts come from a page the browser read (a profile) or from Saved's REST calls, which
+/// need the agent first (`SavedClient` refuses without it), so a run that gets as far as its fetches had its agent;
+/// only a browser removed during the run would get here.
 struct AgentFetch {
     fetch: Arc<dyn MediaFetch>,
     agent: Agent,
@@ -428,6 +405,46 @@ fn cdn_headers(agent: &str) -> Headers {
     headers
 }
 
+/// What the windows show of the session. A writer of the session (a sign-in, a sign-out) changes it before it
+/// lets go of the writers' gate, so the state shown is the last writer's.
+struct SessionView {
+    signed_in: AtomicBool,
+    /// No keyring at start, or the session kept couldn't be saved in it.
+    memory_only: AtomicBool,
+    /// No keyring at start: a session that is saved again is still kept in memory only.
+    no_keyring: bool,
+    /// What the windows should know about the kept session (`InstagramState::session_note`).
+    note: Mutex<Option<String>>,
+}
+
+impl SessionView {
+    /// Whether a session is kept; true when that changed.
+    fn set_signed_in(&self, signed_in: bool) -> bool {
+        self.signed_in.swap(signed_in, Ordering::SeqCst) != signed_in
+    }
+
+    /// The session kept now and how it is kept: `Ok` when it is in the keyring as far as there is one (or nothing
+    /// is kept at all), `Err` with what to tell when it is in memory only; true when anything shown changed.
+    fn set_kept(&self, signed_in: bool, kept: Result<(), String>) -> bool {
+        let mut changed = self.set_signed_in(signed_in);
+        let memory_only = self.no_keyring || kept.is_err();
+        changed |= self.memory_only.swap(memory_only, Ordering::SeqCst) != memory_only;
+        let note = kept.err();
+        let mut shown = lock(&self.note);
+        changed |= *shown != note;
+        *shown = note;
+        changed
+    }
+
+    fn state(&self) -> InstagramState {
+        InstagramState {
+            signed_in: self.signed_in.load(Ordering::SeqCst),
+            memory_only: self.memory_only.load(Ordering::SeqCst),
+            session_note: lock(&self.note).clone(),
+        }
+    }
+}
+
 /// The session, read (a writer holds it only while it saves).
 pub(crate) fn read(session: &SharedSession) -> std::sync::RwLockReadGuard<'_, InstagramSession> {
     session.read().unwrap_or_else(|e| e.into_inner())
@@ -441,36 +458,39 @@ impl AppCore {
     /// couldn't be saved is kept in memory all the same (said on stderr, and the windows are told it is
     /// memory-only). True when the jar held a session.
     pub(crate) async fn take_instagram_session(&self, jar: Vec<BrowserCookie>) -> bool {
-        let (session, writer) = (
+        let (session, writer, view) = (
             self.instagram.session.clone(),
             self.instagram.writer.clone(),
+            self.instagram.view.clone(),
         );
         let taken = self
             .blocking(move || {
                 let _writer = writer.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(mine) = InstagramSession::session_in(&jar) else {
-                    return (Ok(false), read(&session).signed_in());
+                    // a jar without a session changes nothing kept
+                    return (false, false);
                 };
                 // sealed and written under the gate only: readers go on with the session as it was meanwhile
                 let file = read(&session).writer();
-                let saved = file.save(&mine);
-                let mut session = session.write().unwrap_or_else(|e| e.into_inner());
-                session.set_cookies(mine);
-                (saved.map(|()| true), session.signed_in())
+                let saved = file.save(&mine).map_err(|err| {
+                    let note = unsaved_note(&err);
+                    eprintln!("{note}");
+                    note
+                });
+                let signed_in = {
+                    let mut session = session.write().unwrap_or_else(|e| e.into_inner());
+                    session.set_cookies(mine);
+                    session.signed_in()
+                };
+                // shown before the gate is let go: the last writer's state is the one shown
+                (true, view.set_kept(signed_in, saved))
             })
             .await;
-        let (taken, signed_in, saved) = match taken {
-            // a jar without a session changes nothing kept
-            Ok((Ok(taken), signed_in)) => (taken, signed_in, taken.then_some(Ok(()))),
-            Ok((Err(err), signed_in)) => {
-                let note = unsaved_note(&err);
-                eprintln!("{note}");
-                (true, signed_in, Some(Err(note)))
-            }
+        let Ok((taken, changed)) = taken else {
             // the runtime is shutting down
-            Err(_) => return false,
+            return false;
         };
-        if self.instagram.set_state(signed_in, saved) {
+        if changed {
             self.emit(CoreEvent::Instagram(self.instagram.state()));
         }
         taken
@@ -516,10 +536,24 @@ impl AppCore {
     /// Every step runs; `Err` says what couldn't be removed (a file, the key).
     pub async fn instagram_sign_out(&self) -> Result<(), String> {
         let cleared = self.instagram.saved.sign_out().await;
-        let signed_in = read(&self.instagram.session).signed_in();
-        // nothing kept, nothing to say of it
-        let noted = self.instagram.set_note(None);
-        if self.instagram.set_state(signed_in, None) || noted {
+        let (session, writer, view) = (
+            self.instagram.session.clone(),
+            self.instagram.writer.clone(),
+            self.instagram.view.clone(),
+        );
+        // shown under the gate: a sign-in that came after the sign-out is the last writer, and stays shown
+        let changed = self
+            .blocking(move || {
+                let _writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+                if read(&session).signed_in() {
+                    return false;
+                }
+                // nothing kept: nothing in memory only, nothing to say of it
+                view.set_kept(false, Ok(()))
+            })
+            .await
+            .unwrap_or(false);
+        if changed {
             self.emit(CoreEvent::Instagram(self.instagram.state()));
         }
         cleared.map_err(|err| err.to_string())
@@ -527,7 +561,7 @@ impl AppCore {
 
     /// Tells the windows when the session came or went.
     pub(crate) fn instagram_session_changed(&self, signed_in: bool) {
-        if self.instagram.set_state(signed_in, None) {
+        if self.instagram.view.set_signed_in(signed_in) {
             self.emit(CoreEvent::Instagram(self.instagram.state()));
         }
     }
@@ -782,6 +816,17 @@ mod tests {
             self.agent.clone()
         }
 
+        // the demo's own answers: nothing here reaches the network
+        fn get(&self) -> Box<dyn turbodl_core::instagram::saved_client::HttpGet> {
+            self.demo.get()
+        }
+
+        fn collections(
+            &self,
+        ) -> Arc<dyn turbodl_core::instagram::saved_service::CollectionsSource> {
+            self.demo.collections()
+        }
+
         fn fetch(&self) -> Arc<dyn turbodl_core::instagram::backup::MediaFetch> {
             self.cdn.clone()
         }
@@ -842,6 +887,43 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("still held {} times", Arc::strong_count(&cdn) - 1);
+    }
+
+    /// An agent that can't be had (no browser): every fetch goes out with the Referer alone, asked again each time,
+    /// and the backup ends as it would with one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_backup_without_an_agent_fetches_with_the_referer_alone() {
+        use std::sync::atomic::AtomicUsize;
+        use turbodl_core::instagram::backup::BackupState;
+        let root = tempfile::tempdir().unwrap();
+        let cdn = Arc::new(Cdn::default());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::resolved_by(Arc::new({
+            let asked = asked.clone();
+            move || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                async { Err(turbodl_core::instagram::driver::NO_BROWSER.to_string()) }.boxed()
+            }
+        }));
+        let core = start(root.path(), Arc::new(CountedDemo::new(cdn.clone(), agent))).await;
+        let profiles = &core.instagram.profiles;
+        profiles.load("demo.person").await;
+        assert!(profiles.start_backup("demo.person", &BOTH).await.is_ok());
+        let view = backup_ends(&core).await;
+        assert_eq!((view.state, view.done), (BackupState::Finished, 6));
+        let seen = lock(&cdn.seen).clone();
+        assert_eq!(seen.len(), 6);
+        for headers in seen {
+            assert_eq!(
+                headers,
+                Headers::from([(
+                    "Referer".to_string(),
+                    "https://www.instagram.com/".to_string()
+                )])
+            );
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 6);
+        core.shutdown().await.unwrap();
     }
 
     /// The browser's agent is asked in the run, before its first fetch: a run started before anything asked for it
