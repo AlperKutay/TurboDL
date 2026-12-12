@@ -640,10 +640,13 @@ async fn tells_each_follower_everything_after_the_view_it_was_given_however_the_
 async fn tells_the_jobs_end_only_once_its_events_before_it_were_told() {
     let job = record();
     let slow_done = Arc::new(AtomicBool::new(false));
+    let (inside_tx, inside) = std::sync::mpsc::channel();
+    let inside_tx = Mutex::new(inside_tx);
     job.subscribe({
         let slow_done = slow_done.clone();
         move |e: &JobEvent| {
             if matches!(e.body, JobEventBody::File { .. }) {
+                let _ = inside_tx.lock().unwrap().send(());
                 std::thread::sleep(Duration::from_millis(50));
                 slow_done.store(true, Ordering::SeqCst);
             }
@@ -654,7 +657,8 @@ async fn tells_the_jobs_end_only_once_its_events_before_it_were_told() {
         let job = job.clone();
         std::thread::spawn(move || job.file(Path::new("/a"), Some(false)))
     };
-    std::thread::sleep(Duration::from_millis(10));
+    // the file is being told (the listener is inside) before the job ends
+    inside.recv_timeout(Duration::from_secs(10)).unwrap();
     // ended from another thread while the file is still being told: the end waits for it
     job.end(JobOutcome::done());
     let _ = ended.await;

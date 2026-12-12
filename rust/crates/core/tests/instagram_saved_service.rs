@@ -730,6 +730,7 @@ async fn a_sign_in_during_a_sign_out_waits_until_the_key_is_forgotten() {
             session.write().unwrap().take(&session_jar("new")).unwrap()
         }
     });
+    // a negative check: a short settle, and the sign-in hasn't saved (the order below proves it waited)
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(store.did(), ["forget"]);
     go.send(()).unwrap();

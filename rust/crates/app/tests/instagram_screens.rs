@@ -77,6 +77,17 @@ impl Gate {
         let mut open = self.0.subscribe();
         let _ = open.wait_for(|open| *open).await;
     }
+
+    /// Waits a moment for `n` reads to be waiting at the gate (each one waiting holds a receiver).
+    async fn until_waited_on(&self, n: usize) {
+        for _ in 0..500 {
+            if self.0.receiver_count() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{n} reads never waited: {}", self.0.receiver_count());
+    }
 }
 
 /// A demo profile's page, saying when it closes; its profile and its pages wait at its gates, and its profile fails
@@ -1866,6 +1877,7 @@ async fn refuses_a_list_with_a_bad_wait_or_nothing_to_save() {
         app.core.start_profile_list(list(&many)).await,
         Err("A list can hold at most 1,000 profiles.".to_string())
     );
+    // a negative check: a short settle, then nothing was started
     tokio::time::sleep(Duration::from_millis(100)).await;
     let snapshot = app.core.snapshot();
     assert_eq!(snapshot.profile_list, None);
@@ -1963,7 +1975,7 @@ async fn shows_a_list_kept_from_before_a_restart_as_stopped_and_forgets_it_with_
             progress: None,
         })
     );
-    // nothing runs by itself
+    // nothing runs by itself (a negative check: a short settle)
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(app.core.instagram_jobs().is_empty());
     app.drain();
@@ -1989,7 +2001,7 @@ async fn shows_a_list_kept_from_before_a_restart_as_stopped_and_forgets_it_with_
         Err("The list has finished.".to_string())
     );
     assert_eq!(app.core.close_profile_list().await, Ok(()));
-    // the deletion holds: no write still pending brings the file back
+    // the deletion holds: no write still pending brings the file back (a negative check: a short settle)
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(!file.exists());
     assert_eq!(app.list_told().0.last(), Some(&None));
@@ -2157,7 +2169,8 @@ async fn keeps_a_running_signed_out_backups_page_when_signed_in_meanwhile() {
     let view = app.backup_ends().await;
     assert_eq!((view.state, view.done), (BackupState::Finished, 3));
     assert_eq!(pages.opened().len(), 1);
-    // once that backup ends, the screen's next load opens the profile afresh with the session
+    // once that backup ends, the screen's next load opens the profile afresh with the session (a negative check
+    // first: a short settle, and the page isn't closed before that load)
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(pages.closed().is_empty());
     app.core.profile_load("demo.open").await;
@@ -2298,17 +2311,13 @@ async fn the_lists_stop_stops_it_between_a_profiles_parts_the_screens_stop_doesn
     assert_eq!(app.core.instagram_jobs()[0].state, JobState::Running);
     let list_now = app.core.snapshot().profile_list.unwrap();
     assert_eq!((list_now.state, list_now.index), (ListState::Running, 0));
-    // the list's
-    let stopping = tokio::spawn({
-        let core = app.core.clone();
-        async move { core.stop_profile_list().await }
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // the list's: polled once, its cancel is in (it then waits for the job in flight) before the held page opens
+    let mut stopping = Box::pin(app.core.stop_profile_list());
+    assert!(futures_util::poll!(&mut stopping).is_pending());
     second.open();
     tokio::time::timeout(Duration::from_secs(10), stopping)
         .await
-        .expect("the list's Stop hung")
-        .unwrap();
+        .expect("the list's Stop hung");
     let jobs = app.core.instagram_jobs();
     assert_eq!(
         jobs.iter()
@@ -2362,7 +2371,7 @@ async fn a_screen_backup_waiting_for_its_start_answers_that_turbodl_is_quitting(
         .core
         .spawn(|core| async move { core.start_profile_backup("demo.person", POSTS_ONLY).await });
     pages.until_opened(1, 0).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    pages.reads.until_waited_on(1).await;
     assert_eq!(started.try_take(), None);
     let took = quit_timed(&app).await;
     assert!(took < Duration::from_secs(4), "the quit took {took:?}");
@@ -2401,7 +2410,8 @@ async fn the_screens_long_reads_are_called_off_when_the_app_quits() {
         .core
         .spawn(|core| async move { core.saved_page(SavedSource::All, None).await });
     pages.until_opened(opened, looked + 1).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // each of the six reads waits at the gate
+    pages.reads.until_waited_on(6).await;
     let took = quit_timed(&app).await;
     assert!(took < Duration::from_secs(4), "the quit took {took:?}");
     let failed = || SavedPageResult::Failed {

@@ -1264,6 +1264,8 @@ async fn slowed_while_waiting(listing: Vec<Vec<SavedPost>>) -> Rig {
         rig.service.start_backup("sample.user", KINDS).await,
         StartResult::Ok
     );
+    // the run's wait for the slot has no signal of its own: a short settle lets it get there first (on a slow
+    // machine the hold may come before it, and the run then meets the slow-down at its first ask instead)
     tokio::time::sleep(Duration::from_millis(20)).await;
     rig.pacer.hold();
     release.send(()).unwrap();

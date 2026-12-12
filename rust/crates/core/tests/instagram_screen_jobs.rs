@@ -804,6 +804,7 @@ async fn waits_its_turn_while_the_screens_backup_runs_then_starts() {
         s.r.jobs
             .create(JobRequest::url("https://www.instagram.com/other.user/"))
             .id;
+    // a negative check: a short settle, and the job still waits for the read slot
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(s.r.jobs.get(&id).unwrap().state, JobState::Queued);
     assert_eq!(s.opened(), ["sample.user"]);

@@ -6,7 +6,7 @@
 
 mod ig_shell;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use eframe::egui::FullOutput;
 use ig_shell::{Shell, has, has_text, numbered, top};
@@ -178,26 +178,28 @@ fn the_grid_asks_for_the_next_page_only_when_its_end_comes_into_view_and_its_pic
         s.ig.pictures.count()
     );
     s.ig.pictures.gate.open();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while s.ig.pictures.urls().len() < 8 {
-        assert!(Instant::now() < deadline, "the pictures on screen");
-        s.frame(vec![]);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // the tiles on screen: above the pick bar
+    let on_screen = |out: &FullOutput| {
+        let bar = top(out, "Next (0)").rect.min.y;
+        numbered(out, "Post")
+            .values()
+            .filter(|n| n.rect.min.y < bar)
+            .count()
+    };
+    let pictures = s.ig.pictures.clone();
+    let out = s.until("every picture on screen asked for", |out| {
+        pictures.urls().len() == on_screen(out)
+    });
+    let shown = on_screen(&out);
+    assert!((8..30).contains(&shown), "the page reaches past the screen");
+    // a negative check: a few more frames (a short settle), and nothing off screen is asked for
     for _ in 0..10 {
         s.frame(vec![]);
         std::thread::sleep(Duration::from_millis(5));
     }
-    // the tiles on screen: above the pick bar
     let out = s.frame(vec![]);
-    let bar = top(&out, "Next (0)").rect.min.y;
-    let on_screen = numbered(&out, "Post")
-        .values()
-        .filter(|n| n.rect.min.y < bar)
-        .count();
-    let shown = s.ig.pictures.urls().len();
-    assert!(on_screen < 30, "the page reaches past the screen");
-    assert_eq!(shown, on_screen, "only what is on screen");
+    assert_eq!(on_screen(&out), shown);
+    assert_eq!(s.ig.pictures.urls().len(), shown, "only what is on screen");
     // scrolled to the end: the next page
     let grid = numbered(&out, "Post")[&1].rect.center();
     for _ in 0..4 {

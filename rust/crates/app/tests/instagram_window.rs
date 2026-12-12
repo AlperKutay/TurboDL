@@ -345,12 +345,9 @@ fn each_tile_asks_for_its_picture_once_with_instagrams_referer_and_the_agent() {
     let mut s = Shell::start(false);
     open(&mut s, POST);
     items(&mut s);
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while s.ig.pictures.urls().len() < 3 {
-        assert!(std::time::Instant::now() < deadline, "the pictures");
-        s.frame(vec![]);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let pictures = s.ig.pictures.clone();
+    s.until("the three pictures asked for", |_| pictures.count() == 3);
+    // a negative check: a few more frames (a short settle), and none is asked for again
     for _ in 0..10 {
         s.frame(vec![]);
         std::thread::sleep(Duration::from_millis(5));
