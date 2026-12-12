@@ -8,5 +8,6 @@ pub mod instagram_job;
 pub mod job_record;
 pub mod kind;
 pub mod model;
+pub mod profile_lists;
 pub mod registry;
 pub mod screen_job;
