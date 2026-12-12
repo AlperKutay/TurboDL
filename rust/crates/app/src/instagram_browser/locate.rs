@@ -60,9 +60,39 @@ fn usable(path: &Path) -> bool {
     path.is_file()
 }
 
-/// The installed Chrome or Edge, Chrome first.
+/// Whether `path` is a snap package's browser, or leads to one: Ubuntu's `chromium` and `chromium-browser` are
+/// snaps (a link into `/snap`, or a short script that runs one), whose confinement likely keeps them out of the
+/// hidden folder in the home folder where TurboDL makes the browser profiles.
+fn is_snap(path: &Path) -> bool {
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if real.starts_with("/snap") {
+        return true;
+    }
+    // a wrapper script, not the browser itself (a browser is many megabytes)
+    let small = std::fs::metadata(&real).is_ok_and(|m| m.len() < 64 * 1024);
+    small
+        && std::fs::read(&real).is_ok_and(|bytes| {
+            bytes.starts_with(b"#!") && String::from_utf8_lossy(&bytes).contains("/snap/")
+        })
+}
+
+/// The first usable candidate that isn't a snap; a snap only when nothing else is there (it may still work).
+fn pick(
+    candidates: Vec<PathBuf>,
+    usable: impl Fn(&Path) -> bool,
+    is_snap: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let usable: Vec<PathBuf> = candidates.into_iter().filter(|p| usable(p)).collect();
+    usable
+        .iter()
+        .find(|p| !is_snap(p))
+        .or(usable.first())
+        .cloned()
+}
+
+/// The installed Chrome or Edge, Chrome first; a snap Chromium last.
 pub fn find_browser() -> Option<PathBuf> {
-    candidates().into_iter().find(|p| usable(p))
+    pick(candidates(), usable, is_snap)
 }
 
 #[cfg(test)]
@@ -82,6 +112,37 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn a_snap_chromium_is_taken_only_when_nothing_else_is_there() {
+        let snap = |p: &Path| p.starts_with("/snap");
+        let all = |_: &Path| true;
+        let both = vec![
+            PathBuf::from("/snap/bin/chromium"),
+            PathBuf::from("/usr/bin/google-chrome"),
+        ];
+        assert_eq!(
+            pick(both.clone(), all, snap),
+            Some(PathBuf::from("/usr/bin/google-chrome"))
+        );
+        assert_eq!(
+            pick(both, |p: &Path| p.starts_with("/snap"), snap),
+            Some(PathBuf::from("/snap/bin/chromium"))
+        );
+        assert_eq!(pick(Vec::new(), all, snap), None);
+    }
+
+    #[test]
+    fn a_script_that_runs_a_snap_is_a_snap() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = dir.path().join("chromium-browser");
+        std::fs::write(&wrapper, "#!/bin/sh\nexec /snap/bin/chromium \"$@\"\n").unwrap();
+        assert!(is_snap(&wrapper));
+        let other = dir.path().join("google-chrome");
+        std::fs::write(&other, "#!/bin/sh\nexec /opt/google/chrome/chrome \"$@\"\n").unwrap();
+        assert!(!is_snap(&other));
+        assert!(is_snap(Path::new("/snap/bin/chromium")));
     }
 
     #[cfg(windows)]
