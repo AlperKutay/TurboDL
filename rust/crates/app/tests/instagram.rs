@@ -1274,6 +1274,40 @@ async fn says_why_when_no_page_could_be_opened_for_the_picker() {
     app.quit().await;
 }
 
+/// TS: a read that throws answers "nothing". A finder that panics does too, and leaves the picker able to read
+/// again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_that_panics_answers_nothing_and_the_picker_reads_again() {
+    let server = server().await;
+    let found = items(&server);
+    let fake = Arc::new(Fake::new(Arc::new(move |look, _| {
+        let items = found.clone();
+        async move {
+            if look == 0 {
+                panic!("the page broke");
+            }
+            FindOutcome::Items {
+                items,
+                details: None,
+            }
+        }
+        .boxed()
+    })));
+    let mut app = start_fake(&fake).await;
+    app.link(POST, CaptureSource::Manual, None).await;
+    let id = app.opened().await;
+    let first = app.core.spawn({
+        let id = id.clone();
+        move |c| async move { c.find_instagram(&id).await }
+    });
+    let first = tokio::task::spawn_blocking(move || first.wait())
+        .await
+        .unwrap();
+    assert_eq!(first, Some(InstagramFindResult::Nothing));
+    assert!(is_items(&app.core.find_instagram(&id).await));
+    app.quit().await;
+}
+
 /// The picker's read doesn't hold the quit: it is called off.
 #[tokio::test(flavor = "multi_thread")]
 async fn quitting_calls_off_a_pickers_read() {

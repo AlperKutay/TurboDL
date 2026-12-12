@@ -9,9 +9,11 @@
 //! it.
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::MutexGuard;
 
+use futures_util::FutureExt;
 use tokio_util::sync::CancellationToken;
 use turbodl_core::instagram::finder::FindOutcome;
 use turbodl_core::instagram::folders::instagram_folder;
@@ -176,8 +178,12 @@ impl AppCore {
             (search, cookies)
         };
         let ((number, search), cookies) = search;
+        // TS: a read that throws answers nothing; a finder that panics does too, the picker free to read again
+        let read = AssertUnwindSafe(self.instagram.pages.find(&p.link, cookies, Some(&search)))
+            .catch_unwind()
+            .map(|read| read.unwrap_or(FindOutcome::Nothing));
         let outcome = tokio::select! {
-            outcome = self.instagram.pages.find(&p.link, cookies, Some(&search)) => Some(outcome),
+            outcome = read => Some(outcome),
             () = self.quitting.cancelled() => None,
         };
         let mut pickers = self.instagram.pickers();
