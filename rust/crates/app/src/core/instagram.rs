@@ -18,7 +18,7 @@ use std::time::Duration;
 use futures_util::FutureExt;
 use turbodl_core::engine::http::Headers;
 use turbodl_core::instagram::agent::Agent;
-use turbodl_core::instagram::backup::BackupView;
+use turbodl_core::instagram::backup::{BackupView, MediaFetch, SourceError};
 use turbodl_core::instagram::backups::{Backups, BackupsDeps};
 use turbodl_core::instagram::driver::SignInWindow;
 use turbodl_core::instagram::lane::{InstagramLane, LaneDeps};
@@ -157,7 +157,10 @@ impl Instagram {
         let ledgers = LedgerStore::new(data_dir.join("instagram-backups"));
         let backups = Backups::new(BackupsDeps {
             ledgers: Arc::new(ledgers.clone()),
-            fetch: platform.fetch(),
+            fetch: Arc::new(AgentFetch {
+                fetch: platform.fetch(),
+                agent: agent.clone(),
+            }),
             clock: clock.clone(),
             headers: Arc::new({
                 let agent = agent.clone();
@@ -349,6 +352,41 @@ impl Instagram {
     }
 }
 
+/// The backups' CDN fetches with the browser's agent. A run's headers are taken as it starts, when the agent may
+/// not be known yet (after a restart Saved's collections come from their file, with no request that would ask
+/// for it): each fetch asks for the agent first, in the run's own task, which may start a short headless browser
+/// the first time (never while the app starts). One point for every start and Continue.
+struct AgentFetch {
+    fetch: Arc<dyn MediaFetch>,
+    agent: Agent,
+}
+
+#[async_trait::async_trait]
+impl MediaFetch for AgentFetch {
+    async fn fetch(
+        &self,
+        url: &str,
+        file: &Path,
+        headers: &Headers,
+        progress: &(dyn Fn(f64) + Send + Sync),
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), SourceError> {
+        let agent = tokio::select! {
+            agent = self.agent.get() => agent,
+            // stopped meanwhile: the fetch sees it at once
+            () = cancel.cancelled() => String::new(),
+        };
+        if agent.is_empty() || headers.contains_key("User-Agent") {
+            return self.fetch.fetch(url, file, headers, progress, cancel).await;
+        }
+        let mut headers = headers.clone();
+        headers.insert("User-Agent".into(), agent);
+        self.fetch
+            .fetch(url, file, &headers, progress, cancel)
+            .await
+    }
+}
+
 /// What Instagram's CDN gets with every backup fetch (TS `Backups.deps.headers`): the agent once it is known.
 fn cdn_headers(agent: &str) -> Headers {
     let mut headers = Headers::new();
@@ -433,7 +471,8 @@ impl AppCore {
     }
 
     /// TS `instagramAccount`: whether a session is kept and, when Instagram says, the account's username (asked
-    /// once per session).
+    /// once per session). Asking Instagram needs the browser's agent: when no page of the browser ran yet, this may
+    /// start a short headless browser to learn it, once per run (the TS knew its agent from the start).
     pub async fn instagram_account(&self) -> InstagramAccount {
         let account = self.instagram.saved.account_info().await;
         // a session that expired since it was taken shows as gone
@@ -598,8 +637,13 @@ mod tests {
         assert!(!core.instagram.backups.is_running());
     }
 
-    /// The CDN stood in for: every item is a few bytes; held as long as anything holds the backups.
-    struct Cdn;
+    /// The CDN stood in for: every item is a few bytes, and the headers of each fetch are kept; held as long as
+    /// anything holds the backups. `holds`: each fetch waits until its run is stopped.
+    #[derive(Default)]
+    struct Cdn {
+        holds: bool,
+        seen: Mutex<Vec<Headers>>,
+    }
 
     #[async_trait::async_trait]
     impl turbodl_core::instagram::backup::MediaFetch for Cdn {
@@ -607,23 +651,81 @@ mod tests {
             &self,
             _url: &str,
             file: &Path,
-            _headers: &Headers,
+            headers: &Headers,
             _progress: &(dyn Fn(f64) + Send + Sync),
-            _cancel: &tokio_util::sync::CancellationToken,
+            cancel: &tokio_util::sync::CancellationToken,
         ) -> Result<(), turbodl_core::instagram::backup::SourceError> {
+            lock(&self.seen).push(headers.clone());
+            if self.holds {
+                cancel.cancelled().await;
+                return Err("Cancelled.".into());
+            }
             std::fs::write(file, b"item").map_err(Into::into)
         }
     }
 
-    /// The demo, its CDN shared with the test.
+    /// The demo's pages, saying which profiles were opened.
+    struct Opened {
+        pages: Arc<dyn ProfilePages>,
+        names: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProfilePages for Opened {
+        fn open(
+            &self,
+            username: &str,
+            cookies: Vec<BrowserCookie>,
+        ) -> Arc<dyn turbodl_core::instagram::profile_pages::ProfileSource> {
+            lock(&self.names).push(username.to_string());
+            self.pages.open(username, cookies)
+        }
+
+        fn open_tagged(
+            &self,
+            username: &str,
+            cookies: Vec<BrowserCookie>,
+        ) -> Arc<dyn turbodl_core::instagram::tagged_feed::TaggedSource> {
+            self.pages.open_tagged(username, cookies)
+        }
+
+        async fn find(
+            &self,
+            link: &turbodl_core::instagram::links::InstagramLink,
+            cookies: Vec<BrowserCookie>,
+            cancel: Option<&tokio_util::sync::CancellationToken>,
+        ) -> turbodl_core::instagram::finder::FindOutcome {
+            self.pages.find(link, cookies, cancel).await
+        }
+    }
+
+    /// The demo, its CDN, its opened pages and its agent shared with the test.
     struct CountedDemo {
         demo: DemoPlatform,
         cdn: Arc<Cdn>,
+        pages: Arc<Opened>,
+        agent: Agent,
+    }
+
+    impl CountedDemo {
+        fn new(cdn: Arc<Cdn>, agent: Agent) -> Self {
+            let demo = DemoPlatform::new("http://127.0.0.1:9", false);
+            let pages = Arc::new(Opened {
+                pages: demo.pages(),
+                names: Mutex::default(),
+            });
+            Self {
+                demo,
+                cdn,
+                pages,
+                agent,
+            }
+        }
     }
 
     impl InstagramPlatform for CountedDemo {
         fn pages(&self) -> Arc<dyn ProfilePages> {
-            self.demo.pages()
+            self.pages.clone()
         }
 
         fn sign_in_window(&self) -> Arc<dyn SignInWindow> {
@@ -632,6 +734,10 @@ mod tests {
 
         fn crypt(&self) -> Arc<dyn turbodl_core::instagram::session::Crypt> {
             self.demo.crypt()
+        }
+
+        fn agent(&self) -> Agent {
+            self.agent.clone()
         }
 
         fn fetch(&self) -> Arc<dyn turbodl_core::instagram::backup::MediaFetch> {
@@ -647,42 +753,43 @@ mod tests {
         }
     }
 
+    /// The backup's view once it no longer runs.
+    async fn backup_ends(core: &AppCore) -> BackupView {
+        use turbodl_core::instagram::backup::BackupState;
+        for _ in 0..500 {
+            if let Some(view) = core
+                .instagram
+                .backups
+                .view()
+                .filter(|v| v.state != BackupState::Running)
+            {
+                return view;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the backup didn't end: {:?}", core.instagram.backups.view());
+    }
+
+    const BOTH: [turbodl_core::instagram::media::InstagramMediaKind; 2] = [
+        turbodl_core::instagram::media::InstagramMediaKind::Image,
+        turbodl_core::instagram::media::InstagramMediaKind::Video,
+    ];
+
     /// The carry's cycle (the lane's `settled`, the backups, the last run, its page source, the reads, the lane)
     /// can only form once a profile's backup ran: after one, quit and dropped, nothing holds the backups (whose
     /// deps hold the CDN).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_profile_backup_run_leaves_no_cycle_once_quit_and_dropped() {
         use turbodl_core::instagram::backup::BackupState;
-        use turbodl_core::instagram::media::InstagramMediaKind;
         let root = tempfile::tempdir().unwrap();
-        let cdn = Arc::new(Cdn);
-        let platform = CountedDemo {
-            demo: DemoPlatform::new("http://127.0.0.1:9", false),
-            cdn: cdn.clone(),
-        };
+        let cdn = Arc::new(Cdn::default());
+        let platform = CountedDemo::new(cdn.clone(), Agent::default());
         let core = start(root.path(), Arc::new(platform)).await;
         let profiles = &core.instagram.profiles;
         profiles.load("demo.person").await;
-        let started = profiles
-            .start_backup(
-                "demo.person",
-                &[InstagramMediaKind::Image, InstagramMediaKind::Video],
-            )
-            .await;
+        let started = profiles.start_backup("demo.person", &BOTH).await;
         assert!(started.is_ok(), "{started:?}");
-        let mut view = None;
-        for _ in 0..500 {
-            view = core
-                .instagram
-                .backups
-                .view()
-                .filter(|v| v.state != BackupState::Running);
-            if view.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let view = view.expect("the backup didn't end");
+        let view = backup_ends(&core).await;
         assert_eq!((view.state, view.done), (BackupState::Finished, 6));
         core.shutdown().await.unwrap();
         drop(core);
@@ -693,5 +800,107 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("still held {} times", Arc::strong_count(&cdn) - 1);
+    }
+
+    /// The browser's agent is asked in the run, before its first fetch: a run started before anything asked for it
+    /// (after a restart, Saved's collections come from their file with no request) still shows the CDN the
+    /// browser's agent, as the TS always did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_backup_started_before_the_agent_was_known_sends_it_to_the_cdn() {
+        let root = tempfile::tempdir().unwrap();
+        let cdn = Arc::new(Cdn::default());
+        let agent = Agent::resolved_by(Arc::new(|| async { Ok("Browser/9".to_string()) }.boxed()));
+        let platform = CountedDemo::new(cdn.clone(), agent.clone());
+        let core = start(root.path(), Arc::new(platform)).await;
+        let profiles = &core.instagram.profiles;
+        profiles.load("demo.person").await;
+        assert_eq!(agent.known(), "");
+        assert!(profiles.start_backup("demo.person", &BOTH).await.is_ok());
+        backup_ends(&core).await;
+        let seen = lock(&cdn.seen).clone();
+        assert_eq!(seen.len(), 6);
+        for headers in seen {
+            assert_eq!(
+                headers.get("User-Agent").map(String::as_str),
+                Some("Browser/9")
+            );
+            assert_eq!(
+                headers.get("Referer").map(String::as_str),
+                Some("https://www.instagram.com/")
+            );
+        }
+        core.shutdown().await.unwrap();
+    }
+
+    /// TS "stops the list first when the app quits: the profile it was at runs again on Continue": a backup from
+    /// the screen runs, the list's first profile waits its turn; quitting stops the list before the backup, so the
+    /// backup's end lets no profile of the list start, and the profile it was at comes back as waiting.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quitting_stops_the_list_first_so_the_profile_it_was_at_runs_again_on_continue() {
+        use turbodl_core::instagram::options::ProfileSaveOptions;
+        let posts_only = ProfileSaveOptions {
+            highlights: false,
+            tagged: false,
+            ..DEFAULT_SAVE_OPTIONS
+        };
+        let root = tempfile::tempdir().unwrap();
+        let cdn = Arc::new(Cdn {
+            holds: true,
+            ..Cdn::default()
+        });
+        let platform = CountedDemo::new(cdn.clone(), Agent::default());
+        let pages = platform.pages.clone();
+        let core = start(root.path(), Arc::new(platform)).await;
+        let started = core
+            .instagram
+            .screen
+            .start_profile_backup("demo.person", &posts_only)
+            .await;
+        assert!(started.is_ok(), "{started:?}");
+        let lists = &core.instagram.lists;
+        lists
+            .begin(
+                ListStart {
+                    name: "friends.txt".into(),
+                    usernames: vec!["demo.plain".into(), "demo.person".into()],
+                    options: posts_only,
+                    wait: ListWait { min: 0, max: 0 },
+                },
+                true,
+            )
+            .unwrap();
+        for _ in 0..500 {
+            if lists.view().is_some_and(|l| {
+                l.state == ListState::Running
+                    && l.rows[0].state
+                        == turbodl_core::instagram::profile_list::ListRowState::Running
+            }) && !lock(&cdn.seen).is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        core.shutdown().await.unwrap();
+        let file = root.path().join("user").join("instagram-profile-list.json");
+        let kept: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        assert_eq!(kept["state"], "stopped");
+        assert_eq!(kept["index"], 0);
+        let rows: Vec<_> = kept["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["username"].clone(), r["state"].clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("demo.plain".into(), "waiting".into()),
+                ("demo.person".into(), "waiting".into())
+            ]
+        );
+        // no backup of the list's started while the app quit
+        assert!(!lock(&pages.names).contains(&"demo.plain".to_string()));
     }
 }
