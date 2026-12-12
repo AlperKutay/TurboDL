@@ -532,9 +532,24 @@ impl AppCore {
     /// start a short headless browser to learn it, once per run (the TS knew its agent from the start).
     pub async fn instagram_account(&self) -> InstagramAccount {
         let account = self.instagram.saved.account_info().await;
-        // a session that expired since it was taken shows as gone
-        let signed_in = read(&self.instagram.session).signed_in();
-        self.instagram_session_changed(signed_in);
+        // a session that expired since it was taken shows as gone; read and shown under the writers' gate (on a
+        // blocking thread: a writer holds it across a keyring call), so a sign-in or sign-out that ends meanwhile
+        // stays the last writer shown
+        let (session, writer, view) = (
+            self.instagram.session.clone(),
+            self.instagram.writer.clone(),
+            self.instagram.view.clone(),
+        );
+        let changed = self
+            .blocking(move || {
+                let _writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+                view.set_signed_in(read(&session).signed_in())
+            })
+            .await
+            .unwrap_or(false);
+        if changed {
+            self.emit(CoreEvent::Instagram(self.instagram.state()));
+        }
         account
     }
 
@@ -567,13 +582,6 @@ impl AppCore {
             self.emit(CoreEvent::Instagram(self.instagram.state()));
         }
         cleared.map_err(|err| err.to_string())
-    }
-
-    /// Tells the windows when the session came or went.
-    pub(crate) fn instagram_session_changed(&self, signed_in: bool) {
-        if self.instagram.view.set_signed_in(signed_in) {
-            self.emit(CoreEvent::Instagram(self.instagram.state()));
-        }
     }
 
     /// Every view of the backup going on (the backups' `on_backup`, called with no lock of theirs held, in the

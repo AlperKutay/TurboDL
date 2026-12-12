@@ -740,6 +740,49 @@ async fn a_sign_in_during_a_sign_out_is_saved_only_once_the_key_is_forgotten() {
     app.quit().await;
 }
 
+/// The account's look at the session shows what it read under the writers' gate: while a sign-out holds the gate
+/// (its key being forgotten) the look waits, so it can never show a session the sign-out has since forgotten.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_accounts_look_at_the_session_waits_for_a_sign_out_under_way() {
+    let store = Arc::new(FakeStore::new());
+    let fake = Arc::new(
+        Fake::nothing()
+            .signs_in(session_jar())
+            .with_crypt(store.clone()),
+    );
+    let mut app = start_fake(&fake).await;
+    assert_eq!(app.core.instagram_sign_in(None).await, Ok(true));
+    let (started_tx, started) = mpsc::channel();
+    let (go, release) = mpsc::channel();
+    *store.forgetting.lock().unwrap() = Some((started_tx, release));
+    let signing_out = app
+        .core
+        .spawn(|c| async move { c.instagram_sign_out().await });
+    tokio::task::spawn_blocking(move || started.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut looking = app
+        .core
+        .spawn(|c| async move { c.instagram_account().await });
+    // a negative check: a short settle, then the look still waits for the gate
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(looking.try_take().is_none());
+    go.send(()).unwrap();
+    let signed_out = tokio::task::spawn_blocking(move || signing_out.wait())
+        .await
+        .unwrap();
+    assert_eq!(signed_out, Some(Ok(())));
+    let looked = tokio::task::spawn_blocking(move || looking.wait())
+        .await
+        .unwrap();
+    assert!(looked.is_some());
+    assert!(!app.core.snapshot().instagram.signed_in);
+    let told: Vec<bool> = app.told().into_iter().map(|s| s.signed_in).collect();
+    assert_eq!(told, [true, false]);
+    app.quit().await;
+}
+
 /// The sign-in window doesn't hold the quit: it closes, and the sign-in answers that TurboDL is quitting.
 #[tokio::test(flavor = "multi_thread")]
 async fn quitting_closes_a_sign_in_window_left_open() {
