@@ -7,6 +7,7 @@ pub mod follow_downloads;
 pub mod instagram_job;
 pub mod job_record;
 pub mod kind;
+pub mod list_jobs;
 pub mod model;
 pub mod profile_lists;
 pub mod registry;
