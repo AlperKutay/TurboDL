@@ -96,10 +96,17 @@ impl Agent {
     }
 
     /// The agent, asked for first if it isn't known yet (one ask at a time); empty when it can't be had now, which
-    /// the next call asks again.
+    /// the next call asks again. For what carries no session (the CDN's fetches).
     pub async fn get(&self) -> String {
+        self.require().await.unwrap_or_default()
+    }
+
+    /// The agent, asked for first if it isn't known yet; `Err` with the reason (no browser, say) when it can't be
+    /// had now, which the next call asks again. For requests that carry the session: they must never go out with an
+    /// agent other than the browser's.
+    pub async fn require(&self) -> Result<String, String> {
         let Some(resolver) = &self.inner.resolver else {
-            return self.known();
+            return Ok(self.known());
         };
         let seen = self.inner.seen.as_ref().and_then(|seen| seen());
         let ask = || async move {
@@ -108,10 +115,7 @@ impl Agent {
                 None => resolver().await,
             }
         };
-        match self.inner.known.get_or_try_init(ask).await {
-            Ok(agent) => agent.clone(),
-            Err(_) => String::new(),
-        }
+        self.inner.known.get_or_try_init(ask).await.cloned()
     }
 }
 

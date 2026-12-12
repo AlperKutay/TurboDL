@@ -371,6 +371,23 @@ async fn sends_the_browsers_agent_asked_for_once() {
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
+/// No browser to tell its agent: nothing is sent with the session, and the reason is the error.
+#[tokio::test]
+async fn sends_nothing_when_the_browsers_agent_cant_be_had() {
+    use futures_util::FutureExt;
+    use turbodl_core::instagram::agent::Agent;
+    let agent = Agent::resolved_by(Arc::new(|| async { Err("no browser".to_string()) }.boxed()));
+    let (get, calls) = fake_get(200, LAST_PAGE);
+    let client = SavedClient::new(jar, agent, get);
+    let err = client
+        .page(&SavedSource::All, None, &no_stop())
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "no browser");
+    assert!(client.username(&no_stop()).await.is_err());
+    assert!(calls.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn asks_nothing_without_a_live_session() {
     let (get, calls) = fake_get(200, LAST_PAGE);

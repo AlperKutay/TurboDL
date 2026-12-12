@@ -132,8 +132,9 @@ impl SavedClient {
         Ok(saved_username(&answer.body, answer.status)?)
     }
 
-    /// Fails with `signedOut` before anything is sent when no session is alive (and before the agent is asked for).
-    async fn headers(&self) -> Result<Headers, SavedError> {
+    /// Fails with `signedOut` before anything is sent when no session is alive (and before the agent is asked for);
+    /// with the reason when the browser's agent can't be had (no browser): the session never goes out with another.
+    async fn headers(&self) -> Result<Headers, ClientError> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64());
@@ -145,7 +146,7 @@ impl SavedClient {
             .iter()
             .any(|c| c.name == "sessionid" && !c.value.is_empty())
         {
-            return Err(SavedError::new(SavedErrorKind::SignedOut));
+            return Err(Box::new(SavedError::new(SavedErrorKind::SignedOut)));
         }
         let csrf = live
             .iter()
@@ -157,7 +158,7 @@ impl SavedClient {
             .map(|c| format!("{}={}", c.name, c.value))
             .collect::<Vec<_>>()
             .join("; ");
-        let agent = self.agent.get().await;
+        let agent = self.agent.require().await?;
         Ok(Headers::from([
             ("Cookie".to_string(), cookie),
             ("X-IG-App-ID".to_string(), APP_ID.to_string()),
