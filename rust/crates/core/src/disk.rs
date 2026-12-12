@@ -5,15 +5,25 @@ use std::path::Path;
 /// Bytes free for this user on the drive of `dir`, or of its nearest folder that exists (a relative path ends at
 /// the working folder, as Node's `path.dirname` does); `None` when the system can't say.
 pub fn free_space(dir: &Path) -> Option<u64> {
+    available(nearest(dir, Path::exists))
+}
+
+/// `dir`, or its nearest folder that `exists` says is there; a relative path ends at the working folder, which is
+/// asked about even when it is gone (its drive removed, the folder deleted): the system then can't say.
+fn nearest(dir: &Path, exists: impl Fn(&Path) -> bool) -> &Path {
     let mut at = dir;
-    while !at.exists() {
+    while !exists(at) {
+        // `.`'s parent is `""`, which is `.` again: the end of a relative path's walk
+        if at == Path::new(".") {
+            break;
+        }
         match at.parent() {
             Some(parent) if parent.as_os_str().is_empty() => at = Path::new("."),
             Some(parent) => at = parent,
             None => break,
         }
     }
-    available(at)
+    at
 }
 
 #[cfg(windows)]
@@ -53,4 +63,20 @@ fn available(at: &Path) -> Option<u64> {
 #[cfg(not(any(windows, unix)))]
 fn available(_at: &Path) -> Option<u64> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_nearest_folder_is_found_without_a_working_folder_too() {
+        let there = |p: &Path| p == Path::new("a") || p == Path::new("/x");
+        assert_eq!(nearest(Path::new("a/b/c"), there), Path::new("a"));
+        assert_eq!(nearest(Path::new("/x/y"), there), Path::new("/x"));
+        assert_eq!(nearest(Path::new("b/c"), there), Path::new("."));
+        // the working folder itself gone: the walk ends there rather than going round
+        assert_eq!(nearest(Path::new("b/c"), |_| false), Path::new("."));
+        assert_eq!(nearest(Path::new("."), |_| false), Path::new("."));
+    }
 }
