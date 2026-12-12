@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use turbodl_core::engine::http::Headers;
@@ -155,7 +156,16 @@ pub struct Tweaks {
     pub profile_gate: Option<watch::Receiver<bool>>,
     /// every page's close (profile and tagged) blocks its thread until this opens, as a browser's teardown may
     pub close_gate: Option<CloseGate>,
+    /// what loading a profile's page fails with, by its username and the number of the page opened (from 1)
+    pub profile_fails_on: Option<OpenHook<Option<SavedErrorKind>>>,
+    /// what loading a profile's page waits for, by its username and the number of the page opened (from 1)
+    pub profile_gate_on: Option<OpenHook<Option<watch::Receiver<bool>>>>,
+    /// runs as a tagged page loads, by the number of the tagged page opened (from 1)
+    pub tagged_load: Option<Arc<dyn Fn(usize) -> BoxFuture<'static, ()> + Send + Sync>>,
 }
+
+/// What a page answers, by its username and the number of the page opened (from 1).
+pub type OpenHook<T> = Arc<dyn Fn(&str, usize) -> T + Send + Sync>;
 
 /// Holds page closes until opened.
 #[derive(Clone, Default)]
@@ -300,8 +310,10 @@ impl ProfilePages for Fake {
             cookies.iter().map(|c| c.name.clone()).collect(),
             shared.now(),
         ));
+        let number = shared.log().opened.len();
         Arc::new(FakeSource {
             shared: shared.clone(),
+            number,
             username: username.to_string(),
             shown: Mutex::new(0),
             closed: AtomicBool::new(false),
@@ -314,8 +326,10 @@ impl ProfilePages for Fake {
             log.tagged_opened.push(username.to_string());
             log.tagged_opened_at.push(self.0.now());
         }
+        let number = self.0.log().tagged_opened.len();
         Arc::new(FakeTagged {
             shared: self.0.clone(),
+            number,
             username: username.to_string(),
         })
     }
@@ -355,6 +369,8 @@ impl ProfilePages for Fake {
 
 struct FakeSource {
     shared: Arc<Shared>,
+    /// the number of the page opened, from 1
+    number: usize,
     username: String,
     /// the tray's pages shown so far, past the first
     shown: Mutex<usize>,
@@ -407,6 +423,19 @@ impl ProfileSource for FakeSource {
             let _ = gate.wait_for(|open| *open).await;
         }
         if let Some(kind) = self.shared.tweaks().profile_fails {
+            return Err(Box::new(SavedError::new(kind)));
+        }
+        let (gate_on, fails_on) = {
+            let tweaks = self.shared.tweaks();
+            (
+                tweaks.profile_gate_on.clone(),
+                tweaks.profile_fails_on.clone(),
+            )
+        };
+        if let Some(mut gate) = gate_on.and_then(|hook| hook(&self.username, self.number)) {
+            let _ = gate.wait_for(|open| *open).await;
+        }
+        if let Some(kind) = fails_on.and_then(|hook| hook(&self.username, self.number)) {
             return Err(Box::new(SavedError::new(kind)));
         }
         match &self.shared.site {
@@ -515,6 +544,8 @@ impl ProfileSource for FakeSource {
 
 struct FakeTagged {
     shared: Arc<Shared>,
+    /// the number of the tagged page opened, from 1
+    number: usize,
     username: String,
 }
 
@@ -533,6 +564,10 @@ impl FakeTagged {
 #[async_trait]
 impl TaggedSource for FakeTagged {
     async fn load(&self) -> Result<(), SourceError> {
+        let hook = self.shared.tweaks().tagged_load.clone();
+        if let Some(hook) = hook {
+            hook(self.number).await;
+        }
         self.tagged()
             .map(|_| ())
             .map_err(|kind| Box::new(SavedError::new(kind)) as SourceError)
@@ -572,6 +607,8 @@ pub struct FakeCdn {
     gate: Mutex<Option<watch::Receiver<bool>>>,
     /// a held fetch ends only when the gate opens, its backup stopped or not (an item still being written)
     stubborn: AtomicBool,
+    /// a fetch of an address ending so fails: the file is gone
+    pub fails_ending: Mutex<Option<String>>,
 }
 
 impl FakeCdn {
@@ -604,6 +641,10 @@ impl MediaFetch for FakeCdn {
         cancel: &CancellationToken,
     ) -> Result<(), SourceError> {
         self.fetched.lock().unwrap().push(url.to_string());
+        let fails = self.fails_ending.lock().unwrap().clone();
+        if fails.is_some_and(|end| url.ends_with(&end)) {
+            return Err("The file is gone.".into());
+        }
         let gate = self.gate.lock().unwrap().clone();
         if let Some(mut gate) = gate {
             if self.stubborn.load(Ordering::SeqCst) {

@@ -88,12 +88,17 @@ async fn starts_a_job_queued_with_its_kind_and_runs_it() {
             let ran = ran.clone();
             move |_job| {
                 let ran = ran.clone();
-                async move { ran.store(true, Ordering::SeqCst) }
+                async move {
+                    ran.store(true, Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                }
             }
         }),
         None,
     );
     let job = jobs.create(JobRequest::url(URL_A));
+    // run up to its first wait before `create` comes back, as the TS runner is
+    assert!(ran.load(Ordering::SeqCst));
     assert_eq!(
         serde_json::to_value(&job).unwrap(),
         json!({
@@ -110,8 +115,43 @@ async fn starts_a_job_queued_with_its_kind_and_runs_it() {
     );
     assert_eq!(jobs.get("j1"), Some(job));
     assert_eq!(jobs.get("nope"), None);
-    flush().await;
-    assert!(ran.load(Ordering::SeqCst));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn takes_the_lanes_turn_in_the_order_the_jobs_were_created_however_the_threads_run() {
+    for _ in 0..20 {
+        let lane = InstagramLane::new(LaneDeps {
+            clock: Arc::new(SystemClock::new()),
+            random: Arc::new(|| 0.0),
+            held: Arc::new(|| false),
+            settled: Arc::new(|| async {}.boxed()),
+        });
+        let started: Arc<Mutex<Vec<String>>> = Arc::default();
+        let jobs = Jobs::new(JobsOptions::new(runner({
+            let (lane, started) = (lane.clone(), started.clone());
+            move |job: JobRecord| {
+                let (lane, started) = (lane.clone(), started.clone());
+                async move {
+                    let me = job.request().url.clone();
+                    // each job's backup keeps the turn until the job ends
+                    lane.backup(job.lane_job(), || {
+                        started.lock().unwrap().push(me.clone());
+                        async { StartResult::Ok }
+                    })
+                    .await;
+                    job.end(JobOutcome::done());
+                }
+            }
+        })));
+        let ids: Vec<String> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|n| jobs.create(JobRequest::url(*n)).id)
+            .collect();
+        for id in &ids {
+            jobs.ended(id).unwrap().await;
+        }
+        assert_eq!(*started.lock().unwrap(), ["a", "b", "c", "d"]);
+    }
 }
 
 #[tokio::test]

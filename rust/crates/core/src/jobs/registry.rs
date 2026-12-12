@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::FutureExt;
@@ -95,6 +96,15 @@ impl Drop for EndsTheJob {
     }
 }
 
+/// Ends a job its runner came back from: without a result, or with the panic's message.
+fn ends(job: &JobRecord, outcome: std::thread::Result<()>) {
+    let error = match outcome {
+        Ok(()) => NO_RESULT.to_string(),
+        Err(panic) => panic_text(&*panic),
+    };
+    job.end(JobOutcome::failed(JobReason::Error, error));
+}
+
 /// A panic's message, as a thrown error's.
 fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
     panic
@@ -121,8 +131,9 @@ impl Jobs {
         self.inner.records.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Starts a job for `request` (its runner on a task of its own); the job as it was created. Needs a Tokio
-    /// runtime.
+    /// Starts a job for `request`; the job as it was created. Its runner runs here up to its first wait, as the TS
+    /// one does (a profile job takes its place in the lane before this returns), then on a task of its own. Needs a
+    /// Tokio runtime; call it with nothing locked that the job's listeners take, as they may hear of it at once.
     pub fn create(&self, request: JobRequest) -> Job {
         self.start(request, None).0
     }
@@ -156,16 +167,20 @@ impl Jobs {
         };
         self.records()
             .insert(record.id().to_string(), record.clone());
-        let run = (inner.run)(record.clone());
-        let guard = EndsTheJob(record);
-        tokio::spawn(async move {
-            let outcome = AssertUnwindSafe(run).catch_unwind().await;
-            let error = match outcome {
-                Ok(()) => NO_RESULT.to_string(),
-                Err(panic) => panic_text(&*panic),
-            };
-            guard.0.end(JobOutcome::failed(JobReason::Error, error));
-        });
+        let guard = EndsTheJob(record.clone());
+        let mut run = AssertUnwindSafe((inner.run)(record)).catch_unwind().boxed();
+        // as the TS runner, it runs here up to its first wait: jobs created one after the other take their places
+        // (in the lane above all) in that order; the rest runs on a task of its own, which polls it again at once
+        let mut first = Context::from_waker(Waker::noop());
+        match run.as_mut().poll(&mut first) {
+            Poll::Ready(outcome) => ends(&guard.0, outcome),
+            Poll::Pending => {
+                tokio::spawn(async move {
+                    ends(&guard.0, run.await);
+                    drop(guard);
+                });
+            }
+        }
         self.trim(&created.id);
         (created, unsubscribe)
     }
