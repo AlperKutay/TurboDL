@@ -994,8 +994,7 @@ async fn no_browser_is_a_clear_message() {
     let profiles = tempfile::tempdir().unwrap();
     let browser = CdpBrowser::new(BrowserOptions {
         executable: Some(profiles.path().join("no-such-browser.exe")),
-        profiles: profiles.path().to_path_buf(),
-        ..BrowserOptions::default()
+        ..BrowserOptions::new(profiles.path().to_path_buf())
     });
     let page = browser.page(&[], posts_request);
     let error = page
@@ -1297,8 +1296,7 @@ async fn visible_the_sign_in_window_opens_and_closes() {
     let browser = CdpBrowser::new(BrowserOptions {
         executable: test_browser(),
         test_site: Some(rig.base.clone()),
-        profiles: rig.profiles.path().to_path_buf(),
-        ..BrowserOptions::default()
+        ..BrowserOptions::new(rig.profiles.path().to_path_buf())
     });
     rig.server.set_file(
         "/accounts/login/",
@@ -1402,8 +1400,7 @@ async fn live_a_public_profile_loads_signed_out_and_its_posts_are_read() {
     let browser = CdpBrowser::new(BrowserOptions {
         executable: test_browser(),
         ids,
-        profiles: profiles.path().to_path_buf(),
-        ..BrowserOptions::default()
+        ..BrowserOptions::new(profiles.path().to_path_buf())
     });
     let username = "instagram";
     let page = browser.page(&[], posts_request);

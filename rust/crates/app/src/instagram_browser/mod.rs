@@ -91,7 +91,8 @@ impl Site {
     }
 }
 
-/// How the browser is found and run.
+/// How the browser is found and run. There is no `Default`: the profiles' folder is always named (a test can't make
+/// its browsers' profiles in the app's real data folder by forgetting it); [`Self::new`] fills in the rest.
 pub struct BrowserOptions {
     /// The browser to run; the installed Chrome or Edge when unset.
     pub executable: Option<PathBuf>,
@@ -99,20 +100,22 @@ pub struct BrowserOptions {
     pub test_site: Option<String>,
     /// Where the scanned signed-out query ids go (the app's one store unless a test brings its own).
     pub ids: &'static OperationIds,
-    /// Where the temporary browser profiles are made: `profiles_root(<the app's data dir>)` by default; tests bring
+    /// Where the temporary browser profiles are made: `profiles_root(<the app's data dir>)` in the app; tests bring
     /// a temp folder of their own.
     pub profiles: PathBuf,
     /// Tests only: the sign-in page in a headless browser instead of a window.
     pub headless_sign_in: bool,
 }
 
-impl Default for BrowserOptions {
-    fn default() -> Self {
+impl BrowserOptions {
+    /// The installed browser, Instagram alone, the app's query ids and a sign-in window, with the temporary
+    /// profiles made in `profiles`.
+    pub fn new(profiles: PathBuf) -> Self {
         Self {
             executable: None,
             test_site: None,
             ids: operation_ids(),
-            profiles: profiles_root(&crate::paths::user_data_dir()),
+            profiles,
             headless_sign_in: false,
         }
     }
