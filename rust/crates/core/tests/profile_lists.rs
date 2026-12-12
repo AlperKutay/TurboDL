@@ -1853,6 +1853,7 @@ fn refuses_anything_else() {
         without(valid(), &["options"]),
         with(valid(), "wait", json!({ "min": 5, "max": 2 })),
         with(valid(), "wait", Value::Null),
+        with(valid(), "wait", json!({ "min": 1.5, "max": 2 })),
         with(valid(), "progress", json!({ "total": 10 })),
         // what JavaScript's `undefined` isn't: a field that is there as null
         with(valid(), "message", Value::Null),
@@ -1923,6 +1924,11 @@ fn says_why_the_names_cant_make_a_list() {
     assert_eq!(
         list_names_json(&json!(["first.one", 7])),
         Err("The list holds something that isn't a profile's name.".to_string())
+    );
+    // each in turn, as they come
+    assert_eq!(
+        list_names_json(&json!(["not a name", 7])),
+        Err("\"not a name\" isn't a profile.".to_string())
     );
     let many: Vec<String> = (0..1001).map(|k| format!("p{k}")).collect();
     assert_eq!(

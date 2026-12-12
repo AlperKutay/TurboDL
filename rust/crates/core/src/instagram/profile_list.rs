@@ -182,13 +182,28 @@ const TOO_MANY: &str = "A list can hold at most 1,000 profiles.";
 
 /// A list's profiles as [`profile_name`] gives them (lowercased, repeats dropped), or why they can't make a list.
 pub fn list_names<S: AsRef<str>>(usernames: &[S]) -> Result<Vec<String>, String> {
-    if usernames.is_empty() {
+    names_of(usernames.iter().map(|typed| Some(typed.as_ref())))
+}
+
+/// As [`list_names`], for names that come from outside the app (an API client): anything at all.
+pub fn list_names_json(usernames: &Value) -> Result<Vec<String>, String> {
+    let items = usernames.as_array().map(Vec::as_slice).unwrap_or_default();
+    names_of(items.iter().map(Value::as_str))
+}
+
+/// The names, each checked in turn as they come (None: not a text at all), or why they can't make a list.
+fn names_of<'a>(
+    typed: impl ExactSizeIterator<Item = Option<&'a str>>,
+) -> Result<Vec<String>, String> {
+    if typed.len() == 0 {
         return Err(NO_PROFILES.into());
     }
     let mut seen = HashSet::new();
     let mut names = Vec::new();
-    for typed in usernames {
-        let typed = typed.as_ref();
+    for typed in typed {
+        let Some(typed) = typed else {
+            return Err(NOT_A_NAME.into());
+        };
         let Some(name) = profile_name(typed) else {
             return Err(format!("\"{typed}\" isn't a profile."));
         };
@@ -200,21 +215,6 @@ pub fn list_names<S: AsRef<str>>(usernames: &[S]) -> Result<Vec<String>, String>
         return Err(TOO_MANY.into());
     }
     Ok(names)
-}
-
-/// As [`list_names`], for names that come from outside the app (an API client): anything at all.
-pub fn list_names_json(usernames: &Value) -> Result<Vec<String>, String> {
-    let Some(items) = usernames.as_array().filter(|a| !a.is_empty()) else {
-        return Err(NO_PROFILES.into());
-    };
-    let mut typed = Vec::with_capacity(items.len());
-    for item in items {
-        match item.as_str() {
-            Some(text) => typed.push(text),
-            None => return Err(NOT_A_NAME.into()),
-        }
-    }
-    list_names(&typed)
 }
 
 // --- the stored list, read as JavaScript reads it ---
