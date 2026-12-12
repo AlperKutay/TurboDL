@@ -363,19 +363,75 @@ impl TaskHandle for GatedTask {
 
 /// A manager whose downloads run until `gate` opens; views only when flushed.
 fn gated(dir: &Path) -> (Arc<DownloadManager>, watch::Sender<bool>) {
+    let (manager, open, _) = gated_tasks(dir, 1);
+    (manager, open)
+}
+
+type Tasks = Arc<Mutex<Vec<Arc<GatedTask>>>>;
+
+/// As `gated`, `max` at once, its tasks in the order they started.
+fn gated_tasks(dir: &Path, max: u32) -> (Arc<DownloadManager>, watch::Sender<bool>, Tasks) {
     let (open, gate) = watch::channel(false);
+    let tasks: Tasks = Arc::default();
     let manager = manager_with(
         dir,
-        1,
-        Arc::new(move |record| {
-            Arc::new(GatedTask {
-                record: Mutex::new(record),
-                gate: gate.clone(),
-            }) as Arc<dyn TaskHandle>
+        max,
+        Arc::new({
+            let tasks = tasks.clone();
+            move |record| {
+                let task = Arc::new(GatedTask {
+                    record: Mutex::new(record),
+                    gate: gate.clone(),
+                });
+                tasks.lock().unwrap().push(task.clone());
+                task as Arc<dyn TaskHandle>
+            }
         }),
         Duration::from_secs(60),
     );
-    (Arc::new(manager), open)
+    (Arc::new(manager), open, tasks)
+}
+
+fn named_item(dir: &Path, name: &str) -> NewDownload {
+    NewDownload {
+        filename: name.into(),
+        ..plain_item(dir)
+    }
+}
+
+/// Sets a task's status (and error) as its download would.
+fn set(tasks: &Tasks, i: usize, status: DownloadStatus, error: Option<&str>) {
+    let task = tasks.lock().unwrap()[i].clone();
+    let mut record = task.record.lock().unwrap();
+    record.status = status;
+    record.error = error.map(str::to_string);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fails_with_the_download_that_failed_first_though_another_failed_again_after_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (manager, open, tasks) = gated_tasks(root.path(), 3);
+    let (job, _) = new_job();
+    let ids: Vec<String> = ["a.bin", "b.bin", "c.bin"]
+        .iter()
+        .map(|name| manager.add(named_item(root.path(), name), Mode::Now).id)
+        .collect();
+    let following = followed(&manager, ids, &job);
+    // it listens, and has looked at the list
+    until(|| tasks.lock().unwrap().len() == 3 && job.view().progress.total == Some(3)).await;
+    // b fails first, then a; each view after lists both, a first (as a JS `Map.set` of a key it holds, b's place
+    // stays first)
+    set(&tasks, 1, DownloadStatus::Error, Some("b failed"));
+    manager.flush_updates();
+    set(&tasks, 0, DownloadStatus::Error, Some("a failed"));
+    manager.flush_updates();
+    manager.flush_updates();
+    set(&tasks, 2, DownloadStatus::Completed, None);
+    open.send_replace(true);
+    assert_eq!(
+        following.await.unwrap(),
+        FollowOutcome::Error("b failed".into())
+    );
 }
 
 fn plain_item(dir: &Path) -> NewDownload {
@@ -398,17 +454,46 @@ fn plain_item(dir: &Path) -> NewDownload {
 async fn does_not_read_a_removals_pause_as_a_pause() {
     let root = tempfile::tempdir().unwrap();
     let (manager, open) = gated(root.path());
-    let (job, _) = new_job();
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    // every progress is told (a second passes between two), and counted
+    let job = JobRecord::new(
+        "j1",
+        JobRequest::url("https://example.com/x"),
+        JobKind::File,
+        Arc::new(move || clock.fetch_add(1000, std::sync::atomic::Ordering::SeqCst)),
+    );
+    let hold = Hold::default();
+    let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    job.subscribe({
+        let (hold, progress) = (hold.clone(), progress.clone());
+        move |e: &JobEvent| {
+            if matches!(e.body, JobEventBody::Progress { .. }) {
+                progress.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                hold.pass();
+            }
+        }
+    });
     let id = manager.add(plain_item(root.path()), Mode::Now).id;
     let following = followed(&manager, vec![id.clone()], &job);
+    until(|| job.view().progress.total == Some(1)).await;
+    // the follower is held inside its report of the next view
+    hold.arm();
+    manager.flush_updates();
+    until(|| hold.entered()).await;
     let removal = {
         let (manager, id) = (manager.clone(), id.clone());
         tokio::spawn(async move { manager.remove(&[id], true).await })
     };
     until(|| manager.is_removing(&id)).await;
-    // the record is paused while the removal waits for the task
+    // the record is paused while the removal waits for the task: the follower reads that view now
     manager.flush_updates();
     assert_eq!(status(&manager, &id), Some(DownloadStatus::Paused));
+    let told = progress.load(std::sync::atomic::Ordering::SeqCst);
+    hold.release();
+    until(|| progress.load(std::sync::atomic::Ordering::SeqCst) > told).await;
+    // it read the pause while the removal was still under way, and went on following
+    assert!(manager.is_removing(&id));
+    assert!(!following.is_finished());
     open.send_replace(true);
     removal.await.unwrap();
     assert_eq!(

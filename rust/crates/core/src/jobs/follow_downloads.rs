@@ -40,7 +40,8 @@ struct Follow<'a> {
     wanted: HashSet<&'a str>,
     latest: HashMap<String, DownloadView>,
     completed: HashSet<String>,
-    /// In the order they failed (a download that fails again goes last, as in a JS `Map` after `delete`).
+    /// In the order they first failed, as a JS `Map`: one seen failed again keeps its place (`set`); one that runs
+    /// again or completes leaves (`delete`), and goes last if it fails once more.
     errors: IndexMap<String, String>,
 }
 
@@ -110,7 +111,7 @@ impl Follow<'_> {
                 None
             }
             DownloadStatus::Error => {
-                self.errors.shift_remove(id);
+                // a download that failed already keeps its place, with its latest error
                 self.errors.insert(
                     id.clone(),
                     record.error.clone().unwrap_or_else(|| FAILED.to_string()),
