@@ -126,9 +126,16 @@ fn a_hold_shows_a_post_large_without_picking_it() {
     let mut s = Shell::start(false);
     saved(&mut s);
     let out = s.until("All's six posts", |out| numbered(out, "Post").len() == 6);
+    let pictures = s.ig.pictures.clone();
+    // the demo's six posts show three pictures between them
+    s.until("the tiles' pictures", |_| pictures.urls().len() == 3);
+    let before = pictures.count();
     let at = numbered(&out, "Post")[&3].rect.center();
     s.press(at);
     s.until("the large picture", |out| has(out, "Large picture"));
+    s.until("the large picture asked for", |_| {
+        pictures.count() == before + 1
+    });
     s.release(at);
     let out = s.frame(vec![]);
     assert!(!has(&out, "Large picture"));
@@ -192,6 +199,34 @@ fn signed_out_saved_offers_sign_in_then_shows_the_account() {
     let out = s.until("the account", |out| has(out, "Signed in as @demo.user"));
     assert!(!has_text(&out, SIGN_IN_PROMPT));
     s.until("the posts", |out| numbered(out, "Post").len() == 6);
+}
+
+#[test]
+fn a_sign_in_that_brings_no_session_or_cant_open_says_so() {
+    let mut s = Shell::start(true);
+    *s.ig.sign_in.answer.lock().unwrap() = Some(Ok(None));
+    let out = s.frame(vec![]);
+    s.click_on(&out, "Saved");
+    let out = s.until("the prompt", |out| has_text(out, SIGN_IN_PROMPT));
+    s.click_on(&out, "Sign in to Instagram");
+    let out = s.until("not signed in", |out| {
+        has_text(out, "Not signed in to Instagram.")
+    });
+    *s.ig.sign_in.answer.lock().unwrap() = Some(Err(NO_BROWSER.into()));
+    s.click_on(&out, "Sign in to Instagram");
+    s.until("no browser", |out| has_text(out, NO_BROWSER));
+}
+
+#[test]
+fn the_grid_says_when_instagram_signed_turbodl_out() {
+    let mut s = Shell::start(false);
+    *s.feed.status.lock().unwrap() = Some(401);
+    let out = s.frame(vec![]);
+    s.click_on(&out, "Saved");
+    let out = s.until("signed out", |out| {
+        has_text(out, "Instagram signed TurboDL out.")
+    });
+    assert!(has(&out, "Sign in again"));
 }
 
 #[test]

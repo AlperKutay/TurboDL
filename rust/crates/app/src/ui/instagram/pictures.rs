@@ -2,9 +2,10 @@
 //! and decoded by `AppCore::instagram_picture` (never on the UI thread), a few at a time, and kept for the next frames.
 //! One cache serves the main window and the picker windows (they share egui's context, hence its textures).
 //!
-//! A tile asks with [`Pictures::get`] each frame it is drawn; the main window's logic runs [`Pictures::pump`] every
-//! pass: it takes the answers that came, starts what waits, forgets what nobody asked for lately and repaints the
-//! windows whose pictures came.
+//! A tile asks with [`Pictures::get`] each frame it is drawn (a new picture asks the main window for a pass); the
+//! main window's logic runs [`Pictures::pump`] every pass: it takes the answers that came, starts what waits,
+//! forgets what nobody asked for lately and repaints the windows whose pictures came. Pixels are made ready for
+//! the GPU off the UI thread: the pass only uploads them.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -26,11 +27,11 @@ pub const LARGE: u32 = 1600;
 pub const MAX_IN_FLIGHT: usize = 6;
 /// How many textures are kept; past it the ones not drawn lately go.
 const MAX_KEPT: usize = 300;
-/// A picture not asked for in this long is no longer wanted (a tile scrolled away): one still waiting to start is
-/// dropped, a texture may go when there are too many.
+/// A picture not asked for in this long is no longer wanted (a tile scrolled away): one still waiting to start, or
+/// one that couldn't be had (asked for again later), is dropped; a texture may go when there are too many.
 const UNWANTED_AFTER: Duration = Duration::from_secs(2);
 
-type Answer = Result<Picture, String>;
+type Answer = Result<ColorImage, String>;
 
 enum Slot {
     /// Asked for, not started yet.
@@ -66,16 +67,20 @@ impl Pictures {
     }
 
     /// The picture at `url` for a tile drawn now, `side` at most ([`TILE`], [`COVER`], [`LARGE`]); `None` until it
-    /// came (or when it can't be had). Asking is cheap: nothing starts here.
+    /// came (or when it can't be had). Asking is cheap: nothing starts here, but a picture not asked for before asks
+    /// the main window for the pass that starts it (a picker's own frames run no main pass).
     pub fn get(&self, ctx: &egui::Context, url: &str, side: u32) -> Option<TextureHandle> {
         let mut cache = self.cache();
         let entry = cache
             .entries
             .entry((url.to_string(), side))
-            .or_insert_with(|| Entry {
-                slot: Slot::Waiting,
-                asked: Instant::now(),
-                viewports: HashSet::new(),
+            .or_insert_with(|| {
+                ctx.request_repaint_of(ViewportId::ROOT);
+                Entry {
+                    slot: Slot::Waiting,
+                    asked: Instant::now(),
+                    viewports: HashSet::new(),
+                }
             });
         entry.asked = Instant::now();
         match &entry.slot {
@@ -103,17 +108,17 @@ impl Pictures {
                 continue;
             };
             entry.slot = match answer {
-                Ok(picture) => {
-                    let image = ColorImage::from_rgba_unmultiplied(picture.size, &picture.rgba);
+                Ok(image) => {
                     Slot::Ready(ctx.load_texture(url.clone(), image, TextureOptions::LINEAR))
                 }
                 Err(_) => Slot::Failed,
             };
             repaint.extend(entry.viewports.drain());
         }
-        // a tile scrolled away before its picture started: not wanted now (its window draws it again if it shows)
+        // a tile scrolled away before its picture started, or one whose picture couldn't be had: not wanted now (its
+        // window draws it again if it shows, and a failed one is asked for afresh)
         cache.entries.retain(|_, entry| {
-            let unwanted = matches!(entry.slot, Slot::Waiting)
+            let unwanted = matches!(entry.slot, Slot::Waiting | Slot::Failed)
                 && now.duration_since(entry.asked) > UNWANTED_AFTER;
             if unwanted {
                 repaint.extend(entry.viewports.drain());
@@ -137,7 +142,12 @@ impl Pictures {
             .take(MAX_IN_FLIGHT.saturating_sub(in_flight))
         {
             let (url, side) = key.clone();
-            let reply = core.spawn(move |c| async move { c.instagram_picture(url, side).await });
+            // made ready for the GPU on the core's threads: the UI only uploads it
+            let reply = core.spawn(move |c| async move {
+                c.instagram_picture(url, side)
+                    .await
+                    .map(|p: Picture| ColorImage::from_rgba_unmultiplied(p.size, &p.rgba))
+            });
             if let Some(entry) = cache.entries.get_mut(&key) {
                 entry.slot = Slot::Loading(reply);
             }

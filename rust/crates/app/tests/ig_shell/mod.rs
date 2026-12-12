@@ -268,6 +268,27 @@ impl MediaFetch for Cdn {
     }
 }
 
+/// The sign-in window: the demo's (it always signs in), or what a test says it answered.
+pub struct SignIn {
+    demo: Arc<dyn SignInWindow>,
+    pub answer: Mutex<Option<Result<Option<Vec<BrowserCookie>>, String>>>,
+}
+
+#[async_trait]
+impl SignInWindow for SignIn {
+    async fn sign_in(
+        &self,
+        at: Option<&str>,
+        cookies: &[BrowserCookie],
+    ) -> Result<Option<Vec<BrowserCookie>>, String> {
+        let answer = self.answer.lock().unwrap().clone();
+        match answer {
+            Some(answer) => answer,
+            None => self.demo.sign_in(at, cookies).await,
+        }
+    }
+}
+
 /// The demo with what the tests change.
 pub struct TestIg {
     demo: DemoPlatform,
@@ -276,6 +297,7 @@ pub struct TestIg {
     feed: Mutex<Option<Feed>>,
     pub collections: Arc<Collections>,
     pub cdn: Arc<Cdn>,
+    pub sign_in: Arc<SignIn>,
 }
 
 impl TestIg {
@@ -306,6 +328,10 @@ impl TestIg {
             cdn: Arc::new(Cdn {
                 gate: Gate::new(true),
                 free: Default::default(),
+            }),
+            sign_in: Arc::new(SignIn {
+                demo: demo.sign_in_window(),
+                answer: Mutex::default(),
             }),
             demo,
         })
@@ -339,7 +365,7 @@ impl InstagramPlatform for Platform {
     }
 
     fn sign_in_window(&self) -> Arc<dyn SignInWindow> {
-        self.ig.demo.sign_in_window()
+        self.ig.sign_in.clone()
     }
 
     fn crypt(&self) -> Arc<dyn Crypt> {

@@ -66,12 +66,16 @@ fn a_click_picks_numbered_and_a_hold_shows_it_large_without_picking() {
     assert!(!has(&out, "Large picture"));
 
     // held: shown large while held, and the click that ends it picks nothing
+    let pictures = s.ig.pictures.clone();
+    s.until("the tiles' pictures", |_| pictures.count() == 3);
     let at = tiles[&2].rect.center();
     s.press(at);
     for _ in 0..3 {
         assert!(!has(&s.frame(vec![]), "Large picture"), "not before 350 ms");
     }
     let out = s.until("the large picture", |out| has(out, "Large picture"));
+    // the large picture is fetched for it (the tile's is its smaller version)
+    s.until("the large picture asked for", |_| pictures.count() == 4);
     assert_eq!(numbered(&out, "Item")[&2].toggled, Some(false));
     s.release(at);
     let out = s.frame(vec![]);
@@ -179,6 +183,26 @@ fn a_page_that_shows_nothing_offers_to_read_it_again_or_sign_in_again() {
     s.click_on(&out, "Try again");
     items(&mut s);
     assert_eq!(s.ig.finder.looked.lock().unwrap().len(), looked + 1);
+}
+
+#[test]
+fn a_sign_in_that_brings_no_session_or_cant_open_says_so() {
+    let mut s = Shell::start(true);
+    *s.ig.sign_in.answer.lock().unwrap() = Some(Ok(None));
+    open(&mut s, STORY);
+    let out = s.until("the sign-in", |out| has(out, "Sign in to Instagram"));
+    s.click_on(&out, "Sign in to Instagram");
+    let out = s.until("not signed in", |out| {
+        has_text(out, "Not signed in to Instagram.")
+    });
+    assert!(
+        !top(&out, "Sign in to Instagram").disabled,
+        "free to try again"
+    );
+    *s.ig.sign_in.answer.lock().unwrap() = Some(Err(NO_BROWSER.into()));
+    s.click_on(&out, "Sign in to Instagram");
+    s.until("no browser", |out| has_text(out, NO_BROWSER));
+    assert!(!s.core.snapshot().instagram.signed_in);
 }
 
 #[test]

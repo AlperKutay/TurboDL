@@ -6,11 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use eframe::egui::{self, RawInput, ViewportId};
 use tokio_util::sync::CancellationToken;
 use turbodl_app::core::{AppCore, AppPaths, NoOpener, StartOptions};
 use turbodl_app::instagram::demo::DemoPlatform;
 use turbodl_app::instagram::pictures::{PictureFetch, png_of};
 use turbodl_app::instagram::platform::{InstagramPlatform, NOT_READ, NoInstagram};
+use turbodl_app::ui::instagram::pictures::{Pictures, TILE};
 use turbodl_core::engine::http::Headers;
 use turbodl_core::instagram::agent::Agent;
 use turbodl_core::instagram::driver::SignInWindow;
@@ -231,4 +233,94 @@ fn a_picture_on_its_way_is_called_off_when_the_app_quits() {
         reply.try_take().map(|r| r.map(|p| p.size)),
         Some(Err("TurboDL is quitting.".to_string()))
     );
+}
+
+/// One frame of a plain context (the main window's viewport), drawing `draw`.
+fn ui_frame(ctx: &egui::Context, draw: impl FnMut(&mut egui::Ui)) -> egui::FullOutput {
+    let mut draw = draw;
+    let mut out = ctx.run_ui(RawInput::default(), |ui| draw(ui));
+    out.textures_delta.clear();
+    out
+}
+
+fn root_repaint(out: &egui::FullOutput) -> Duration {
+    out.viewport_output[&ViewportId::ROOT].repaint_delay
+}
+
+/// The main window's pass is what starts a picture (`Pictures::pump`): a tile asking for a new one, whichever window
+/// it is drawn in (a picker's runs no main pass), asks for that pass at once; asking again for one on its way
+/// doesn't keep the main window busy.
+#[test]
+fn a_new_picture_asked_for_wakes_the_main_window_once() {
+    let ctx = egui::Context::default();
+    let pictures = Pictures::default();
+    for _ in 0..5 {
+        ui_frame(&ctx, |_| {});
+    }
+    assert!(
+        root_repaint(&ui_frame(&ctx, |_| {})) > Duration::from_secs(1),
+        "idle"
+    );
+    let out = ui_frame(&ctx, |ui| {
+        assert!(
+            pictures
+                .get(ui.ctx(), "https://cdn.example/new.jpg", TILE)
+                .is_none()
+        );
+    });
+    assert_eq!(root_repaint(&out), Duration::ZERO);
+    for _ in 0..2 {
+        ui_frame(&ctx, |ui| {
+            pictures.get(ui.ctx(), "https://cdn.example/new.jpg", TILE);
+        });
+    }
+    let out = ui_frame(&ctx, |ui| {
+        pictures.get(ui.ctx(), "https://cdn.example/new.jpg", TILE);
+    });
+    assert!(
+        root_repaint(&out) > Duration::from_secs(1),
+        "asked again: no new pass"
+    );
+}
+
+/// A picture that couldn't be had leaves its tile blank, and isn't asked for again while the tile stays; once nobody
+/// asked for it for a while (its tile scrolled away, its feed left) it is asked for afresh next time.
+#[test]
+fn a_picture_that_couldnt_be_had_is_asked_for_afresh_once_its_tile_went_away() {
+    let fetched = recorded(Answer::Bytes(b"not a picture".to_vec()));
+    let rig = Rig::start(pictured(fetched.clone()));
+    let ctx = egui::Context::default();
+    let pictures = Pictures::default();
+    let url = "https://cdn.example/broken.jpg";
+    let ask = |pictures: &Pictures| {
+        ui_frame(&ctx, |ui| {
+            assert!(
+                pictures.get(ui.ctx(), url, TILE).is_none(),
+                "never a picture"
+            );
+        });
+        pictures.pump(&ctx, &rig.core);
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fetched.asked.lock().unwrap().is_empty() || pictures.in_flight() > 0 {
+        assert!(Instant::now() < deadline, "the picture's answer");
+        ask(&pictures);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // still drawn: not asked again
+    for _ in 0..20 {
+        ask(&pictures);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fetched.asked.lock().unwrap().len(), 1);
+    // gone from the screen a while, then shown again
+    std::thread::sleep(Duration::from_millis(2200));
+    pictures.pump(&ctx, &rig.core);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fetched.asked.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "asked for afresh");
+        ask(&pictures);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(pictures.started(), 2);
 }

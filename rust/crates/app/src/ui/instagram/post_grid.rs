@@ -272,8 +272,9 @@ pub fn pick_bar(
                 picked > 0 && working.is_none(),
             );
             ui.label(RichText::new(working.unwrap_or(PICK_HINT)).color(p.muted));
+            // a long reason (no browser, say) wraps in what is left of the bar
             if let Some(error) = error {
-                ui.label(RichText::new(error).color(p.danger));
+                ui.add(egui::Label::new(RichText::new(error).color(p.danger)).wrap());
             }
             next
         })
