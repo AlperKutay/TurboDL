@@ -354,6 +354,8 @@ fn each_tile_asks_for_its_picture_once_with_instagrams_referer_and_the_agent() {
     }
     let asked = s.ig.pictures.asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 3, "once each: {asked:?}");
+    // each tile's own picture: three different ones
+    assert_eq!(s.ig.pictures.urls().len(), 3, "each tile: {asked:?}");
     for (_, headers) in &asked {
         assert_eq!(headers["Referer"], "https://www.instagram.com/");
         assert_eq!(headers["User-Agent"], "TestAgent/1");
