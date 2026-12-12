@@ -539,10 +539,13 @@ impl AppCore {
     }
 
     /// TS `instagramSignOut`: stops the backup going on (once its item in flight is dropped), forgets the session
-    /// (memory, its file, and its key in the keyring, a sign-in waiting meanwhile), the account and what was served.
-    /// Every step runs; `Err` says what couldn't be removed (a file, the key).
+    /// (memory, its file, and its key in the keyring, a sign-in waiting meanwhile), the account and what was served,
+    /// and lets go of the hidden pages opened with it. Every step runs; `Err` says what couldn't be removed (a file,
+    /// the key).
     pub async fn instagram_sign_out(&self) -> Result<(), String> {
         let cleared = self.instagram.saved.sign_out().await;
+        // TS: the hidden pages' partition is cleared; here the screen's page opened with the session goes
+        self.instagram.profiles.reopen_signed_out();
         let (session, writer, view) = (
             self.instagram.session.clone(),
             self.instagram.writer.clone(),

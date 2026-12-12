@@ -137,6 +137,11 @@ struct State {
     /// racing): each is closed when its own backup's end is seen, as it may still be in use until then.
     replaced: Vec<Arc<dyn ProfileSource>>,
     replaced_tagged: Vec<Arc<dyn TaggedSource>>,
+    /// The profile pages opened with the session, while they live: a sign-out lets go of the screen's.
+    with_session: Vec<Weak<dyn ProfileSource>>,
+    /// The profile whose page a sign-out let go of while the screen showed it: its grid reads as signed out until
+    /// the screen loads a profile again.
+    let_go_at_sign_out: Option<String>,
     profiles: HashMap<String, InstagramProfile>,
     /// Each profile's highlights tray, as its page listed it.
     trays: HashMap<String, Vec<Highlight>>,
@@ -176,6 +181,13 @@ impl State {
     /// Whether anyone still holds `source` (the screen or a backup): its last holder closes it, once.
     fn is_held(&self, source: &Arc<dyn ProfileSource>) -> bool {
         self.is_current(source) || self.is_kept(source)
+    }
+
+    /// Whether `source` was opened with the session.
+    fn opened_with_session(&self, source: &Arc<dyn ProfileSource>) -> bool {
+        self.with_session
+            .iter()
+            .any(|page| std::ptr::addr_eq(page.as_ptr(), Arc::as_ptr(source)))
     }
 
     /// Lets go of the open profile's page: the page to close, unless a backup holds it (closed when that backup
@@ -292,6 +304,10 @@ impl ProfileService {
                 .as_ref()
                 .filter(|c| c.key == key)
                 .map(|c| c.source.clone());
+            if source.is_none() && state.let_go_at_sign_out.as_deref() == Some(&key) {
+                // its page went with the session (TS: the page's next read is signed out)
+                return SavedPageResult::SignedOut;
+            }
             (source, state.profiles.get(&key).cloned())
         };
         let (Some(source), Some(profile)) = (source, profile) else {
@@ -395,6 +411,31 @@ impl ProfileService {
             && !backup.is_some_and(|b| same(&b, &current.source))
         {
             current.stale = true;
+        }
+    }
+
+    /// Signed out just now (TS: the hidden pages' shared partition is cleared): the open profile's page, if it was
+    /// opened with the session, is let go now and closed off-thread, so no later read goes out with that session's
+    /// cookies. A backup using it was stopped by the sign-out: its end closes the page instead. The screen's grid
+    /// then reads as signed out, and its next load opens the profile afresh without the session. The other pages
+    /// opened with the session are a backup's, closed when it ends, or a single read's.
+    pub fn reopen_signed_out(&self) {
+        let inner = &self.inner;
+        let (ended, released) = {
+            let mut state = inner.state();
+            let ended = inner.see_ended_backup(&mut state);
+            let released = match &state.current {
+                Some(current) if state.opened_with_session(&current.source) => {
+                    state.let_go_at_sign_out = Some(current.key.clone());
+                    state.release()
+                }
+                _ => None,
+            };
+            (ended, released)
+        };
+        let closer = &inner.reads.closer;
+        for page in once(ended.into_iter().chain(released)) {
+            drop(closer.close_profile(page));
         }
     }
 
@@ -543,6 +584,9 @@ impl ProfileService {
         let key = username.to_lowercase();
         let released = {
             let mut state = inner.state();
+            if state.let_go_at_sign_out.as_deref() == Some(&key) {
+                state.let_go_at_sign_out = None;
+            }
             if state.current.as_ref().is_some_and(|c| c.key == key) {
                 state.release()
             } else {
@@ -559,6 +603,7 @@ impl ProfileService {
         let inner = &self.inner;
         let (released, backup, tagged, replaced, replaced_tagged) = {
             let mut state = inner.state();
+            state.let_go_at_sign_out = None;
             (
                 state.release(),
                 state.backup_source.take(),
@@ -872,6 +917,18 @@ impl Inner {
         self.index().record(profile, at);
     }
 
+    /// A new page for `key` with the session's cookies (none signed out), kept in mind when it has the session.
+    fn open(&self, state: &mut State, key: &str) -> Arc<dyn ProfileSource> {
+        let cookies = self.reads.cookies();
+        let with_session = !cookies.is_empty();
+        let source = self.reads.pages.open(key, cookies);
+        if with_session {
+            state.with_session.retain(|page| page.strong_count() > 0);
+            state.with_session.push(Arc::downgrade(&source));
+        }
+        source
+    }
+
     /// The screen's page for `key`: the open one, a running backup's, or a new one (the one open before let go,
     /// closing off-thread).
     fn source_for(&self, key: &str) -> Arc<dyn ProfileSource> {
@@ -892,8 +949,9 @@ impl Inner {
         // a running backup's page is the profile's page too
         let source = match state.backup_source.clone() {
             Some(backup) if state.backup_key == key => backup,
-            _ => self.reads.pages.open(key, self.reads.cookies()),
+            _ => self.open(&mut state, key),
         };
+        state.let_go_at_sign_out = None;
         state.current = Some(Current {
             key: key.to_string(),
             source: source.clone(),
@@ -944,7 +1002,7 @@ impl Inner {
                 return Err(slowed_down());
             }
         }
-        let source = reads.pages.open(key, reads.cookies());
+        let source = self.open(&mut self.state(), key);
         let hold = OnDrop::new({
             let closer = reads.closer.clone();
             let source = source.clone();

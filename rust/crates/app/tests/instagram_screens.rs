@@ -1055,6 +1055,72 @@ async fn opens_the_profiles_page_afresh_with_the_session_on_the_screens_next_loa
     app.quit().await;
 }
 
+/// TS: a sign-out clears the pages' shared partition (`clearStorageData`), so the screen's page reads signed out at
+/// once. Here the page opened with the session is let go (closed, once): the grid reads as signed out, and the next
+/// load opens a new page without the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn lets_go_of_the_screens_page_opened_with_the_session_when_signed_out() {
+    let app = start(Studio::new(false)).await;
+    let pages = &app.studio.pages;
+    assert!(matches!(
+        app.core.profile_load("demo.open").await,
+        ProfileResult::Profile { .. }
+    ));
+    assert_eq!(app.core.instagram_sign_out().await, Ok(()));
+    assert_eq!(pages.until_closed(1).await, ["demo.open"]);
+    assert!(matches!(
+        app.core.profile_page("demo.open", Some("1".into())).await,
+        SavedPageResult::SignedOut
+    ));
+    assert!(matches!(
+        app.core.profile_load("demo.open").await,
+        ProfileResult::Profile { .. }
+    ));
+    assert_eq!(
+        pages.opened(),
+        [
+            ("demo.open".to_string(), vec!["sessionid".to_string()]),
+            ("demo.open".to_string(), Vec::new())
+        ]
+    );
+    assert!(matches!(
+        app.core.profile_page("demo.open", Some("1".into())).await,
+        SavedPageResult::Page { .. }
+    ));
+    assert_eq!(pages.closed(), ["demo.open"]);
+    app.quit().await;
+}
+
+/// A backup running from the screen's page at a sign-out: the sign-out stops it, and its page goes (once) when it
+/// has ended; a backup started afresh opens a page of its own without the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn lets_go_of_a_running_backups_page_opened_with_the_session_when_signed_out() {
+    let app = start(Studio::new(false).held()).await;
+    let pages = &app.studio.pages;
+    app.core.profile_load("demo.open").await;
+    assert_eq!(
+        app.core.start_profile_backup("demo.open", POSTS_ONLY).await,
+        StartResult::Ok
+    );
+    assert_eq!(app.core.instagram_sign_out().await, Ok(()));
+    assert_eq!(app.backup_ends().await.state, BackupState::Stopped);
+    assert_eq!(pages.until_closed(1).await, ["demo.open"]);
+    assert_eq!(
+        app.core.start_profile_backup("demo.open", POSTS_ONLY).await,
+        StartResult::Ok
+    );
+    assert_eq!(
+        pages.opened(),
+        [
+            ("demo.open".to_string(), vec!["sessionid".to_string()]),
+            ("demo.open".to_string(), Vec::new())
+        ]
+    );
+    app.core.stop_backup().await;
+    assert_eq!(pages.until_closed(2).await, ["demo.open", "demo.open"]);
+    app.quit().await;
+}
+
 /// TS "backs up from a page of its own with the session when signed in after the screen opened the profile signed
 /// out": the backup's page goes with it; the screen's stays until its next load.
 #[tokio::test(flavor = "multi_thread")]

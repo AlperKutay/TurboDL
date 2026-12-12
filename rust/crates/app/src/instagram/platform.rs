@@ -523,7 +523,10 @@ impl InstagramPlatform for BrowserPlatform {
         Arc::new(HttpPictures(self.client.clone()))
     }
 
-    /// The hidden pages keep nothing: each runs in a temporary profile deleted with it.
+    /// Nothing to clear here: unlike the TS's one shared partition, each hidden page runs in a browser with a
+    /// temporary profile of its own, which keeps that page's cookies until the page closes (the profile is deleted
+    /// with it). The app lets go of the pages opened with the session at sign-out
+    /// (`ProfileService::reopen_signed_out`; a stopped backup's page when it ends; a single read's when it is done).
     fn sign_out(&self) -> SignOutHook {
         Arc::new(|| async {}.boxed())
     }
