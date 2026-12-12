@@ -35,16 +35,24 @@ pub struct LaneJob {
     tokens: Arc<JobTokens>,
 }
 
+type OnEnd = Box<dyn FnOnce() + Send>;
+
 struct JobTokens {
     cancel: CancellationToken,
     ended: CancellationToken,
+    /// What runs as [`LaneJob::end`] ends the job (the lane giving up its turn), each once.
+    on_end: Mutex<Vec<OnEnd>>,
 }
 
 impl LaneJob {
     /// `cancel` fires when a client cancels the job; `ended` once it has ended, however it ended.
     pub fn new(cancel: CancellationToken, ended: CancellationToken) -> Self {
         Self {
-            tokens: Arc::new(JobTokens { cancel, ended }),
+            tokens: Arc::new(JobTokens {
+                cancel,
+                ended,
+                on_end: Mutex::new(Vec::new()),
+            }),
         }
     }
 
@@ -54,6 +62,31 @@ impl LaneJob {
 
     pub fn ended_token(&self) -> &CancellationToken {
         &self.tokens.ended
+    }
+
+    /// The job has ended: fires `ended`, and the turn it held is the next job's before this returns (as the TS
+    /// lane's `job.ended.then` runs before whoever awaited the end after it). A job ended by its token alone gives
+    /// the turn up a moment later, from a task of the lane's.
+    pub fn end(&self) {
+        let ends = {
+            let mut on_end = self.tokens.on_end.lock().unwrap_or_else(|e| e.into_inner());
+            self.tokens.ended.cancel();
+            std::mem::take(&mut *on_end)
+        };
+        for end in ends {
+            end();
+        }
+    }
+
+    /// Runs `f` as the job ends (at once when it has).
+    fn when_ended(&self, f: OnEnd) {
+        let mut on_end = self.tokens.on_end.lock().unwrap_or_else(|e| e.into_inner());
+        if self.tokens.ended.is_cancelled() {
+            drop(on_end);
+            f();
+        } else {
+            on_end.push(f);
+        }
     }
 
     fn is(&self, other: &LaneJob) -> bool {
@@ -304,8 +337,17 @@ impl InstagramLane {
             }
         }
         // only once the job is in the lane: a job that has already ended gives the turn straight back, whichever
-        // thread runs this first
+        // thread runs this first; ended through `LaneJob::end`, before that call returns
         let weak: Weak<Shared> = Arc::downgrade(&self.shared);
+        let tokens = Arc::downgrade(&job.tokens);
+        job.when_ended(Box::new({
+            let weak = weak.clone();
+            move || {
+                if let (Some(shared), Some(tokens)) = (weak.upgrade(), tokens.upgrade()) {
+                    shared.release(&LaneJob { tokens });
+                }
+            }
+        }));
         let ended = job.clone();
         tokio::spawn(async move {
             ended.ended_token().cancelled().await;

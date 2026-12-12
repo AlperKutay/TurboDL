@@ -112,7 +112,6 @@ struct Inner {
     request: JobRequest,
     now: JobClock,
     cancel: CancellationToken,
-    ended_token: CancellationToken,
     lane: LaneJob,
     state: Mutex<State>,
     ended: watch::Sender<Option<Job>>,
@@ -159,8 +158,9 @@ impl Inner {
                         }
                     }
                     Pending::Ended(job) => {
+                        // the lane gives up the job's turn before anyone hears of the end
+                        self.lane.end();
                         self.ended.send_replace(Some(job));
-                        self.ended_token.cancel();
                     }
                 }
             }
@@ -187,10 +187,11 @@ impl Drop for Inner {
             job.ended_at = Some(now());
             self.cancel.cancel();
         }
+        let last = job.clone();
+        self.lane.end();
         if self.ended.borrow().is_none() {
-            self.ended.send_replace(Some(job.clone()));
+            self.ended.send_replace(Some(last));
         }
-        self.ended_token.cancel();
     }
 }
 
@@ -204,7 +205,6 @@ impl JobRecord {
     pub fn new(id: impl Into<String>, request: JobRequest, kind: JobKind, now: JobClock) -> Self {
         let id = id.into();
         let cancel = CancellationToken::new();
-        let ended_token = CancellationToken::new();
         let job = Job {
             id: id.clone(),
             url: request.url.clone(),
@@ -226,9 +226,8 @@ impl JobRecord {
                 id,
                 request,
                 now,
-                lane: LaneJob::new(cancel.clone(), ended_token.clone()),
+                lane: LaneJob::new(cancel.clone(), CancellationToken::new()),
                 cancel,
-                ended_token,
                 state: Mutex::new(State {
                     job,
                     last_progress_at: None,

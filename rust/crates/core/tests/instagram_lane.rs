@@ -631,3 +631,24 @@ fn futures_are_send(l: InstagramLane, job: LaneJob) {
     let lane = lane();
     send(async move { lane.backup(&job, || async { StartResult::Ok }).await });
 }
+
+#[tokio::test(start_paused = true)]
+async fn gives_the_turn_up_before_a_jobs_end_comes_back_when_ended_through_its_lane_job() {
+    let l = lane();
+    let (a, b) = (Job::new(), Job::new());
+    assert_eq!(l.backup(&a.lane, starts(StartResult::Ok).1).await, ok());
+    let waiting = spawn_backup(&l, &b, StartResult::Ok);
+    flush().await;
+    a.lane.end();
+    // the next job holds it now, though no task of the lane's has run since
+    assert!(a.ended.is_cancelled());
+    assert!(l.busy());
+    assert_eq!(waiting.await.unwrap(), ok());
+    b.lane.end();
+    assert!(!l.busy());
+    // ended before it asks: the turn comes straight back
+    let late = Job::new();
+    late.lane.end();
+    assert_eq!(l.backup(&late.lane, starts(StartResult::Ok).1).await, ok());
+    assert!(!l.busy());
+}

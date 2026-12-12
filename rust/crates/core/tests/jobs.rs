@@ -758,3 +758,30 @@ async fn ends_a_record_dropped_before_its_end_for_whoever_waits_for_it() {
     assert!(token.is_cancelled());
     assert!(lane_ended.is_cancelled());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frees_the_lane_before_anyone_hears_that_the_job_holding_it_ended() {
+    let lane = InstagramLane::new(LaneDeps {
+        clock: Arc::new(SystemClock::new()),
+        random: Arc::new(|| 0.0),
+        held: Arc::new(|| false),
+        settled: Arc::new(|| async {}.boxed()),
+    });
+    let jobs = Jobs::new(JobsOptions::new(runner({
+        let lane = lane.clone();
+        move |job: JobRecord| {
+            let lane = lane.clone();
+            async move {
+                lane.backup(job.lane_job(), || async { StartResult::Ok })
+                    .await;
+                tokio::task::yield_now().await;
+                job.end(JobOutcome::done());
+            }
+        }
+    })));
+    for _ in 0..100 {
+        let id = jobs.create(JobRequest::url(URL_A)).id;
+        jobs.ended(&id).unwrap().await;
+        assert!(!lane.busy());
+    }
+}
