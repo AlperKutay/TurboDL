@@ -9,6 +9,7 @@ pub mod engine;
 pub mod filename;
 pub mod format;
 pub mod instagram;
+pub mod jobs;
 pub mod manager;
 pub mod media;
 pub mod model;

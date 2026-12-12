@@ -37,8 +37,8 @@ impl Default for ProfileSaveOptions {
 /// Whether backups can save tagged posts at all.
 pub const TAGGED_AVAILABLE: bool = true;
 
-/// The profile part of a job's options (TS `api.ts` `JobOptions`): what [`save_job_options`] sets. The job layer
-/// adds the rest of the API's options.
+/// A job's options (TS `api.ts` `JobOptions`): the profile parts [`save_job_options`] sets, and Saved's
+/// collections. The API's own options (post lists, media formats) come with the API's jobs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobOptions {
@@ -56,6 +56,15 @@ pub struct JobOptions {
     /// Save videos (default true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub videos: Option<bool>,
+    /// A profile's highlights without its posts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlights_only: Option<bool>,
+    /// Saved: the collections to back up, by name (any case) or id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collections: Option<Vec<String>>,
+    /// Saved: every collection of the account's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_collections: Option<bool>,
 }
 
 pub fn media_kinds(photos: bool, videos: bool) -> Vec<InstagramMediaKind> {
@@ -97,6 +106,7 @@ pub fn save_job_options(o: &ProfileSaveOptions) -> JobOptions {
         tagged: o.tagged.then_some(true),
         photos: (!o.photos).then_some(false),
         videos: (!o.videos).then_some(false),
+        ..JobOptions::default()
     }
 }
 
