@@ -21,7 +21,7 @@ use super::driver::{PageDriver, PageFactory, ProfileDriver};
 use super::folders::instagram_folder;
 use super::json::js_trim;
 use super::media::InstagramItem;
-use super::pacer::{FailedPage, InstagramPacer, failed_page};
+use super::pacer::{FailedPage, InstagramPacer, failed_page, failure_text};
 use super::posts_request::posts_request;
 use super::saved::{
     SavedCollection, SavedError, SavedErrorKind, SavedPage, SavedPost, SavedSource,
@@ -290,11 +290,14 @@ impl SavedService {
             Err(err) if kind_of(&err) == Some(SavedErrorKind::SignedOut) => {
                 return CollectionsResult::SignedOut;
             }
-            Err(_) => {
+            // what it has, and why it couldn't read more (no browser for the agent, say), unless Instagram asked to
+            // slow down (the TS says nothing in every case)
+            Err(err) => {
                 let shown = inner.state().list.clone();
-                return CollectionsResult::shown(
-                    shown.or(cached.map(|c| c.list)).unwrap_or_default(),
-                );
+                let list = shown.or(cached.map(|c| c.list)).unwrap_or_default();
+                let error = (kind_of(&err) != Some(SavedErrorKind::RateLimited))
+                    .then(|| failure_text(&*err));
+                return CollectionsResult::List { list, error };
             }
         };
         // a page that couldn't be opened shows what one that listed none would, and says why

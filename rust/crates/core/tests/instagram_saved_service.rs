@@ -14,6 +14,7 @@ use futures_util::FutureExt;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use turbodl_core::engine::http::{EngineError, Headers};
+use turbodl_core::instagram::agent::Agent;
 use turbodl_core::instagram::backup::{BackupState, BackupView, MediaFetch, SourceError};
 use turbodl_core::instagram::backups::{
     BACKUP_RUNNING, Backups, BackupsDeps, NOTHING_TO_CONTINUE, StartReason, StartResult,
@@ -346,6 +347,8 @@ struct Setup {
     username_status: u16,
     hang: bool,
     crypt: Arc<dyn Crypt>,
+    /// The browser's agent, which every request with the session needs.
+    agent: Agent,
 }
 
 impl Default for Setup {
@@ -357,6 +360,7 @@ impl Default for Setup {
             username_status: 200,
             hang: false,
             crypt: Arc::new(NoStore),
+            agent: "TestAgent/1".into(),
         }
     }
 }
@@ -471,7 +475,7 @@ fn rig(o: Setup) -> Rig {
     let service = SavedService::new(SavedServiceDeps {
         session: session.clone(),
         writer: gate.clone(),
-        agent: "TestAgent/1".into(),
+        agent: o.agent,
         get: Box::new(FakeInstagram {
             posts: o.posts,
             limit_first: o.limit_first,
@@ -880,10 +884,22 @@ async fn shows_what_it_has_and_says_why_when_the_saved_page_could_not_be_opened(
 }
 
 #[tokio::test]
-async fn shows_what_it_has_when_instagram_wont_name_the_account_and_signed_out_when_it_turns_the_session_away()
+async fn shows_what_it_has_and_why_when_instagram_wont_name_the_account_and_signed_out_when_it_turns_the_session_away()
  {
     let r = signed_in(Setup {
         username_status: 500,
+        ..Setup::default()
+    });
+    r.cache().write("sample.user", &own_collections()).unwrap();
+    let CollectionsResult::List { list: shown, error } = r.service.collections(true).await else {
+        panic!("no list");
+    };
+    let ids: Vec<String> = shown.into_iter().map(|c| c.id).collect();
+    assert_eq!(ids, ["100", "102"]);
+    assert!(error.is_some_and(|e| e.contains("500")));
+    // Instagram asking to slow down: what it has, and nothing more said
+    let r = signed_in(Setup {
+        username_status: 429,
         ..Setup::default()
     });
     r.cache().write("sample.user", &own_collections()).unwrap();
@@ -895,6 +911,27 @@ async fn shows_what_it_has_when_instagram_wont_name_the_account_and_signed_out_w
     assert_eq!(
         r.service.collections(true).await,
         CollectionsResult::SignedOut
+    );
+    assert!(r.collections.calls.lock().unwrap().is_empty());
+}
+
+/// Asking the account's username needs the browser's agent first: with no browser installed, a refresh shows what
+/// was known and says why, as the feeds do (the saved page is never asked for).
+#[tokio::test]
+async fn says_why_the_collections_werent_read_when_no_browser_gives_the_agent() {
+    let r = signed_in(Setup {
+        agent: Agent::resolved_by(Arc::new(|| {
+            async { Err("No Chrome or Edge was found.".to_string()) }.boxed()
+        })),
+        ..Setup::default()
+    });
+    r.cache().write("sample.user", &own_collections()).unwrap();
+    assert_eq!(
+        r.service.collections(true).await,
+        CollectionsResult::List {
+            list: own_collections(),
+            error: Some("No Chrome or Edge was found.".into()),
+        }
     );
     assert!(r.collections.calls.lock().unwrap().is_empty());
 }
