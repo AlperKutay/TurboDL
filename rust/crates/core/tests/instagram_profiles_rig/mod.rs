@@ -143,6 +143,8 @@ type PageHook = Arc<dyn Fn(Option<&str>) + Send + Sync>;
 pub struct Tweaks {
     /// every profile page's load fails with this
     pub profile_fails: Option<SavedErrorKind>,
+    /// every profile page's load fails with this plain error (no browser, say)
+    pub profile_error: Option<String>,
     /// every next page (a cursor) fails with this, asked of nobody
     pub next_pages_fail: Option<SavedErrorKind>,
     /// the pages answer these by cursor (`""` for the first) after asking the site's own page, giving up after
@@ -421,6 +423,10 @@ impl ProfileSource for FakeSource {
         let gate = self.shared.tweaks().profile_gate.clone();
         if let Some(mut gate) = gate {
             let _ = gate.wait_for(|open| *open).await;
+        }
+        let failure = self.shared.tweaks().profile_error.clone();
+        if let Some(message) = failure {
+            return Err(message.into());
         }
         if let Some(kind) = self.shared.tweaks().profile_fails {
             return Err(Box::new(SavedError::new(kind)));

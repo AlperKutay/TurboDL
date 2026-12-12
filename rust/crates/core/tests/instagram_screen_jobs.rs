@@ -3,9 +3,9 @@
 //! profile job), against [`ScreenBackups`] over the jobs rig: the screens hear the `screenBackup` views through `tell`,
 //! and the backups' views reach `backup_changed` as the app's `on_backup` hands them over.
 //!
-//! One difference from the TS is deliberate: a job's runner runs inside `create` until it really waits, and a Rust
-//! future that is ready doesn't wait, so with the rig's instant clock a screen job may already be running when the
-//! screen is first told of it (the TS one never is: its first `await` always yields).
+//! A job's runner runs inside `create` until it really waits, and a Rust future that is ready doesn't wait: with the
+//! rig's instant clock a screen job may already be running when the screen is first told of it (the TS one never is:
+//! its first `await` always yields). The case that checks the first view holds the profile's page to see it.
 
 mod instagram_jobs_rig;
 mod instagram_profiles_rig;
@@ -490,13 +490,30 @@ async fn tells_the_screen_a_later_parts_warning_as_it_comes_and_the_backups_end_
     let mut spec = sample();
     spec.tagged = Err(SavedErrorKind::BadAnswer);
     let s = screen_rig(profiles(vec![spec])).await;
+    // the first page waits: the screen is told of its job before any backup of it runs
+    let let_in = s.hold_profile_page(1);
     s.r.sign_in();
+    let started = {
+        let screen = s.screen.clone();
+        tokio::spawn(async move {
+            screen
+                .start_profile_backup("sample.user", &POSTS_AND_TAGGED)
+                .await
+        })
+    };
+    until(|| !s.told().is_empty()).await;
     assert_eq!(
-        s.screen
-            .start_profile_backup("sample.user", &POSTS_AND_TAGGED)
-            .await,
-        StartResult::Ok
+        s.told()[0],
+        Some(view(
+            "sample.user",
+            ScreenBackupState::Running,
+            &[],
+            None,
+            false
+        ))
     );
+    let_in.send_replace(true);
+    assert_eq!(started.await.unwrap(), StartResult::Ok);
     let now = s.screen.view().unwrap();
     assert_eq!(
         (now.username.as_str(), now.state),
@@ -515,12 +532,6 @@ async fn tells_the_screen_a_later_parts_warning_as_it_comes_and_the_backups_end_
     );
     assert_eq!(s.screen.view(), Some(ended.clone()));
     let told = s.told();
-    // first told running with no warning (ran or not yet: see the file's note)
-    let first = told[0].clone().unwrap();
-    assert_eq!(
-        (first.state, first.warnings.len()),
-        (ScreenBackupState::Running, 0)
-    );
     assert!(told.contains(&Some(view(
         "sample.user",
         ScreenBackupState::Running,
@@ -721,12 +732,11 @@ async fn starts_one_job_for_two_continues_at_once() {
         StartResult::Ok
     );
     s.screen.stop_backup().await;
-    let answers = tokio::join!(s.screen.continue_backup(), s.screen.continue_backup());
-    // one starts the job, the other finds it going on (tokio's `join!` takes turns at which it polls first)
-    let mut answers = [answers.0, answers.1];
-    answers.sort_by_key(|a| !a.is_ok());
+    // polled in order, as the TS calls run
+    let answers =
+        futures_util::future::join(s.screen.continue_backup(), s.screen.continue_backup()).await;
     assert_eq!(
-        answers,
+        [answers.0, answers.1],
         [StartResult::Ok, StartResult::failed(BACKUP_RUNNING)]
     );
     assert_eq!(s.jobs().len(), 2);

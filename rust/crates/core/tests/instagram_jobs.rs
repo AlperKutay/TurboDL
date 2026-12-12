@@ -972,6 +972,117 @@ async fn ends_with_the_reason_when_no_browser_is_installed_for_a_signed_out_back
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ends_with_the_reason_when_no_browser_is_installed_for_a_profiles_own_page() {
+    let r = jobs_rig(profiles(vec![sample()])).await;
+    r.r.fake.tweaks().profile_error = Some(NO_BROWSER.into());
+    let job = r.run_url(PROFILE_URL).await;
+    assert_eq!(
+        failed(&job),
+        (JobState::Failed, Some(JobReason::Error), Some(NO_BROWSER))
+    );
+    r.sign_in();
+    let job = r
+        .run(request(
+            PROFILE_URL,
+            options(|o| o.highlights_only = Some(true)),
+        ))
+        .await;
+    assert_eq!(
+        failed(&job),
+        (JobState::Failed, Some(JobReason::Error), Some(NO_BROWSER))
+    );
+}
+
+/// Holds a listener's thread inside its call once armed, until released.
+#[derive(Clone, Default)]
+struct Hold(Arc<(Mutex<(bool, bool)>, std::sync::Condvar)>);
+
+impl Hold {
+    fn entered(&self) -> bool {
+        self.0.0.lock().unwrap().0
+    }
+    fn release(&self) {
+        self.0.0.lock().unwrap().1 = true;
+        self.0.1.notify_all();
+    }
+    fn pass(&self) {
+        let mut state = self.0.0.lock().unwrap();
+        state.0 = true;
+        while !state.1 {
+            state = self.0.1.wait(state).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tells_everything_its_backup_reported_before_the_job_ran_once_it_runs_in_order() {
+    let r = jobs_rig(profiles(vec![sample()])).await;
+    // the first page waits: the job's first steps in `create` stop there, and the rest runs on a task
+    let (let_in, gate) = tokio::sync::watch::channel(false);
+    r.r.fake.tweaks().profile_gate_on = Some(Arc::new(move |_, _| Some(gate.clone())));
+    r.sign_in();
+    let hold = Hold::default();
+    let events: Arc<Mutex<Vec<JobEvent>>> = Arc::default();
+    let (job, _unsubscribe) = r.jobs.create_followed(JobRequest::url(PROFILE_URL), {
+        let (hold, events) = (hold.clone(), events.clone());
+        move |e: &JobEvent| {
+            events.lock().unwrap().push(e.clone());
+            // the job is told it runs before it claims its backup: held here, its backup runs to its end
+            if e.body
+                == (JobEventBody::State {
+                    state: JobState::Running,
+                })
+            {
+                hold.pass();
+            }
+        }
+    });
+    let_in.send_replace(true);
+    until(|| hold.entered()).await;
+    until(|| {
+        r.r.backups
+            .view()
+            .is_some_and(|v| v.state == BackupState::Finished)
+    })
+    .await;
+    // all the backup reported is kept: nothing of it reached the job yet (looked at while held, checked once let go)
+    let now = r.jobs.get(&job.id).unwrap();
+    hold.release();
+    assert!(now.files.is_empty(), "{:?}", now.files);
+    assert_eq!(now.progress.done, 0);
+    let ended = r.ended(&job.id).await;
+    assert_eq!(ended.state, JobState::Done);
+    assert_eq!(
+        ended.files,
+        [
+            r.dl(&["sample.user", "1.jpg"]),
+            r.dl(&["sample.user", "2.jpg"]),
+            r.dl(&["sample.user", "3.jpg"]),
+        ]
+    );
+    assert_eq!(ended.progress.done, 3);
+    let events = events.lock().unwrap().clone();
+    let running = events
+        .iter()
+        .position(|e| {
+            e.body
+                == JobEventBody::State {
+                    state: JobState::Running,
+                }
+        })
+        .unwrap();
+    assert!(events[..running].iter().all(|e| !matches!(
+        e.body,
+        JobEventBody::File { .. } | JobEventBody::Progress { .. }
+    )));
+    let files: Vec<&JobEvent> = events
+        .iter()
+        .filter(|e| matches!(e.body, JobEventBody::File { .. }))
+        .collect();
+    assert_eq!(files.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fails_private_for_a_private_profile_it_doesnt_follow() {
     let spec = ProfileSpec::new(private(person("52", "shut.door")), vec![vec![photo("1")]]);
     let r = jobs_rig(profiles(vec![spec])).await;
