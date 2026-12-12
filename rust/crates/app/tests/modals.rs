@@ -314,6 +314,13 @@ fn draw_window(ctx: &eframe::egui::Context, windows: &ConfirmWindows, id: &str) 
                 Contents::Media(media) => {
                     media_window::draw(ui, &mut media.form);
                 }
+                Contents::Instagram(picker) => {
+                    turbodl_app::ui::instagram::picker::draw(
+                        ui,
+                        &mut picker.form,
+                        &Default::default(),
+                    );
+                }
             }
         })
         .textures_delta

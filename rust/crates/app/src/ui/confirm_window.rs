@@ -6,8 +6,9 @@
 //! (`onDialogClosed`).
 //!
 //! A video page waiting for its choice gets the other kind of confirmation window, "Download
-//! video" (`media_window.rs`), with the same machinery: one window per pending id, closing it
-//! cancels.
+//! video" (`media_window.rs`), and an Instagram link (or picks from Saved or a profile) the
+//! Instagram picker (`instagram/picker.rs`), with the same machinery: one window per pending id,
+//! closing it cancels.
 //!
 //! The windows are egui deferred viewports: the main window declares them in each of its passes
 //! (it keeps running while hidden in the tray, see `MainWindow::logic`), and each one repaints on
@@ -28,12 +29,14 @@ use turbodl_core::model::{Category, DecisionMode, NewDownload, PendingMedia};
 
 use super::fonts;
 use super::icons::{self, IconName};
+use super::instagram::picker::{self, PickerAction, PickerWindow};
+use super::instagram::pictures::Pictures;
 use super::media_window::{self, MediaAction, MediaWindow};
 use super::modals::{ButtonKind, button, error_text, input};
 use super::model::category_icon;
 use super::theme::{BODY_SIZE, paint_gradient, palette_of};
 use crate::core::AppCore;
-use crate::pending::{DownloadDecision, PendingDownload};
+use crate::pending::{DownloadDecision, PendingDownload, PendingInstagram};
 
 /// `windows.ts` `openDialog` for a download.
 pub const TITLE: &str = "New download";
@@ -342,10 +345,12 @@ fn body(ui: &mut egui::Ui, form: &mut ConfirmForm) -> Option<ConfirmAction> {
     browse.then_some(ConfirmAction::Browse)
 }
 
-/// What a confirmation window holds: a download's form, or a video page's window.
+/// What a confirmation window holds: a download's form, a video page's window, or an Instagram
+/// picker.
 pub enum Contents {
     Download(Box<ConfirmForm>),
     Media(Box<MediaWindow>),
+    Instagram(Box<PickerWindow>),
 }
 
 impl Contents {
@@ -354,6 +359,7 @@ impl Contents {
         match self {
             Contents::Download(_) => (TITLE, SIZE),
             Contents::Media(_) => (media_window::TITLE, media_window::SIZE),
+            Contents::Instagram(_) => (picker::TITLE, picker::SIZE),
         }
     }
 
@@ -362,6 +368,7 @@ impl Contents {
         match self {
             Contents::Download(form) => &form.owned,
             Contents::Media(media) => &media.form.owned,
+            Contents::Instagram(window) => &window.form.owned,
         }
     }
 
@@ -369,6 +376,8 @@ impl Contents {
         match self {
             Contents::Download(form) => form.picked(folder),
             Contents::Media(media) => media.form.picked(folder),
+            // the picker has no folder to pick
+            Contents::Instagram(_) => {}
         }
     }
 }
@@ -402,14 +411,21 @@ impl ConfirmWindow {
     /// Takes the answers a video window waits for (closing it once its choice was taken);
     /// `true` when one came.
     fn poll(&mut self) -> bool {
-        let Contents::Media(media) = &mut self.contents else {
-            return false;
+        let (changed, done) = match &mut self.contents {
+            Contents::Media(media) => {
+                let polled = media.poll();
+                (polled.changed, polled.done)
+            }
+            Contents::Instagram(window) => {
+                let polled = window.poll();
+                (polled.changed, polled.done)
+            }
+            Contents::Download(_) => return false,
         };
-        let polled = media.poll();
-        if polled.done {
+        if done {
             self.close();
         }
-        polled.changed
+        changed
     }
 }
 
@@ -421,14 +437,24 @@ fn viewport_id(pending_id: &str) -> ViewportId {
     ViewportId::from_hash_of(("turbodl-confirm", pending_id))
 }
 
-/// The open confirmation windows, oldest first: one per pending confirmation, of either kind.
+/// The open confirmation windows, oldest first: one per pending confirmation, of any kind.
 #[derive(Default)]
 pub struct ConfirmWindows {
     windows: Vec<(String, Arc<Mutex<ConfirmWindow>>)>,
     icon: Option<Arc<egui::IconData>>,
+    /// The pictures the pickers show (shared with the main window).
+    pictures: Pictures,
 }
 
 impl ConfirmWindows {
+    /// The windows, their pictures from `pictures`.
+    pub fn with_pictures(pictures: Pictures) -> Self {
+        Self {
+            pictures,
+            ..Self::default()
+        }
+    }
+
     /// Opens a window for `pending` unless one is open for its id (the snapshot, `PendingOpened`
     /// and a `Resync` can all report the same id). `true` when it opened one.
     pub fn open(&mut self, pending: PendingDownload) -> bool {
@@ -442,6 +468,14 @@ impl ConfirmWindows {
     pub fn open_media(&mut self, pending: PendingMedia) -> bool {
         let id = pending.pending_id.clone();
         self.push(id, || Contents::Media(Box::new(MediaWindow::new(pending))))
+    }
+
+    /// [`Self::open`] for an Instagram link or picks: the picker, reading its page at once.
+    pub fn open_instagram(&mut self, pending: PendingInstagram) -> bool {
+        let id = pending.pending_id.clone();
+        self.push(id, || {
+            Contents::Instagram(Box::new(PickerWindow::new(pending)))
+        })
     }
 
     fn push(&mut self, id: String, contents: impl FnOnce() -> Contents) -> bool {
@@ -490,8 +524,10 @@ impl ConfirmWindows {
     pub fn poll(&self, ctx: &egui::Context, core: &Arc<AppCore>) {
         for (id, window) in &self.windows {
             let mut window = lock(window);
-            if let Contents::Media(media) = &mut window.contents {
-                media.start_probes(core);
+            match &mut window.contents {
+                Contents::Media(media) => media.start_probes(core),
+                Contents::Instagram(picker) => picker.start_commands(core),
+                Contents::Download(_) => {}
             }
             if window.poll() {
                 ctx.request_repaint_of(viewport_id(id));
@@ -508,18 +544,33 @@ impl ConfirmWindows {
             })
             .clone();
         for (id, window) in &self.windows {
-            let (title, size) = lock(window).contents.title_and_size();
+            let (title, size, instagram) = {
+                let window = lock(window);
+                let (title, size) = window.contents.title_and_size();
+                (
+                    title,
+                    size,
+                    matches!(window.contents, Contents::Instagram(_)),
+                )
+            };
+            // `windows.ts`: the picker can be minimized and maximized, and isn't kept on top
+            let level = if instagram {
+                WindowLevel::Normal
+            } else {
+                WindowLevel::AlwaysOnTop
+            };
             let builder = ViewportBuilder::default()
                 .with_title(title)
                 .with_inner_size(size)
                 .with_min_inner_size(MIN_SIZE)
-                .with_minimize_button(false)
-                .with_maximize_button(false)
-                .with_window_level(WindowLevel::AlwaysOnTop)
+                .with_minimize_button(instagram)
+                .with_maximize_button(instagram)
+                .with_window_level(level)
                 .with_icon(icon.clone());
             let (id, window, core) = (id.clone(), window.clone(), core.clone());
+            let pictures = self.pictures.clone();
             ctx.show_viewport_deferred(viewport_id(&id), builder, move |ui, class| {
-                run(ui, class, &id, &mut lock(&window), &core);
+                run(ui, class, &id, &mut lock(&window), &core, &pictures);
             })
         }
     }
@@ -539,6 +590,7 @@ fn run(
     pending_id: &str,
     window: &mut ConfirmWindow,
     core: &Arc<AppCore>,
+    pictures: &Pictures,
 ) {
     let ctx = ui.ctx().clone();
     window.poll();
@@ -562,6 +614,9 @@ fn run(
     let action = match &mut window.contents {
         Contents::Download(form) => run_download(ui, close_requested, pending_id, form, core),
         Contents::Media(media) => run_media(ui, close_requested, pending_id, media, core),
+        Contents::Instagram(picker) => {
+            run_instagram(ui, close_requested, pending_id, picker, core, pictures)
+        }
     };
     match action {
         Some(WindowAction::Close) => window.close(),
@@ -642,6 +697,32 @@ fn run_media(
     // what a click asked for (Get qualities, a stream item)
     media.start_probes(core);
     result
+}
+
+/// One pass of an Instagram picker: its read, sign-in and download go to the core through `spawn`;
+/// the window closes once the download was taken ([`ConfirmWindow::poll`]).
+fn run_instagram(
+    ui: &mut egui::Ui,
+    close_requested: bool,
+    pending_id: &str,
+    window: &mut PickerWindow,
+    core: &Arc<AppCore>,
+    pictures: &Pictures,
+) -> Option<WindowAction> {
+    let action = if close_requested {
+        Some(PickerAction::Cancel)
+    } else {
+        picker::draw(ui, &mut window.form, pictures)
+    };
+    // what a click asked for (Try again, sign in, a download)
+    window.start_commands(core);
+    match action? {
+        // TS: closing the window cancels the request (`onDialogClosed`), whatever closed it
+        PickerAction::Cancel | PickerAction::Close => {
+            core.cancel_pending(pending_id);
+            Some(WindowAction::Close)
+        }
+    }
 }
 
 /// The system's folder picker (TS `chooseFolder`), on a thread of its own so no window waits for

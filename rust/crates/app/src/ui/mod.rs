@@ -37,6 +37,7 @@ use turbodl_core::settings::Settings;
 use crate::core::{AppCore, Events, Reply};
 use confirm_window::{ConfirmWindows, pick_folder};
 use context_menu::{MenuAction, MenuState};
+use instagram::pictures::Pictures;
 use modals::add_url::{self, AddUrlForm, clipboard_url};
 use modals::delete::{self, DeleteAction, DeleteForm};
 use modals::refresh_url::{self, RefreshForm};
@@ -158,6 +159,8 @@ pub struct MainWindow {
     menu: Option<MenuState>,
     modal: Option<Modal>,
     confirms: ConfirmWindows,
+    /// The Instagram screens' and pickers' pictures.
+    pictures: Pictures,
     clipboard: ClipboardReader,
     /// Add URL's clipboard link, being read.
     prefill: Option<mpsc::Receiver<String>>,
@@ -190,6 +193,7 @@ impl MainWindow {
         // subscribe, then take the snapshot: nothing in between is lost
         let events = core.subscribe();
         let state = UiState::new(core.snapshot());
+        let pictures = Pictures::default();
         let (tx, commands) = mpsc::channel();
         let remote = WindowRemote {
             tx,
@@ -207,7 +211,8 @@ impl MainWindow {
             current: None,
             menu: None,
             modal: None,
-            confirms: ConfirmWindows::default(),
+            confirms: ConfirmWindows::with_pictures(pictures.clone()),
+            pictures,
             clipboard,
             prefill: None,
             hide_on_start: hidden,
@@ -579,7 +584,8 @@ impl MainWindow {
     }
 
     /// Opens a window for each newly reported confirmation, of its kind: "New download" for a
-    /// download, "Download video" for a video page. A main window hidden in the tray may only be
+    /// download, "Download video" for a video page, the Instagram picker for an Instagram link or
+    /// picks. A main window hidden in the tray may only be
     /// running its logic: it then asks for one full pass, which declares the windows (the ruling:
     /// they appear from the tray as in the Electron app). Also runs the video windows' commands.
     fn open_confirmations(&mut self, ctx: &egui::Context) {
@@ -592,9 +598,12 @@ impl MainWindow {
                 changed |= self.confirms.open(pending);
             } else if let Some(media) = self.core.get_pending_media(&id) {
                 changed |= self.confirms.open_media(media);
+            } else if let Some(instagram) = self.core.get_pending_instagram(&id) {
+                changed |= self.confirms.open_instagram(instagram);
             }
         }
         self.confirms.poll(ctx, &self.core);
+        self.pictures.pump(ctx, &self.core);
         changed |= self.confirms.prune(ctx);
         if changed {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaintWhileHidden);
