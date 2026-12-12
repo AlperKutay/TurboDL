@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use serde_json::json;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -43,7 +44,7 @@ use turbodl_core::instagram::profile_service::{HighlightResult, ProfileResult};
 use turbodl_core::instagram::saved::{SavedCollection, SavedPage, SavedSource};
 use turbodl_core::instagram::saved_client::{HttpAnswer, HttpGet};
 use turbodl_core::instagram::saved_service::{
-    CollectionsResult, CollectionsSource, SavedPageResult,
+    CollectionsResult, CollectionsSource, SavedPageResult, SignOutHook,
 };
 use turbodl_core::instagram::session::Crypt;
 use turbodl_core::instagram::tagged_feed::TaggedSource;
@@ -360,6 +361,8 @@ struct Studio {
     collections: Option<Arc<dyn CollectionsSource>>,
     /// Saved's "Trips" feed instead of the demo's.
     trips: Option<String>,
+    /// What a sign-out's hook waits at (the session is cleared then, its pages not yet let go).
+    sign_out: Arc<Gate>,
 }
 
 impl Studio {
@@ -382,6 +385,7 @@ impl Studio {
             cdn: Arc::new(Cdn::new(false)),
             collections: None,
             trips: None,
+            sign_out: Arc::new(Gate::new(true)),
         }
     }
 
@@ -478,6 +482,14 @@ impl InstagramPlatform for StudioPlatform {
 
     fn start_session(&self) -> Option<Vec<BrowserCookie>> {
         self.0.demo.start_session()
+    }
+
+    fn sign_out(&self) -> SignOutHook {
+        let gate = self.0.sign_out.clone();
+        Arc::new(move || {
+            let gate = gate.clone();
+            async move { gate.pass().await }.boxed()
+        })
     }
 }
 
@@ -1129,6 +1141,71 @@ async fn lets_go_of_a_running_backups_page_opened_with_the_session_when_signed_o
     );
     app.core.stop_backup().await;
     assert_eq!(pages.until_closed(2).await, ["demo.open", "demo.open"]);
+    app.quit().await;
+}
+
+/// The profile's page and its cookies, after a sign-out: it is closed once, and the screen's next load opens a page
+/// without the session, whose grid pages.
+async fn reads_on_without_the_session(app: &App) {
+    let pages = &app.studio.pages;
+    assert_eq!(pages.until_closed(1).await, ["demo.open"]);
+    assert!(matches!(
+        app.core.profile_load("demo.open").await,
+        ProfileResult::Profile { .. }
+    ));
+    assert!(matches!(
+        app.core.profile_page("demo.open", Some("1".into())).await,
+        SavedPageResult::Page { .. }
+    ));
+    assert_eq!(
+        pages.opened(),
+        [
+            ("demo.open".to_string(), vec!["sessionid".to_string()]),
+            ("demo.open".to_string(), Vec::new())
+        ]
+    );
+    assert_eq!(pages.closed(), ["demo.open"]);
+}
+
+/// A backup started from the screen's page in a sign-out's gap (the session cleared, the pages not yet let go; the
+/// sign-out's stop of the backups came before it): the sign-out stops it too, and its page goes when it has ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn stops_a_backup_started_from_the_screens_page_in_the_sign_outs_gap() {
+    let app = start(Studio::new(false).held()).await;
+    app.core.profile_load("demo.open").await;
+    app.studio.sign_out.hold();
+    let signing_out = tokio::spawn({
+        let core = app.core.clone();
+        async move { core.instagram_sign_out().await }
+    });
+    app.studio.sign_out.until_waited_on(1).await;
+    assert_eq!(
+        app.core.start_profile_backup("demo.open", POSTS_ONLY).await,
+        StartResult::Ok
+    );
+    app.studio.sign_out.open();
+    assert_eq!(signing_out.await.unwrap(), Ok(()));
+    assert_eq!(app.backup_ends().await.state, BackupState::Stopped);
+    reads_on_without_the_session(&app).await;
+    app.quit().await;
+}
+
+/// A backup whose start opened its page with the session before a sign-out, and kept it after: it is stopped as it
+/// starts, and its page goes when it has ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn stops_a_backup_that_kept_a_page_opened_with_the_session_before_the_sign_out() {
+    let app = start(Studio::new(false).held()).await;
+    let loading = app.studio.pages.hold_open(1);
+    let starting = tokio::spawn({
+        let core = app.core.clone();
+        async move { core.start_profile_backup("demo.open", POSTS_ONLY).await }
+    });
+    loading.until_waited_on(1).await;
+    assert_eq!(app.core.instagram_sign_out().await, Ok(()));
+    loading.open();
+    assert_eq!(starting.await.unwrap(), StartResult::Ok);
+    assert_eq!(app.backup_ends().await.state, BackupState::Stopped);
+    reads_on_without_the_session(&app).await;
     app.quit().await;
 }
 
