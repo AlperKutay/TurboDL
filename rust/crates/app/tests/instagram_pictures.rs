@@ -12,7 +12,7 @@ use turbodl_app::core::{AppCore, AppPaths, NoOpener, StartOptions};
 use turbodl_app::instagram::demo::DemoPlatform;
 use turbodl_app::instagram::pictures::{PictureFetch, png_of};
 use turbodl_app::instagram::platform::{InstagramPlatform, NOT_READ, NoInstagram};
-use turbodl_app::ui::instagram::pictures::{Pictures, TILE};
+use turbodl_app::ui::instagram::pictures::{LARGE, MAX_PIXELS, Pictures, TILE};
 use turbodl_core::engine::http::Headers;
 use turbodl_core::instagram::agent::Agent;
 use turbodl_core::instagram::driver::SignInWindow;
@@ -283,44 +283,134 @@ fn a_new_picture_asked_for_wakes_the_main_window_once() {
     );
 }
 
-/// A picture that couldn't be had leaves its tile blank, and isn't asked for again while the tile stays; once nobody
-/// asked for it for a while (its tile scrolled away, its feed left) it is asked for afresh next time.
+/// The cache's clock, moved by the test.
+#[derive(Clone)]
+struct TestClock(Arc<Mutex<Instant>>);
+
+impl TestClock {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    fn advance(&self, by: Duration) {
+        *self.0.lock().unwrap() += by;
+    }
+
+    fn pictures(&self, max_pixels: usize) -> Pictures {
+        let clock = self.0.clone();
+        Pictures::with(Arc::new(move || *clock.lock().unwrap()), max_pixels)
+    }
+}
+
+/// A frame that asks for `asks`, then the main window's pump.
+fn ask(ctx: &egui::Context, pictures: &Pictures, core: &Arc<AppCore>, asks: &[(&str, u32)]) {
+    ui_frame(ctx, |ui| {
+        for (url, side) in asks {
+            pictures.get(ui.ctx(), url, *side);
+        }
+    });
+    pictures.pump(ctx, core);
+}
+
+/// Pumps (no tile asking) until nothing is on its way, in real time (the core answers on its threads).
+fn settle(ctx: &egui::Context, pictures: &Pictures, core: &Arc<AppCore>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pictures.in_flight() > 0 {
+        assert!(Instant::now() < deadline, "the answers");
+        std::thread::sleep(Duration::from_millis(5));
+        pictures.pump(ctx, core);
+    }
+}
+
+/// A picture that couldn't be had leaves its tile blank and isn't fetched again by itself, however slow its failure
+/// was: only a tile asking after the delay fetches it again, and the delay doubles with each failure.
 #[test]
-fn a_picture_that_couldnt_be_had_is_asked_for_afresh_once_its_tile_went_away() {
+fn a_failed_picture_is_fetched_again_only_when_asked_after_a_delay_that_doubles() {
     let fetched = recorded(Answer::Bytes(b"not a picture".to_vec()));
-    let rig = Rig::start(pictured(fetched.clone()));
+    let rig = Rig::start(pictured(fetched));
     let ctx = egui::Context::default();
-    let pictures = Pictures::default();
-    let url = "https://cdn.example/broken.jpg";
-    let ask = |pictures: &Pictures| {
-        ui_frame(&ctx, |ui| {
-            assert!(
-                pictures.get(ui.ctx(), url, TILE).is_none(),
-                "never a picture"
-            );
-        });
+    let clock = TestClock::new();
+    let pictures = clock.pictures(MAX_PIXELS);
+    let url = [("https://cdn.example/broken.jpg", TILE)];
+    ask(&ctx, &pictures, &rig.core, &url);
+    assert_eq!(pictures.started(), 1);
+    // a slow failure: it comes 3 s after it was asked for, no tile drawn meanwhile
+    clock.advance(Duration::from_secs(3));
+    settle(&ctx, &pictures, &rig.core);
+    for _ in 0..5 {
         pictures.pump(&ctx, &rig.core);
-    };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while fetched.asked.lock().unwrap().is_empty() || pictures.in_flight() > 0 {
-        assert!(Instant::now() < deadline, "the picture's answer");
-        ask(&pictures);
-        std::thread::sleep(Duration::from_millis(10));
     }
-    // still drawn: not asked again
-    for _ in 0..20 {
-        ask(&pictures);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(fetched.asked.lock().unwrap().len(), 1);
-    // gone from the screen a while, then shown again
-    std::thread::sleep(Duration::from_millis(2200));
+    assert_eq!(pictures.started(), 1, "not again by itself");
+    ask(&ctx, &pictures, &rig.core, &url);
+    clock.advance(Duration::from_millis(1900));
+    ask(&ctx, &pictures, &rig.core, &url);
+    assert_eq!(pictures.started(), 1, "not within 2 s of the failure");
+    clock.advance(Duration::from_millis(200));
+    ask(&ctx, &pictures, &rig.core, &url);
+    assert_eq!(pictures.started(), 2, "asked after 2 s");
+    settle(&ctx, &pictures, &rig.core);
+    // the second failure: 4 s
+    clock.advance(Duration::from_secs(3));
+    ask(&ctx, &pictures, &rig.core, &url);
+    assert_eq!(
+        pictures.started(),
+        2,
+        "not within 4 s of the second failure"
+    );
+    clock.advance(Duration::from_millis(1100));
+    ask(&ctx, &pictures, &rig.core, &url);
+    assert_eq!(pictures.started(), 3);
+    settle(&ctx, &pictures, &rig.core);
+}
+
+/// A large preview is let go as soon as nobody asks for it; a tile's picture stays.
+#[test]
+fn a_large_preview_is_forgotten_once_nobody_asks_for_it() {
+    let fetched = recorded(Answer::Bytes(png_of(64, 64, [9, 9, 9])));
+    let rig = Rig::start(pictured(fetched));
+    let ctx = egui::Context::default();
+    let clock = TestClock::new();
+    let pictures = clock.pictures(MAX_PIXELS);
+    let both = [
+        ("https://cdn.example/a.jpg", TILE),
+        ("https://cdn.example/a.jpg", LARGE),
+    ];
+    ask(&ctx, &pictures, &rig.core, &both);
+    settle(&ctx, &pictures, &rig.core);
+    assert_eq!(pictures.kept().0.len(), 2);
+    clock.advance(Duration::from_secs(3));
     pictures.pump(&ctx, &rig.core);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while fetched.asked.lock().unwrap().len() < 2 {
-        assert!(Instant::now() < deadline, "asked for afresh");
-        ask(&pictures);
-        std::thread::sleep(Duration::from_millis(10));
+    assert_eq!(
+        pictures.kept().0,
+        [("https://cdn.example/a.jpg".to_string(), TILE)]
+    );
+}
+
+/// What is kept is bounded by its pixels: past the budget, the least recently asked for go first.
+#[test]
+fn the_kept_pictures_are_bounded_by_their_pixels_the_least_recently_asked_going_first() {
+    let fetched = recorded(Answer::Bytes(png_of(64, 64, [9, 9, 9])));
+    let rig = Rig::start(pictured(fetched));
+    let ctx = egui::Context::default();
+    let clock = TestClock::new();
+    let one = 64 * 64;
+    let pictures = clock.pictures(3 * one);
+    let urls: Vec<String> = (0..4)
+        .map(|n| format!("https://cdn.example/{n}.jpg"))
+        .collect();
+    for url in &urls[..3] {
+        ask(&ctx, &pictures, &rig.core, &[(url, TILE)]);
+        clock.advance(Duration::from_millis(10));
     }
-    assert_eq!(pictures.started(), 2);
+    settle(&ctx, &pictures, &rig.core);
+    assert_eq!(pictures.kept().1, 3 * one);
+    // the first asked for again: the second is now the least recently asked
+    ask(&ctx, &pictures, &rig.core, &[(&urls[0], TILE)]);
+    clock.advance(Duration::from_millis(10));
+    ask(&ctx, &pictures, &rig.core, &[(&urls[3], TILE)]);
+    settle(&ctx, &pictures, &rig.core);
+    let (kept, pixels) = pictures.kept();
+    assert_eq!(pixels, 3 * one);
+    let kept: Vec<&str> = kept.iter().map(|(url, _)| url.as_str()).collect();
+    assert_eq!(kept, [&urls[0], &urls[2], &urls[3]]);
 }
