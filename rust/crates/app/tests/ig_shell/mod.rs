@@ -119,6 +119,8 @@ pub struct Finder {
     pub opened: Mutex<Vec<(String, Vec<String>)>>,
     pub profile_gate: Gate,
     pub profile_fails: Mutex<Option<Refusal>>,
+    /// The profiles whose page closed, in order.
+    pub closed: Arc<Mutex<Vec<String>>>,
 }
 
 /// Why a profile's page doesn't load.
@@ -132,9 +134,11 @@ pub enum Refusal {
 
 /// A demo profile's page that waits at a gate and may fail to load.
 struct HeldPage {
+    username: String,
     page: Arc<dyn ProfileSource>,
     gate: Gate,
     fails: Option<Refusal>,
+    closed: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait]
@@ -177,6 +181,7 @@ impl ProfileSource for HeldPage {
     }
 
     fn close(&self) {
+        self.closed.lock().unwrap().push(self.username.clone());
         self.page.close();
     }
 }
@@ -190,6 +195,8 @@ impl ProfilePages for Finder {
             .unwrap()
             .push((username.to_string(), names));
         Arc::new(HeldPage {
+            username: username.to_string(),
+            closed: self.closed.clone(),
             page: self.demo.open(username, cookies),
             gate: self.profile_gate.clone(),
             fails: self.profile_fails.lock().unwrap().clone(),
@@ -419,6 +426,7 @@ impl TestIg {
                 opened: Mutex::default(),
                 profile_gate: Gate::new(true),
                 profile_fails: Mutex::default(),
+                closed: Arc::default(),
             }),
             pictures: Arc::new(Pictures {
                 asked: Mutex::default(),

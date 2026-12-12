@@ -12,7 +12,6 @@ use eframe::egui::FullOutput;
 use ig_shell::{Shell, has, has_text, numbered, top};
 use turbodl_app::instagram::view::InstagramFindResult;
 use turbodl_app::ui::instagram::pictures::MAX_IN_FLIGHT;
-use turbodl_app::ui::instagram::profiles_view::PROFILES_LATER;
 use turbodl_app::ui::instagram::saved_view::{MEMORY_ONLY, SIGN_IN_PROMPT};
 use turbodl_core::instagram::driver::NO_BROWSER;
 
@@ -332,16 +331,6 @@ fn a_collections_cover_is_shown_on_its_tab() {
     s.until("Trips' cover asked for", |_| {
         pictures.urls().iter().any(|u| u == ig_shell::TRIPS_COVER)
     });
-}
-
-#[test]
-fn profiles_says_it_isnt_in_this_preview_yet() {
-    let mut s = Shell::start(false);
-    let out = s.frame(vec![]);
-    s.click_on(&out, "Profiles");
-    let out = s.frame(vec![]);
-    assert_eq!(top(&out, "Profiles").toggled, Some(true));
-    assert!(has_text(&out, PROFILES_LATER));
 }
 
 #[test]
