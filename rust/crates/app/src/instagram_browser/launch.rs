@@ -4,9 +4,16 @@
 //! The browser is started through `core::media::process::spawn_tool_tied`: on Windows it goes into a Job Object
 //! that kills every process of the browser when TurboDL closes it or exits (crashes included); on Unix it leads its
 //! own process group, and on Linux it also gets SIGKILL when TurboDL dies. What a crash still leaves (the profile
-//! folder; on macOS the browser too) is cleared by `sweep_profiles` at the next start. chromiumoxide's own launcher isn't used: it passes `--enable-automation` (the page sees
-//! `navigator.webdriver`, the window shows an infobar) and hands the process over only after the browser has started
-//! its helpers.
+//! folder; on macOS the browser too) is cleared by `sweep_profiles` at the next start. chromiumoxide's own launcher
+//! isn't used: it passes `--enable-automation` (the page sees `navigator.webdriver`, the window shows an infobar) and
+//! hands the process over only after the browser has started its helpers.
+//!
+//! Accepted exposure: the DevTools protocol is reached over `--remote-debugging-port=0`, a random port on
+//! 127.0.0.1 open while the browser runs (its number is also in the profile's `DevToolsActivePort`). Any local
+//! process, another user's on a shared machine included, could attach meanwhile and read the page's cookies, the
+//! Instagram session among them. `--remote-debugging-pipe` would avoid that, but chromiumoxide 0.9 connects only to
+//! a WebSocket address (`Connection::connect` takes a `ws://` URL; it has no pipe transport), so the port stays: it
+//! is local only, open only while a hidden page or the sign-in window runs, and reaches a throwaway profile.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
