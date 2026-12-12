@@ -1,7 +1,8 @@
-//! Instagram → Profiles (`ProfilesView.tsx`; `.saved`, `.profile-open`, `.profile-list`, `.profile-row` in
-//! `styles.css`): the open profile (by link, username, or one backed up before), or the field to open one and the
-//! profiles backed up so far, newest run first, each removed after asking. Made afresh each time Profiles shows, as
-//! the TS view mounts afresh; the profile open stays (the window keeps its name).
+//! Instagram → Profiles (`ProfilesView.tsx`; `.saved`, `.profile-open`, `.profile-list`, `.profile-row`,
+//! `.list-banner` in `styles.css`): the open profile (by link, username, or one backed up before), with the line
+//! leading back to an unfinished profile list above it; or the field to open one or back up a list, the list's panel,
+//! and the profiles backed up so far, newest run first, each removed after asking. Made afresh each time Profiles
+//! shows, as the TS view mounts afresh; the profile open stays (the window keeps its name).
 //!
 //! Every command runs through `AppCore::spawn`; the screen takes the answers as it is drawn.
 
@@ -13,12 +14,17 @@ use eframe::egui::{
 };
 use turbodl_core::instagram::options::profile_name;
 use turbodl_core::instagram::profile_index::ProfileEntry;
-use turbodl_core::instagram::profile_list::{ListRowState, ProfileListView};
+use turbodl_core::instagram::profile_list::{ListRowState, ListState, ListWait, ProfileListView};
+use turbodl_core::instagram::saved_service::InstagramAccount;
 
 use super::grid::paint_cover;
+use super::list_dialog::{FilePicker, ListDialog, ListForm};
+use super::list_panel::ListPanel;
 use super::pictures::{COVER, Pictures};
 use super::profile_view::ProfileScreen;
+use super::save_options::from_settings;
 use super::state::grouped;
+use super::state::profile_list::{LIST_UNFINISHED, list_banner};
 use crate::core::{AppCore, Reply};
 use crate::ui::fonts;
 use crate::ui::modals::{ButtonKind, button, input, link_button};
@@ -74,6 +80,10 @@ struct ProfileList {
     /// The entry whose Remove asks to be sure.
     removing: Option<String>,
     remove: Option<Reply<Result<(), String>>>,
+    panel: ListPanel,
+    /// "Back up a list…": the account being read, then the list's dialog.
+    account: Option<Reply<InstagramAccount>>,
+    dialog: Option<ListDialog>,
 }
 
 impl ProfileList {
@@ -81,7 +91,18 @@ impl ProfileList {
         self.reading = Some(core.spawn(|c| async move { c.instagram_profiles().await }));
     }
 
-    fn poll(&mut self, core: &Arc<AppCore>, list: Option<&ProfileListView>) {
+    fn poll(&mut self, core: &Arc<AppCore>, state: &UiState, picker: &FilePicker) {
+        if let Some(account) = self.account.as_mut().and_then(Reply::try_take) {
+            self.account = None;
+            let s = &state.settings;
+            let wait = ListWait {
+                min: s.list_wait.min,
+                max: s.list_wait.max,
+            };
+            let form = ListForm::new(from_settings(&s.instagram_save), wait, account.signed_in);
+            self.dialog = Some(ListDialog::new(form, picker.clone()));
+        }
+        let list = state.profile_list.as_ref();
         if let Some(entries) = self.reading.as_mut().and_then(Reply::try_take) {
             self.reading = None;
             self.entries = Some(entries);
@@ -99,6 +120,19 @@ impl ProfileList {
         if self.read_for != Some(ended) {
             self.read_for = Some(ended);
             self.refresh(core);
+        }
+    }
+
+    /// "Back up a list…": one list at a time, a finished one makes way for the next; the dialog opens with whether
+    /// Instagram's session is there.
+    fn back_up_list(&mut self, core: &Arc<AppCore>, list: Option<&ProfileListView>) {
+        if list.is_some_and(|l| l.state != ListState::Finished) {
+            self.error = Some(LIST_UNFINISHED.into());
+            return;
+        }
+        self.error = None;
+        if self.account.is_none() && self.dialog.is_none() {
+            self.account = Some(core.spawn(|c| async move { c.instagram_account().await }));
         }
     }
 
@@ -123,8 +157,9 @@ impl ProfileList {
         core: &Arc<AppCore>,
         pictures: &Pictures,
         state: &UiState,
+        picker: &FilePicker,
     ) -> Option<String> {
-        self.poll(core, state.profile_list.as_ref());
+        self.poll(core, state, picker);
         let p = palette_of(ui);
         let mut open = None;
         // .profile-open: at most 520 wide, the field taking what the buttons leave
@@ -132,6 +167,9 @@ impl ProfileList {
             ui.set_max_width(520.0);
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, "Back up a list…", ButtonKind::Plain, true) {
+                    self.back_up_list(core, state.profile_list.as_ref());
+                }
                 let open_clicked = button(ui, "Open", ButtonKind::Primary, true);
                 let field = input(ui, &mut self.text, FIELD, ui.available_width(), FIELD);
                 let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -146,6 +184,18 @@ impl ProfileList {
         // Rust only: why the kept session couldn't be read or kept
         if let Some(note) = &state.instagram.session_note {
             ui.add(Label::new(RichText::new(note).color(p.warn)).wrap());
+        }
+        if let Some(list) = &state.profile_list
+            && let Some(name) = self
+                .panel
+                .show(ui, core, list, state.instagram_backup.as_ref())
+        {
+            open = Some(name);
+        }
+        if let Some(dialog) = &mut self.dialog
+            && dialog.show(ui.ctx(), core)
+        {
+            self.dialog = None;
         }
         if let Some(entries) = &self.entries
             && entries.is_empty()
@@ -261,14 +311,23 @@ fn profile_row(ui: &mut egui::Ui, pictures: &Pictures, entry: &ProfileEntry) -> 
 }
 
 /// The Profiles screen.
-#[derive(Default)]
 pub struct ProfilesScreen {
     list: ProfileList,
+    /// The list dialog's open dialog for a .txt.
+    picker: FilePicker,
     /// The open profile's screen, for the name the window keeps.
     profile: Option<ProfileScreen>,
 }
 
 impl ProfilesScreen {
+    pub fn new(picker: FilePicker) -> Self {
+        Self {
+            list: ProfileList::default(),
+            picker,
+            profile: None,
+        }
+    }
+
     /// Draws Profiles: the profile `open` names, or the list. "All profiles" lets the profile go (its page closes).
     pub fn show(
         &mut self,
@@ -290,7 +349,7 @@ impl ProfilesScreen {
                 ui.spacing_mut().item_spacing.y = 10.0;
                 let Some(username) = open.clone() else {
                     self.profile = None;
-                    if let Some(name) = self.list.show(ui, core, pictures, state) {
+                    if let Some(name) = self.list.show(ui, core, pictures, state, &self.picker) {
                         *open = Some(name);
                     }
                     return;
@@ -299,8 +358,12 @@ impl ProfilesScreen {
                 if self.profile.as_ref().map(ProfileScreen::username) != Some(username.as_str()) {
                     self.profile = Some(ProfileScreen::new(core, &username));
                 }
-                // .saved-head
-                if link_button(ui, "All profiles") {
+                // .saved-head, and the line leading back to an unfinished list (`.list-banner`)
+                let mut back = link_button(ui, "All profiles");
+                if let Some(banner) = list_banner(state.profile_list.as_ref()) {
+                    back |= banner_line(ui, &banner);
+                }
+                if back {
                     let name = username.clone();
                     drop(core.spawn(move |c| async move { c.close_profile(&name).await }));
                     *open = None;
@@ -315,4 +378,20 @@ impl ProfilesScreen {
                 }
             });
     }
+}
+
+/// `.list-banner`: "List: 5 of 14 — @name", which leads back to the list. True when clicked.
+fn banner_line(ui: &mut egui::Ui, banner: &str) -> bool {
+    let p = palette_of(ui);
+    let mut clicked = false;
+    Frame::new()
+        .fill(p.accent_soft)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            clicked = link_button(ui, banner);
+        });
+    clicked
 }

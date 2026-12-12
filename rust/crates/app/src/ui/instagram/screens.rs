@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use eframe::egui;
 
+use super::list_dialog::{FilePicker, system_file_picker};
 use super::pictures::Pictures;
 use super::profiles_view::ProfilesScreen;
 use super::saved_view::SavedScreen;
@@ -14,13 +15,26 @@ use crate::instagram::view::OpenRequest;
 use crate::ui::sidebar::Section;
 use crate::ui::state::UiState;
 
-#[derive(Default)]
 pub struct Screens {
     section: Section,
     saved: Option<SavedScreen>,
     profiles: Option<ProfilesScreen>,
     /// The profile shown in Profiles; it stays across sections.
     pub open_profile: Option<String>,
+    /// The list dialog's open dialog for a .txt (the system's; tests give their own).
+    pub file_picker: FilePicker,
+}
+
+impl Default for Screens {
+    fn default() -> Self {
+        Self {
+            section: Section::default(),
+            saved: None,
+            profiles: None,
+            open_profile: None,
+            file_picker: system_file_picker(),
+        }
+    }
 }
 
 impl Screens {
@@ -63,7 +77,10 @@ impl Screens {
                 saved.show(ui, core, pictures, state);
             }
             Section::Profiles => {
-                let profiles = self.profiles.get_or_insert_with(ProfilesScreen::default);
+                let picker = &self.file_picker;
+                let profiles = self
+                    .profiles
+                    .get_or_insert_with(|| ProfilesScreen::new(picker.clone()));
                 profiles.show(ui, core, pictures, state, &mut self.open_profile);
             }
         }

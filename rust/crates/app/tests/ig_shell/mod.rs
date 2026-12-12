@@ -526,6 +526,9 @@ impl InstagramPlatform for Platform {
 }
 
 pub struct Shell {
+    /// What the list dialog's open dialog answers (`None`: cancelled); how often it was shown.
+    pub list_file: Arc<Mutex<Option<std::path::PathBuf>>>,
+    pub list_file_asked: Arc<std::sync::atomic::AtomicUsize>,
     pub rt: tokio::runtime::Runtime,
     pub root: tempfile::TempDir,
     pub core: Arc<AppCore>,
@@ -577,14 +580,23 @@ impl Shell {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let window = MainWindow::new(
+        let mut window = MainWindow::new(
             &cc,
             core.clone(),
             false,
             Arc::new(|| None),
             turbodl_app::ui::fonts::bundled(),
         );
+        let list_file: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::default();
+        let list_file_asked: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let (file, asked) = (list_file.clone(), list_file_asked.clone());
+        window.set_list_file_picker(Arc::new(move || {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            file.lock().unwrap().clone()
+        }));
         Shell {
+            list_file,
+            list_file_asked,
             rt,
             root,
             core,

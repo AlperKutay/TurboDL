@@ -3,6 +3,8 @@
 
 pub mod backup;
 pub mod grid;
+pub mod list_dialog;
+pub mod list_panel;
 pub mod options_confirm;
 pub mod picker;
 pub mod pictures;

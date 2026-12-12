@@ -235,6 +235,11 @@ impl MainWindow {
         self.remote.clone()
     }
 
+    /// The list dialog's open dialog for a .txt (tests give one that never shows a window).
+    pub fn set_list_file_picker(&mut self, picker: instagram::list_dialog::FilePicker) {
+        self.screens.file_picker = picker;
+    }
+
     /// Keeps the tray icon alive with the window; set before its first pass.
     pub fn set_tray(&mut self, tray: Box<dyn Any>) {
         self.tray = Some(tray);
