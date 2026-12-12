@@ -1209,6 +1209,35 @@ async fn stops_a_backup_that_kept_a_page_opened_with_the_session_before_the_sign
     app.quit().await;
 }
 
+/// Signed out, then signed in again elsewhere (Saved) while the profile stays on the screen: its grid's next page
+/// opens the profile afresh with the new session, as the TS's page read on with the partition's new cookies.
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_on_with_the_new_session_when_signed_in_again_after_a_sign_out() {
+    let app = start(Studio::new(false)).await;
+    let pages = &app.studio.pages;
+    app.core.profile_load("demo.open").await;
+    assert_eq!(app.core.instagram_sign_out().await, Ok(()));
+    assert_eq!(pages.until_closed(1).await, ["demo.open"]);
+    assert_eq!(app.core.instagram_sign_in(None).await, Ok(true));
+    assert!(matches!(
+        app.core.profile_page("demo.open", Some("1".into())).await,
+        SavedPageResult::Page { .. }
+    ));
+    assert_eq!(
+        pages.opened(),
+        [
+            ("demo.open".to_string(), vec!["sessionid".to_string()]),
+            ("demo.open".to_string(), vec!["sessionid".to_string()])
+        ]
+    );
+    assert!(matches!(
+        app.core.profile_page("demo.open", Some("1".into())).await,
+        SavedPageResult::Page { .. }
+    ));
+    assert_eq!(pages.opened().len(), 2);
+    app.quit().await;
+}
+
 /// TS "backs up from a page of its own with the session when signed in after the screen opened the profile signed
 /// out": the backup's page goes with it; the screen's stays until its next load.
 #[tokio::test(flavor = "multi_thread")]

@@ -242,6 +242,13 @@ fn once<T: ?Sized>(pages: impl IntoIterator<Item = Arc<T>>) -> Vec<Arc<T>> {
     seen
 }
 
+/// What the screen shows of a profile ([`Inner::shown`]).
+type Shown = (
+    Option<Arc<dyn ProfileSource>>,
+    Option<InstagramProfile>,
+    bool,
+);
+
 struct Inner {
     reads: Arc<Reads>,
     by_account: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -326,23 +333,31 @@ impl ProfileService {
         }
     }
 
-    /// A page of the open profile's posts; next pages in the account's pace.
+    /// A page of the open profile's posts; next pages in the account's pace. Its page let go at a sign-out, it reads
+    /// as signed out; signed in again since (elsewhere: Saved), the profile is opened afresh with the new session
+    /// first (TS: the page read on with the partition's new cookies).
     pub async fn page(&self, username: &str, cursor: Option<&str>) -> SavedPageResult {
         let inner = &self.inner;
         let key = username.to_lowercase();
-        let (source, profile) = {
-            let state = inner.state();
-            let source = state
-                .current
-                .as_ref()
-                .filter(|c| c.key == key)
-                .map(|c| c.source.clone());
-            if source.is_none() && state.let_go_at_sign_out.as_deref() == Some(&key) {
-                // its page went with the session (TS: the page's next read is signed out)
+        let (mut source, mut profile, mut let_go) = inner.shown(&key);
+        if let_go {
+            // its page went with the session (TS: the page's next read is signed out)
+            if !inner.reads.signed_in() {
                 return SavedPageResult::SignedOut;
             }
-            (source, state.profiles.get(&key).cloned())
-        };
+            match self.load(username).await {
+                ProfileResult::Profile { .. } => {
+                    (source, profile, let_go) = inner.shown(&key);
+                    // signed out again meanwhile
+                    if let_go {
+                        return SavedPageResult::SignedOut;
+                    }
+                }
+                ProfileResult::SignedOut => return SavedPageResult::SignedOut,
+                ProfileResult::RateLimited => return SavedPageResult::RateLimited,
+                ProfileResult::Failed { message } => return SavedPageResult::Failed { message },
+            }
+        }
         let (Some(source), Some(profile)) = (source, profile) else {
             return SavedPageResult::Failed {
                 message: OPEN_FIRST.to_string(),
@@ -957,6 +972,18 @@ impl Inner {
     fn record(&self, profile: &InstagramProfile) {
         let at = (self.now)();
         self.index().record(profile, at);
+    }
+
+    /// The screen's page for `key` and its profile, if it shows `key`; and whether a sign-out let go of that page.
+    fn shown(&self, key: &str) -> Shown {
+        let state = self.state();
+        let source = state
+            .current
+            .as_ref()
+            .filter(|c| c.key == key)
+            .map(|c| c.source.clone());
+        let let_go = source.is_none() && state.let_go_at_sign_out.as_deref() == Some(key);
+        (source, state.profiles.get(key).cloned(), let_go)
     }
 
     /// A new page for `key` with the session's cookies (none signed out), kept in mind when it has the session. Under
