@@ -323,13 +323,20 @@ impl BrowserPlatform {
             Arc::new(MemoryCrypt)
         };
         // the browser's agent, asked when Instagram is first asked something (never at start: it may start one)
-        let agent = Agent::resolved_by(Arc::new({
-            let browser = browser.clone();
-            move || {
+        let agent = Agent::from_browser(
+            Arc::new({
                 let browser = browser.clone();
-                async move { browser.user_agent().await }.boxed()
-            }
-        }));
+                move || {
+                    let browser = browser.clone();
+                    async move { browser.user_agent().await }.boxed()
+                }
+            }),
+            // a backup's CDN fetches can't wait for it: what a page (the profile's, say) told is theirs
+            Arc::new({
+                let browser = browser.clone();
+                move || browser.known_user_agent()
+            }),
+        );
         Self {
             browser,
             pages,

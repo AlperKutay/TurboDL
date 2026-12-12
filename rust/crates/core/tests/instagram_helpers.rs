@@ -580,3 +580,31 @@ async fn an_agent_is_resolved_once_when_first_needed_and_tried_again_after_a_fai
     assert_eq!(fixed.get().await, "TestAgent/1");
     assert_eq!(Agent::default().get().await, "");
 }
+
+/// A page the browser ran told its agent already: a backup's CDN fetches (whose headers can't wait) see it, and
+/// nobody asks the browser again.
+#[tokio::test]
+async fn an_agent_a_browser_page_already_told_is_known_without_asking() {
+    use futures_util::FutureExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let seen: Arc<Mutex<Option<String>>> = Arc::default();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let agent = Agent::from_browser(
+        Arc::new({
+            let asked = asked.clone();
+            move || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                async { Ok("Asked/1".to_string()) }.boxed()
+            }
+        }),
+        Arc::new({
+            let seen = seen.clone();
+            move || seen.lock().unwrap().clone()
+        }),
+    );
+    assert_eq!(agent.known(), "");
+    *seen.lock().unwrap() = Some("Seen/2".into());
+    assert_eq!(agent.known(), "Seen/2");
+    assert_eq!(agent.get().await, "Seen/2");
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+}

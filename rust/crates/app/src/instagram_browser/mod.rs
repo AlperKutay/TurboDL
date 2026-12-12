@@ -178,16 +178,19 @@ impl CdpBrowser {
     /// The user agent the pages send, for Instagram's CDN to see the same browser: known once a page has loaded,
     /// asked of a short-lived headless browser otherwise.
     pub async fn user_agent(&self) -> Result<String, String> {
-        if let Some(agent) = self
-            .shared
+        if let Some(agent) = self.known_user_agent() {
+            return Ok(agent);
+        }
+        page::browser_agent(&self.shared).await
+    }
+
+    /// The user agent a page of this browser already sent, if one ran; never starts a browser.
+    pub fn known_user_agent(&self) -> Option<String> {
+        self.shared
             .user_agent
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-        {
-            return Ok(agent);
-        }
-        page::browser_agent(&self.shared).await
     }
 }
 
