@@ -817,6 +817,9 @@ pub fn profiles(specs: Vec<ProfileSpec>) -> Site {
 
 // --- the rig ---
 
+/// Someone else hearing the backups' views (the app's screens).
+pub type BackupHook = Arc<Mutex<Option<Arc<dyn Fn(&BackupView) + Send + Sync>>>>;
+
 pub struct Rig {
     pub service: ProfileService,
     pub fake: Fake,
@@ -827,6 +830,8 @@ pub struct Rig {
     pub session: SharedSession,
     pub cdn: Arc<FakeCdn>,
     pub views: Arc<Mutex<Vec<BackupView>>>,
+    /// hears every view the backups report, after `views`
+    pub on_backup: BackupHook,
     pub by_account: Arc<AtomicBool>,
     pub user_data: PathBuf,
     pub downloads: PathBuf,
@@ -842,6 +847,7 @@ pub fn rig(site: Site) -> Rig {
     let clock = Arc::new(Clock::default());
     let pacer = Arc::new(InstagramPacer::new(clock.clone()));
     let views: Arc<Mutex<Vec<BackupView>>> = Arc::default();
+    let on_backup: BackupHook = Arc::default();
     let cdn = Arc::new(FakeCdn::default());
     let ledgers = LedgerStore::new(user_data.join("instagram-backups"));
     let held = {
@@ -855,8 +861,14 @@ pub fn rig(site: Site) -> Rig {
         headers: Arc::new(Headers::new),
         held: held.clone(),
         on_backup: Arc::new({
-            let views = views.clone();
-            move |view: &BackupView| views.lock().unwrap().push(view.clone())
+            let (views, on_backup) = (views.clone(), on_backup.clone());
+            move |view: &BackupView| {
+                views.lock().unwrap().push(view.clone());
+                let hook = on_backup.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook(view);
+                }
+            }
         }),
     });
     let lane = InstagramLane::new(LaneDeps {
@@ -904,6 +916,7 @@ pub fn rig(site: Site) -> Rig {
         session,
         cdn,
         views,
+        on_backup,
         by_account,
         user_data,
         downloads,

@@ -9,3 +9,4 @@ pub mod job_record;
 pub mod kind;
 pub mod model;
 pub mod registry;
+pub mod screen_job;
