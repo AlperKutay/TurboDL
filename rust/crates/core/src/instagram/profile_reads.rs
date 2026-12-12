@@ -5,6 +5,7 @@
 //! Kept apart from the service's own state so what a backup holds on to (its page source, its post reader) holds no
 //! service and no backup slot.
 
+use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -63,6 +64,19 @@ impl Listing for dyn TaggedSource {
         Ok(self.page(cursor, cancel).await?)
     }
 }
+
+/// No page could be opened at all (no browser, say): the reason, for the user. Unlike a page that showed nothing
+/// or couldn't be read, it ends what asked for the page (picks too).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageNotOpened(pub String);
+
+impl fmt::Display for PageNotOpened {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PageNotOpened {}
 
 /// The kind of a `SavedError` the error is itself (the TS `instanceof SavedError`).
 pub(crate) fn kind_of(err: &SourceError) -> Option<SavedErrorKind> {
@@ -260,7 +274,7 @@ impl Reads {
     }
 
     /// A link's page through the finder: a sign-in landing is the login wall without a session (a slow-down) and
-    /// the session's end with one; a page that couldn't be opened fails with the reason in words.
+    /// the session's end with one; a page that couldn't be opened fails with the reason ([`PageNotOpened`]).
     async fn find(
         &self,
         link: InstagramLink,
@@ -272,7 +286,7 @@ impl Reads {
             } else {
                 SavedErrorKind::RateLimited
             })),
-            FindOutcome::Failed(message) => Err(message.into()),
+            FindOutcome::Failed(message) => Err(Box::new(PageNotOpened(message))),
             found => Ok(found),
         }
     }

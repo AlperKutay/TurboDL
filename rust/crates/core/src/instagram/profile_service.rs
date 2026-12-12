@@ -28,8 +28,8 @@ use super::profile::{Highlight, InstagramProfile, is_locked};
 use super::profile_backups::{HighlightPages, PostPages, ProfilePosts, TaggedPosts};
 use super::profile_index::{ProfileEntry, ProfileIndex};
 use super::profile_pages::{OnDrop, PageCloser, ProfilePages, ProfileSource, same};
-use super::profile_reads::{Reads, kind_of};
-use super::saved::{SavedError, SavedErrorKind, SavedPage, SavedPost};
+use super::profile_reads::{PageNotOpened, Reads, kind_of, saved_error};
+use super::saved::{SavedErrorKind, SavedPage, SavedPost};
 use super::saved_service::{SavedPageResult, SharedSession};
 use super::tagged_feed::TaggedSource;
 use super::texts::profile_showed_nothing;
@@ -207,7 +207,7 @@ impl ProfileService {
         let inner = &self.inner;
         let key = username.to_lowercase();
         let (source, closing) = inner.source_for(&key);
-        if let Some(closing) = closing {
+        for closing in closing {
             closing.await;
         }
         // a slow-down on the page holds the whole account; so does its login wall without a session
@@ -292,8 +292,9 @@ impl ProfileService {
     /// The picked posts' items, in pick order; a post known only by its cover (seen signed out) is read from its
     /// own page first, and left out when it shows nothing or can't be read. Posts never served are left out. Fails
     /// with `SavedError(rateLimited)` while Instagram's slow-down holds or when a post's page lands on its login
-    /// wall, and `SavedError(signedOut)` when the session expired: no part of the picks is answered then.
-    pub async fn read_picks(&self, post_ids: &[String]) -> Result<Vec<InstagramItem>, SavedError> {
+    /// wall, `SavedError(signedOut)` when the session expired, and with the reason ([`PageNotOpened`]) when no page
+    /// could be opened (no browser, say): no part of the picks is answered then.
+    pub async fn read_picks(&self, post_ids: &[String]) -> Result<Vec<InstagramItem>, SourceError> {
         let inner = &self.inner;
         let mut items = Vec::new();
         for id in post_ids {
@@ -305,16 +306,19 @@ impl ProfileService {
                 continue;
             }
             if inner.reads.pacer.held() {
-                return Err(SavedError::new(SavedErrorKind::RateLimited));
+                return Err(saved_error(SavedErrorKind::RateLimited));
             }
             match inner.reads.read_post(post, None).await {
                 Ok(read) => items.extend(read.items),
-                // Instagram pushing back ends the picks; a post that can't be read otherwise is left out
+                // Instagram pushing back, or no page at all, ends the picks; a post that can't be read otherwise
+                // is left out
                 Err(err) => {
-                    if let Some(kind @ (SavedErrorKind::RateLimited | SavedErrorKind::SignedOut)) =
-                        kind_of(&err)
-                    {
-                        return Err(SavedError::new(kind));
+                    let pushed_back = matches!(
+                        kind_of(&err),
+                        Some(SavedErrorKind::RateLimited | SavedErrorKind::SignedOut)
+                    );
+                    if pushed_back || err.is::<PageNotOpened>() {
+                        return Err(err);
                     }
                 }
             }
@@ -820,18 +824,26 @@ impl Inner {
     }
 
     /// The screen's page for `key`: the open one, a running backup's, or a new one (the one open before let go).
-    /// Returns the close of the page let go, under way.
-    fn source_for(&self, key: &str) -> (Arc<dyn ProfileSource>, Option<BoxFuture<'static, ()>>) {
+    /// Returns the closes of the pages let go, under way.
+    fn source_for(&self, key: &str) -> (Arc<dyn ProfileSource>, Vec<BoxFuture<'static, ()>>) {
+        let closer = &self.reads.closer;
         let mut state = self.state();
+        let mut closing: Vec<_> = self
+            .see_ended_backup(&mut state)
+            .map(|ended| closer.close_profile(ended))
+            .into_iter()
+            .collect();
         if let Some(current) = &state.current
             && current.key == key
             && !current.stale
         {
-            return (current.source.clone(), None);
+            return (current.source.clone(), closing);
         }
-        let closing = state
-            .release()
-            .map(|released| self.reads.closer.close_profile(released));
+        closing.extend(
+            state
+                .release()
+                .map(|released| closer.close_profile(released)),
+        );
         // a running backup's page is the profile's page too
         let source = match state.backup_source.clone() {
             Some(backup) if state.backup_key == key => backup,
@@ -851,8 +863,9 @@ impl Inner {
         &self,
         key: &str,
     ) -> Result<(InstagramProfile, Arc<dyn ProfileSource>), StartResult> {
-        {
+        let (ended, reused) = {
             let mut state = self.state();
+            let ended = self.see_ended_backup(&mut state);
             // a page seen signed out before a sign-in isn't backed up from: the backup opens one with the session
             let reused = match &state.current {
                 Some(current) if current.key == key && !current.stale => {
@@ -861,13 +874,23 @@ impl Inner {
                 _ if state.backup_key == key => state.backup_source.clone(),
                 _ => None,
             };
-            if let (Some(source), Some(known)) = (reused, state.profiles.get(key).cloned()) {
-                // the tray as that page has read it so far
-                state.trays.insert(key.to_string(), source.highlights());
-                return Ok((known, source));
-            }
-        }
+            let reused = match (reused, state.profiles.get(key).cloned()) {
+                (Some(source), Some(known)) => {
+                    // the tray as that page has read it so far
+                    state.trays.insert(key.to_string(), source.highlights());
+                    Some((known, source))
+                }
+                _ => None,
+            };
+            (ended, reused)
+        };
         let reads = &self.reads;
+        if let Some(ended) = ended {
+            reads.closer.close_profile(ended).await;
+        }
+        if let Some(reused) = reused {
+            return Ok(reused);
+        }
         if !reads.signed_in() {
             // a signed-out page load in the account's pace (not the read slot: a job starting a backup already
             // holds it)
@@ -934,6 +957,37 @@ impl Inner {
         OnDrop::new(move || drop(inner.let_go(&source)))
     }
 
+    /// What the end of the backup that kept `source` does (TS: the `settled().then` of `keepUntilSettled`): the page
+    /// is no longer the backup's, and is to be closed (`true`) unless it is the screen's; the screen's, seen signed
+    /// out before a sign-in meanwhile, is then let go at its next load. Nothing once `source` isn't the backup's page.
+    fn backup_ended(&self, state: &mut State, source: &Arc<dyn ProfileSource>) -> bool {
+        if !state.is_backup(source) {
+            return false;
+        }
+        state.backup_source = None;
+        if !state.is_current(source) {
+            return true;
+        }
+        if source.limited()
+            && self.reads.signed_in()
+            && let Some(current) = state.current.as_mut()
+        {
+            current.stale = true;
+        }
+        false
+    }
+
+    /// The kept page of a backup that has ended though its end wasn't seen yet (the TS sees it in the same turn, before
+    /// anything else can start): seen now, so a start or a load never takes over a page that end would close. The
+    /// page to close, if any.
+    fn see_ended_backup(&self, state: &mut State) -> Option<Arc<dyn ProfileSource>> {
+        let source = state.backup_source.clone()?;
+        if self.backups.is_running() {
+            return None;
+        }
+        self.backup_ended(state, &source).then_some(source)
+    }
+
     /// A running backup's page stays open until the backup ends; the screen's, seen signed out before a sign-in
     /// meanwhile, is then let go at its next load.
     fn keep_until_settled(self: &Arc<Self>, source: Arc<dyn ProfileSource>, key: String) {
@@ -957,24 +1011,7 @@ impl Inner {
                 reads.closer.close_profile(source).await;
                 return;
             };
-            let closing = {
-                let mut state = inner.state();
-                if !state.is_backup(&source) {
-                    return;
-                }
-                state.backup_source = None;
-                if !state.is_current(&source) {
-                    true
-                } else {
-                    if source.limited()
-                        && reads.signed_in()
-                        && let Some(current) = state.current.as_mut()
-                    {
-                        current.stale = true;
-                    }
-                    false
-                }
-            };
+            let closing = inner.backup_ended(&mut inner.state(), &source);
             if closing {
                 reads.closer.close_profile(source).await;
             }

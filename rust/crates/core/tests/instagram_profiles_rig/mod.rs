@@ -272,6 +272,7 @@ impl ProfilePages for Fake {
             shared: shared.clone(),
             username: username.to_string(),
             shown: Mutex::new(0),
+            closed: AtomicBool::new(false),
         })
     }
 
@@ -321,7 +322,12 @@ struct FakeSource {
     username: String,
     /// the tray's pages shown so far, past the first
     shown: Mutex<usize>,
+    /// a page read once it was closed fails loudly
+    closed: AtomicBool,
 }
+
+/// What a closed page answers.
+pub const CLOSED_PAGE: &str = "This page was closed.";
 
 impl FakeSource {
     fn spec(&self) -> Option<ProfileSpec> {
@@ -408,6 +414,9 @@ impl ProfileSource for FakeSource {
         cursor: Option<&str>,
         _cancel: Option<&CancellationToken>,
     ) -> Result<SavedPage, SourceError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(CLOSED_PAGE.into());
+        }
         let (fails, cursored, answering) = {
             let tweaks = self.shared.tweaks();
             (
@@ -442,6 +451,9 @@ impl ProfileSource for FakeSource {
         &self,
         _cancel: Option<&CancellationToken>,
     ) -> Result<Option<Vec<Highlight>>, SourceError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(CLOSED_PAGE.into());
+        }
         let Site::SignedOut { tray, .. } = &self.shared.site else {
             return Ok(None);
         };
@@ -455,6 +467,7 @@ impl ProfileSource for FakeSource {
     }
 
     fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         let mut log = self.shared.log();
         log.closed.push(self.username.clone());
         log.close_threads.push(std::thread::current().id());

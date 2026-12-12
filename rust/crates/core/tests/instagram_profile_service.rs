@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
-use turbodl_core::instagram::backup::{BackupKind, BackupState};
+use turbodl_core::instagram::backup::{BackupKind, BackupState, BackupView, SourceError};
 use turbodl_core::instagram::backups::{
-    BACKUP_RUNNING, NOTHING_TO_CONTINUE, StartReason, StartResult,
+    BACKUP_RUNNING, BackupWatcher, NOTHING_TO_CONTINUE, StartReason, StartResult,
 };
 use turbodl_core::instagram::finder::FindOutcome;
 use turbodl_core::instagram::links::InstagramLink;
@@ -23,10 +23,10 @@ use turbodl_core::instagram::options::MEDIA_KINDS;
 use turbodl_core::instagram::pacer::PaceClock;
 use turbodl_core::instagram::profile::{Highlight, InstagramProfile};
 use turbodl_core::instagram::profile_service::{
-    HighlightResult, NO_HIGHLIGHTS, NO_TAGGED, ProfileResult, TAGGED_NEEDS_SIGN_IN,
+    HighlightResult, NO_HIGHLIGHTS, NO_TAGGED, ProfileResult, ProfileService, TAGGED_NEEDS_SIGN_IN,
     tagged_unreadable,
 };
-use turbodl_core::instagram::saved::{SavedErrorKind, SavedPage, SavedPost};
+use turbodl_core::instagram::saved::{SavedError, SavedErrorKind, SavedPage, SavedPost};
 use turbodl_core::instagram::saved_service::SavedPageResult;
 use turbodl_core::instagram::texts::profile_showed_nothing;
 
@@ -116,6 +116,11 @@ fn highlights_of(result: &ProfileResult) -> Vec<String> {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// The kind of a `SavedError` a service's error is.
+fn kind(err: &SourceError) -> Option<SavedErrorKind> {
+    err.downcast_ref::<SavedError>().map(|e| e.kind)
 }
 
 fn diffs(times: &[u64]) -> Vec<u64> {
@@ -1030,18 +1035,12 @@ async fn answers_no_part_of_the_picks_when_instagram_pushes_back_partway() {
         .read_picks(&ids(&["p1", "p2"]))
         .await
         .unwrap_err();
-    assert_eq!(err.kind, SavedErrorKind::RateLimited);
+    assert_eq!(kind(&err), Some(SavedErrorKind::RateLimited));
     assert_eq!(rig.fake.read(), ["C1", "C2"]);
     assert!(rig.pacer.held());
     // nothing is read while it holds
-    assert_eq!(
-        rig.service
-            .read_picks(&ids(&["p1"]))
-            .await
-            .unwrap_err()
-            .kind,
-        SavedErrorKind::RateLimited
-    );
+    let err = rig.service.read_picks(&ids(&["p1"])).await.unwrap_err();
+    assert_eq!(kind(&err), Some(SavedErrorKind::RateLimited));
     assert_eq!(rig.fake.read().len(), 2);
     // with one: the session expired
     rig.clock.wait(MINUTES_2, None).await;
@@ -1051,7 +1050,29 @@ async fn answers_no_part_of_the_picks_when_instagram_pushes_back_partway() {
         .read_picks(&ids(&["p1", "p2"]))
         .await
         .unwrap_err();
-    assert_eq!(err.kind, SavedErrorKind::SignedOut);
+    assert_eq!(kind(&err), Some(SavedErrorKind::SignedOut));
+    assert!(!rig.pacer.held());
+}
+
+#[tokio::test]
+async fn answers_no_part_of_the_picks_and_says_why_when_no_page_could_be_opened() {
+    // a post that can't be read is left out, but no page at all (the browser gone) ends the picks with its reason
+    let rig = signed_out_with(public_profile(), own(), listing(), one_tray());
+    rig.fake.tweaks().find = Some(Arc::new(|link, found| match link {
+        InstagramLink::Post { code } if code == "C2" => {
+            FindOutcome::Failed("No Chrome or Edge was found.".into())
+        }
+        _ => found,
+    }));
+    rig.service.load("sample.user").await;
+    rig.service.page("sample.user", None).await;
+    let err = rig
+        .service
+        .read_picks(&ids(&["p1", "p2"]))
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "No Chrome or Edge was found.");
+    assert_eq!(kind(&err), None);
     assert!(!rig.pacer.held());
 }
 
@@ -1501,6 +1522,25 @@ async fn closes_pages_away_from_the_thread_that_let_them_go() {
     assert!(rig.fake.log().close_threads.iter().all(|t| *t != here));
 }
 
+#[test]
+fn closes_a_page_let_go_outside_any_runtime_on_a_thread_of_its_own() {
+    // the UI thread lets a page go: no runtime there, and the close may block
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let rig = runtime.block_on(async {
+        let rig = signed_in(profiles(vec![sample()]));
+        rig.service.load("sample.user").await;
+        rig
+    });
+    rig.service.close("sample.user");
+    runtime.block_on(rig.service.pages_closed());
+    assert_eq!(rig.fake.closed(), ["sample.user"]);
+    let here = std::thread::current().id();
+    assert!(rig.fake.log().close_threads.iter().all(|t| *t != here));
+}
+
 #[tokio::test]
 async fn closes_the_screens_page_when_the_screen_closes_but_not_a_running_backups() {
     let rig = signed_in(profiles(vec![sample(), other_user()]));
@@ -1713,4 +1753,90 @@ async fn keeps_the_profiles_list_file_in_the_electron_shape() {
     assert_eq!(rows[0]["picture"], "https://cdn.example/sample.jpg");
     // when it ran, on the service's clock
     assert!(rows[0]["lastRun"].is_i64());
+}
+
+/// sample.user seen signed out, its posts' and two highlights' pages showing items, its tray on two pages.
+fn posts_and_two_trays() -> Rig {
+    let mut pages = own();
+    pages.push((H2, items(vec![item("h")])));
+    pages.push((H3, items(vec![item("w")])));
+    signed_out_with(
+        public_profile(),
+        pages,
+        listing(),
+        vec![vec![highlight(H2, "Summer")], vec![highlight(H3, "Winter")]],
+    )
+}
+
+/// Starts the profile's highlights backup the moment its posts' backup shows it finished, as a job's next part
+/// does: before that backup has settled.
+struct NextPart {
+    service: ProfileService,
+    started: std::sync::Mutex<
+        Option<tokio::sync::oneshot::Sender<tokio::task::JoinHandle<StartResult>>>,
+    >,
+}
+
+impl BackupWatcher for NextPart {
+    fn view(&self, view: &BackupView) {
+        if view.kind != BackupKind::Profile || view.state != BackupState::Finished {
+            return;
+        }
+        if let Some(started) = self.started.lock().unwrap().take() {
+            let service = self.service.clone();
+            let start =
+                tokio::spawn(
+                    async move { service.start_highlights_backup("sample.user", KINDS).await },
+                );
+            let _ = started.send(start);
+        }
+    }
+}
+
+/// A posts backup, then the highlights backup started from its final view; how the second ended.
+async fn next_part_at_once(rig: &Rig) -> BackupView {
+    let (started, start) = tokio::sync::oneshot::channel();
+    let _watching = rig.backups.watch(Arc::new(NextPart {
+        service: rig.service.clone(),
+        started: std::sync::Mutex::new(Some(started)),
+    }));
+    assert!(rig.service.start_backup("sample.user", KINDS).await.is_ok());
+    let start = start.await.unwrap();
+    assert_eq!(start.await.unwrap(), StartResult::Ok);
+    let view = rig.backup_ends().await;
+    rig.settle().await;
+    view
+}
+
+#[tokio::test]
+async fn starts_the_next_backup_of_a_profile_from_the_last_ones_final_view_without_losing_its_page()
+{
+    // the posts backup's page is let go as that backup settles; the next part comes before that, and must neither
+    // read from a page being closed nor leave one open
+    let rig = posts_and_two_trays();
+    let view = next_part_at_once(&rig).await;
+    assert_eq!(
+        (view.state, view.kind, view.done, view.error.as_deref()),
+        (BackupState::Finished, BackupKind::Highlights, 2, None)
+    );
+    assert_eq!(rig.fake.closed().len(), rig.fake.opened().len());
+    assert_eq!(rig.fake.tray_asked().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn starts_the_next_backup_of_a_profile_from_the_last_ones_final_view_on_any_thread() {
+    for round in 0..20 {
+        let rig = posts_and_two_trays();
+        let view = next_part_at_once(&rig).await;
+        assert_eq!(
+            (view.state, view.kind, view.done, view.error.as_deref()),
+            (BackupState::Finished, BackupKind::Highlights, 2, None),
+            "round {round}"
+        );
+        assert_eq!(
+            rig.fake.closed().len(),
+            rig.fake.opened().len(),
+            "round {round}"
+        );
+    }
 }
