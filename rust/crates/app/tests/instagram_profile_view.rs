@@ -326,6 +326,59 @@ fn the_highlights_backup_offers_only_the_kinds() {
     });
 }
 
+/// Starts the backup `button` asks for, its first `free` files saved and the next held, stops it from the panel once
+/// its first item is in, and checks that `button` became "Continue backup"; then lets it finish and checks `button`
+/// is back.
+fn stopped_midway_then_finished(s: &mut Shell, button: &str, dialog: &str, free: usize) {
+    let out = s.until("the backup's button", |out| has(out, button));
+    s.click_on(&out, button);
+    let out = s.until("the dialog", |out| has(out, dialog));
+    s.ig.cdn.gate.hold();
+    s.ig.cdn
+        .free
+        .store(free, std::sync::atomic::Ordering::SeqCst);
+    s.click_on(&out, "Start backup");
+    // the ledger holds a saved item once the panel counts it
+    let out = s.until("the first file saved", |out| {
+        has_text(out, "Backing up…") && has_text(out, "Done 1 ·")
+    });
+    assert!(!has(&out, button), "not while one runs");
+    s.click_on(&out, "Stop");
+    s.until("the panel stopped", |out| has_text(out, "Backup stopped"));
+    // the plan is read again after the Stop: the backup goes on from where it stopped
+    let out = s.until("Continue backup", |out| {
+        has(out, "Continue backup") && !has(out, button)
+    });
+    s.ig.cdn.gate.open();
+    s.click_on(&out, "Continue");
+    s.until("the backup finished", |out| {
+        has_text(out, "Backup finished") && has(out, button) && !has(out, "Continue backup")
+    });
+}
+
+#[test]
+fn a_profile_backup_stopped_midway_is_continued_then_starts_afresh() {
+    let mut s = Shell::start(false);
+    open(&mut s, "demo.person");
+    // a post of one file
+    stopped_midway_then_finished(&mut s, "Back up this profile", "Back up @demo.person", 1);
+}
+
+#[test]
+fn a_highlights_backup_stopped_midway_is_continued_then_starts_afresh() {
+    let mut s = Shell::start(false);
+    open(&mut s, "demo.person");
+    let out = s.frame(vec![]);
+    s.click_on(&out, "Highlights");
+    // a highlight of two stories
+    stopped_midway_then_finished(
+        &mut s,
+        "Back up highlights",
+        "Back up @demo.person's highlights",
+        2,
+    );
+}
+
 #[test]
 fn a_profile_seen_signed_out_shows_the_limited_banner_and_the_slow_pace() {
     let mut s = Shell::start(true);
