@@ -404,8 +404,9 @@ fn instagram_session_events_replace_it() {
     let kept = InstagramState {
         signed_in: true,
         memory_only: true,
+        session_note: Some("TurboDL couldn't keep your Instagram sign-in.".into()),
     };
-    state.apply(CoreEvent::Instagram(kept));
+    state.apply(CoreEvent::Instagram(kept.clone()));
     assert_eq!(state.instagram, kept);
     let mut fresh = snapshot(vec![], vec![]);
     fresh.instagram.signed_in = false;

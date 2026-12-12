@@ -477,7 +477,8 @@ async fn starts_signed_in_with_the_demos_session_kept_in_memory_only() {
         app.core.snapshot().instagram,
         InstagramState {
             signed_in: true,
-            memory_only: true
+            memory_only: true,
+            session_note: None,
         }
     );
     assert_eq!(
@@ -496,7 +497,8 @@ async fn starts_signed_in_with_the_demos_session_kept_in_memory_only() {
         app.core.snapshot().instagram,
         InstagramState {
             signed_in: false,
-            memory_only: true
+            memory_only: true,
+            session_note: None,
         }
     );
     app.quit().await;
@@ -516,7 +518,8 @@ async fn reads_the_kept_session_through_the_platforms_store_and_starts_signed_ou
         app.core.snapshot().instagram,
         InstagramState {
             signed_in: true,
-            memory_only: false
+            memory_only: false,
+            session_note: None,
         }
     );
     let root = app.quit().await;
@@ -527,7 +530,15 @@ async fn reads_the_kept_session_through_the_platforms_store_and_starts_signed_ou
     };
     let fake = Arc::new(Fake::nothing().with_crypt(Arc::new(lost)));
     let app = start_in(root, Arc::new(FakePlatform(fake))).await;
-    assert!(!app.core.snapshot().instagram.signed_in);
+    let state = app.core.snapshot().instagram;
+    assert!(!state.signed_in);
+    // told apart from a plain signed-out start
+    assert_eq!(
+        state.session_note.as_deref(),
+        Some(
+            "TurboDL couldn't read the kept Instagram session (the key is gone), so it starts signed out. Sign in to Instagram again."
+        )
+    );
     assert!(app.data_dir().join("instagram-session.bin").exists());
     app.quit().await;
 }
@@ -557,18 +568,25 @@ async fn a_session_the_keyring_refuses_is_kept_in_memory_and_said_to_be() {
         app.core.snapshot().instagram,
         InstagramState {
             signed_in: true,
-            memory_only: false
+            memory_only: false,
+            session_note: None,
         }
     );
     assert_eq!(app.core.instagram_sign_in(None).await, Ok(true));
     let in_memory = InstagramState {
         signed_in: true,
         memory_only: true,
+        session_note: Some(
+            "TurboDL couldn't keep your Instagram sign-in in the system keyring (the keyring is locked): it lasts until TurboDL quits.".into(),
+        ),
     };
     assert_eq!(app.core.snapshot().instagram, in_memory);
     assert_eq!(app.told(), [in_memory]);
     // the older session is gone from disk: the next start can't read it back
     assert!(!file.exists());
+    // a sign-out leaves nothing to say
+    app.core.instagram_sign_out().await.unwrap();
+    assert_eq!(app.core.snapshot().instagram.session_note, None);
     app.quit().await;
 }
 
@@ -638,7 +656,8 @@ async fn shows_the_signed_in_accounts_username_and_asks_instagram_nothing_withou
         app.told(),
         [InstagramState {
             signed_in: true,
-            memory_only: true
+            memory_only: true,
+            session_note: None,
         }]
     );
     app.quit().await;

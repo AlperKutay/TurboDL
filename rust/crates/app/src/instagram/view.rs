@@ -35,7 +35,7 @@ pub enum OpenRequest {
 
 /// The session as the windows show it (TS: what `instagramAccount` answers without asking Instagram, and the
 /// Rust-only memory-only warning).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstagramState {
     /// A session is kept (its `sessionid` hadn't expired when it last changed). The account's name and whether
@@ -44,4 +44,9 @@ pub struct InstagramState {
     /// No system keyring (Linux without Secret Service, or a test run): the session is kept in memory only and a
     /// sign-in lasts until the app quits. The windows may say so.
     pub memory_only: bool,
+    /// Rust only: what the user should know about the kept session, when something went wrong with it (it couldn't
+    /// be read at start, so the app started signed out; or a sign-in couldn't be kept in the keyring). Cleared by a
+    /// sign-in that is kept, and by a sign-out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_note: Option<String>,
 }

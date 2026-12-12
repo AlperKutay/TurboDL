@@ -62,6 +62,22 @@ const NOT_INSTAGRAM: &str =
 pub(crate) struct LoadedSession {
     session: InstagramSession,
     memory_only: bool,
+    /// Why the kept session couldn't be read.
+    note: Option<String>,
+}
+
+/// What the windows are told when the kept session couldn't be read at start.
+fn unreadable_note(err: &io::Error) -> String {
+    format!(
+        "TurboDL couldn't read the kept Instagram session ({err}), so it starts signed out. Sign in to Instagram again."
+    )
+}
+
+/// What the windows are told when a sign-in couldn't be kept in the keyring.
+fn unsaved_note(err: &io::Error) -> String {
+    format!(
+        "TurboDL couldn't keep your Instagram sign-in in the system keyring ({err}): it lasts until TurboDL quits."
+    )
 }
 
 /// Loads the kept session on the blocking threads. A session that can't be read (a lost key, a keyring that
@@ -73,14 +89,16 @@ pub(crate) async fn load_session(
     let crypt = platform.crypt();
     let mut session = InstagramSession::new(data_dir.join(SESSION_FILE), crypt.clone());
     let work = move || {
-        if let Err(err) = session.load() {
-            eprintln!(
-                "The kept Instagram session could not be read, so TurboDL starts signed out: {err}"
-            );
-        }
+        // a lost key and a keyring that failed for a moment read alike: signed out, and the windows say why
+        let note = session.load().err().map(|err| {
+            let note = unreadable_note(&err);
+            eprintln!("{note}");
+            note
+        });
         LoadedSession {
             memory_only: !crypt.available(),
             session,
+            note,
         }
     };
     match tokio::task::spawn_blocking(work).await {
@@ -116,6 +134,8 @@ pub(crate) struct Instagram {
     memory_only: AtomicBool,
     /// No keyring at start: a session that is saved again is still kept in memory only.
     no_keyring: bool,
+    /// What the windows should know about the kept session (`InstagramState::session_note`).
+    note: Mutex<Option<String>>,
     /// What each open picker was shown, where its page landed, and its read under way.
     pub(super) pickers: Mutex<Pickers>,
     /// The screen the last link asked for, until the main window takes it (TS `openRequest`).
@@ -311,19 +331,29 @@ impl Instagram {
             signed_in: AtomicBool::new(signed_in),
             memory_only: AtomicBool::new(loaded.memory_only),
             no_keyring: loaded.memory_only,
+            note: Mutex::new(loaded.note),
             pickers: Mutex::default(),
             open_request: Mutex::default(),
         }
     }
 
-    /// Keeps whether a session is kept and whether it is in memory only (`saved`: the last one taken is in the
-    /// keyring, as far as there is one; `None`: nothing was saved); true when either changed.
-    fn set_state(&self, signed_in: bool, saved: Option<bool>) -> bool {
+    /// Keeps whether a session is kept and whether it is in memory only (`saved`: how the last one taken was
+    /// saved, `Err` with what to tell; `None`: nothing was saved); true when anything the windows show changed.
+    fn set_state(&self, signed_in: bool, saved: Option<Result<(), String>>) -> bool {
         let mut changed = self.signed_in.swap(signed_in, Ordering::SeqCst) != signed_in;
         if let Some(saved) = saved {
-            let memory_only = self.no_keyring || !saved;
+            let memory_only = self.no_keyring || saved.is_err();
             changed |= self.memory_only.swap(memory_only, Ordering::SeqCst) != memory_only;
+            changed |= self.set_note(saved.err());
         }
+        changed
+    }
+
+    /// Keeps what the windows should know about the session; true when it changed.
+    fn set_note(&self, note: Option<String>) -> bool {
+        let mut kept = lock(&self.note);
+        let changed = *kept != note;
+        *kept = note;
         changed
     }
 
@@ -332,6 +362,7 @@ impl Instagram {
         InstagramState {
             signed_in: self.signed_in.load(Ordering::SeqCst),
             memory_only: self.memory_only.load(Ordering::SeqCst),
+            session_note: lock(&self.note).clone(),
         }
     }
 
@@ -430,12 +461,11 @@ impl AppCore {
             .await;
         let (taken, signed_in, saved) = match taken {
             // a jar without a session changes nothing kept
-            Ok((Ok(taken), signed_in)) => (taken, signed_in, taken.then_some(true)),
+            Ok((Ok(taken), signed_in)) => (taken, signed_in, taken.then_some(Ok(()))),
             Ok((Err(err), signed_in)) => {
-                eprintln!(
-                    "The Instagram session is kept until TurboDL quits: it couldn't be saved: {err}"
-                );
-                (true, signed_in, Some(false))
+                let note = unsaved_note(&err);
+                eprintln!("{note}");
+                (true, signed_in, Some(Err(note)))
             }
             // the runtime is shutting down
             Err(_) => return false,
@@ -487,7 +517,11 @@ impl AppCore {
     pub async fn instagram_sign_out(&self) -> Result<(), String> {
         let cleared = self.instagram.saved.sign_out().await;
         let signed_in = read(&self.instagram.session).signed_in();
-        self.instagram_session_changed(signed_in);
+        // nothing kept, nothing to say of it
+        let noted = self.instagram.set_note(None);
+        if self.instagram.set_state(signed_in, None) || noted {
+            self.emit(CoreEvent::Instagram(self.instagram.state()));
+        }
         cleared.map_err(|err| err.to_string())
     }
 
