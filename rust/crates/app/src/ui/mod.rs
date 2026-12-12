@@ -626,6 +626,11 @@ impl eframe::App for MainWindow {
             // in the tray too
             self.on_command(ctx, WindowCommand::Show);
         }
+        if self.state.take_show_main() {
+            // TS `openSaved` / `openProfile`'s `showMain`: a saved or profile link brings the window
+            // forward (its screen is the Instagram views' to take)
+            self.on_command(ctx, WindowCommand::Show);
+        }
         if !self.quitting && self.core.quit_requested() {
             // the scheduler's after-all quit: as the tray's Quit
             self.on_command(ctx, WindowCommand::Quit);

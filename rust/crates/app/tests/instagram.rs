@@ -23,18 +23,23 @@ use tokio_util::sync::CancellationToken;
 use turbodl_app::core::{AppCore, AppPaths, CoreEvent, Events, NoOpener, StartOptions};
 use turbodl_app::instagram::demo::DemoPlatform;
 use turbodl_app::instagram::platform::{InstagramPlatform, MemoryCrypt, NoInstagram};
-use turbodl_app::instagram::view::InstagramState;
+use turbodl_app::instagram::view::{InstagramFindResult, InstagramState, OpenRequest};
 use turbodl_core::engine::http::{EngineError, Headers};
 use turbodl_core::instagram::driver::{NO_BROWSER, SignInWindow};
 use turbodl_core::instagram::finder::FindOutcome;
 use turbodl_core::instagram::links::InstagramLink;
+use turbodl_core::instagram::media::{InstagramItem, InstagramMediaKind};
 use turbodl_core::instagram::profile_pages::{ProfilePages, ProfileSource};
 use turbodl_core::instagram::saved::SavedCollection;
 use turbodl_core::instagram::saved_client::{HttpAnswer, HttpGet};
 use turbodl_core::instagram::saved_service::{CollectionsSource, InstagramAccount, SignOutHook};
 use turbodl_core::instagram::session::{Crypt, InstagramSession};
 use turbodl_core::instagram::tagged_feed::TaggedSource;
-use turbodl_core::model::BrowserCookie;
+use turbodl_core::manager::Mode;
+use turbodl_core::model::{
+    BrowserCookie, CaptureSource, DownloadRequest, DownloadResponse, DownloadStatus, MediaRequest,
+};
+use turbodl_testkit::{FileSpec, TestServer};
 
 // --- Instagram stood in for ---
 
@@ -68,6 +73,16 @@ type Outcome = Arc<
 struct FakePages {
     outcome: Mutex<Outcome>,
     finds: Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl FakePages {
+    fn finds(&self) -> Vec<(String, Vec<String>)> {
+        self.finds.lock().unwrap().clone()
+    }
+
+    fn codes(&self) -> Vec<String> {
+        self.finds().into_iter().map(|(code, _)| code).collect()
+    }
 }
 
 #[async_trait]
@@ -311,6 +326,58 @@ struct App {
 impl App {
     fn data_dir(&self) -> PathBuf {
         self.root.path().join("user")
+    }
+
+    fn dl(&self) -> PathBuf {
+        self.root.path().join("dl")
+    }
+
+    /// The confirmation the next `PendingOpened` names.
+    async fn opened(&mut self) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match tokio::time::timeout_at(deadline, self.events.recv()).await {
+                Ok(Some(CoreEvent::PendingOpened(id))) => return id,
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("events ended"),
+                Err(_) => panic!("no confirmation within 10 s"),
+            }
+        }
+    }
+
+    /// Sends a link the way the extension does.
+    async fn link(
+        &self,
+        url: &str,
+        source: CaptureSource,
+        jar: Option<Vec<BrowserCookie>>,
+    ) -> DownloadResponse {
+        self.core
+            .handle_download_request(DownloadRequest {
+                url: url.into(),
+                referrer: None,
+                cookies: None,
+                user_agent: None,
+                filename: None,
+                file_size: None,
+                mime: None,
+                source,
+                cookie_jar: jar,
+            })
+            .await
+    }
+
+    /// The downloads' names, sorted.
+    fn filenames(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .core
+            .snapshot()
+            .downloads
+            .into_iter()
+            .map(|d| d.record.filename)
+            .collect();
+        names.sort();
+        names
     }
 
     /// Events received so far, without waiting.
@@ -610,4 +677,819 @@ async fn lets_go_of_every_part_of_the_platform_once_quit_and_dropped() {
         Arc::strong_count(&fake.get),
         Arc::strong_count(&fake.sign_outs)
     );
+}
+
+// --- the picker (TS `describe("Instagram links")`) ---
+
+/// A photo and a video on the local server (TS `items`).
+fn items(server: &TestServer) -> Vec<InstagramItem> {
+    let item = |kind, path: &str, id: &str| InstagramItem {
+        kind,
+        url: server.url(path),
+        width: None,
+        height: None,
+        duration: None,
+        thumbnail: None,
+        media_id: Some(id.into()),
+        shared: None,
+        owner: None,
+    };
+    vec![
+        item(
+            InstagramMediaKind::Image,
+            "/ig/photo.jpg",
+            "3800000000000000001",
+        ),
+        item(
+            InstagramMediaKind::Video,
+            "/ig/clip.mp4",
+            "3800000000000000002",
+        ),
+    ]
+}
+
+async fn server() -> TestServer {
+    let server = TestServer::start().await;
+    server.set_file(
+        "/ig/photo.jpg",
+        FileSpec {
+            content_type: Some("image/jpeg".into()),
+            ..FileSpec::new(vec![3u8; 1500])
+        },
+    );
+    server.set_file(
+        "/ig/clip.mp4",
+        FileSpec {
+            content_type: Some("video/mp4".into()),
+            ..FileSpec::new(vec![4u8; 2500])
+        },
+    );
+    server
+}
+
+/// Every look finds the server's photo and video.
+fn finding(server: &TestServer) -> Fake {
+    let found = items(server);
+    Fake::new(Arc::new(move |_, _| {
+        let items = found.clone();
+        async move {
+            FindOutcome::Items {
+                items,
+                details: None,
+            }
+        }
+        .boxed()
+    }))
+}
+
+fn is_items(result: &InstagramFindResult) -> bool {
+    matches!(result, InstagramFindResult::Items { .. })
+}
+
+const POST: &str = "https://www.instagram.com/p/C1abcDEF/";
+const OPENS_INSTAGRAM: &str = "TurboDL opens Instagram posts, reels, stories and highlights.";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opens_a_post_link_in_the_instagram_picker_without_fetching_the_page_itself() {
+    let server = server().await;
+    let fake = Arc::new(finding(&server));
+    let mut app = start_fake(&fake).await;
+    let res = app
+        .link(
+            "https://www.instagram.com/p/C1abcDEF/?igsh=x",
+            CaptureSource::ContextMenu,
+            Some(session_jar()),
+        )
+        .await;
+    assert_eq!(res, DownloadResponse::Accepted);
+    let id = app.opened().await;
+    let pending = app.core.get_pending_instagram(&id).unwrap();
+    assert_eq!(
+        pending.link,
+        InstagramLink::Post {
+            code: "C1abcDEF".into()
+        }
+    );
+    assert_eq!(
+        pending.page_url,
+        "https://www.instagram.com/p/C1abcDEF/?igsh=x"
+    );
+    assert_eq!(
+        PathBuf::from(&pending.default_dir),
+        app.dl().join("Instagram")
+    );
+    assert_eq!(pending.keeps_folder, None);
+    assert_eq!(app.core.snapshot().pending, [id]);
+    assert!(server.requests().is_empty());
+    assert!(fake.pages.finds().is_empty());
+    app.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn takes_the_extensions_cookie_jar_as_the_instagram_session() {
+    let server = server().await;
+    let fake = Arc::new(finding(&server));
+    let mut app = start_fake(&fake).await;
+    app.link(
+        "https://www.instagram.com/reel/C2reel/",
+        CaptureSource::ContextMenu,
+        Some(session_jar()),
+    )
+    .await;
+    let id = app.opened().await;
+    assert!(app.core.snapshot().instagram.signed_in);
+    assert!(is_items(&app.core.find_instagram(&id).await));
+    assert_eq!(
+        fake.pages.finds(),
+        [(
+            "C2reel".to_string(),
+            vec!["sessionid".to_string(), "csrftoken".to_string()]
+        )]
+    );
+    app.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adds_one_download_per_pick_named_by_instagrams_id_with_the_cdns_headers_and_no_cookies() {
+    let server = server().await;
+    let fake = Arc::new(finding(&server));
+    let mut app = start_fake(&fake).await;
+    app.link(POST, CaptureSource::ContextMenu, Some(session_jar()))
+        .await;
+    let id = app.opened().await;
+    assert!(is_items(&app.core.find_instagram(&id).await));
+    assert_eq!(
+        app.core.confirm_instagram(&id, vec![1], Mode::Now).await,
+        Ok(())
+    );
+    let downloads = app.core.snapshot().downloads;
+    assert_eq!(downloads.len(), 1);
+    let record = &downloads[0].record;
+    assert_eq!(record.filename, "3800000000000000002.mp4");
+    assert_eq!(PathBuf::from(&record.dir), app.dl().join("Instagram"));
+    assert_eq!(
+        serde_json::to_value(record.category).unwrap(),
+        json!("video")
+    );
+    // the picker is done
+    assert!(app.core.get_pending_instagram(&id).is_none());
+    assert!(app.core.snapshot().pending.is_empty());
+    let file = app.dl().join("Instagram").join("3800000000000000002.mp4");
+    for _ in 0..500 {
+        if file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(std::fs::read(&file).unwrap().len(), 2500);
+    // the CDN's headers: Instagram as the referrer, the agent, and no cookies
+    let asked = server.requests();
+    let clip = asked.iter().find(|r| r.path == "/ig/clip.mp4").unwrap();
+    assert_eq!(clip.header("referer"), Some("https://www.instagram.com/"));
+    assert_eq!(clip.header("user-agent"), Some("TestAgent/1"));
+    assert_eq!(clip.header("cookie"), None);
+    app.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_every_item_when_none_is_picked() {
+    let server = server().await;
+    let fake = Arc::new(finding(&server));
+    let mut app = start_fake(&fake).await;
+    app.link(POST, CaptureSource::Manual, Some(session_jar()))
+        .await;
+    let id = app.opened().await;
+    app.core.find_instagram(&id).await;
+    assert_eq!(
+        app.core.confirm_instagram(&id, Vec::new(), Mode::Now).await,
+        Ok(())
+    );
+    assert_eq!(
+        app.filenames(),
+        ["3800000000000000001.jpg", "3800000000000000002.mp4"]
+    );
+    // the picker is gone: a second confirm adds nothing
+    assert_eq!(
+        app.core.confirm_instagram(&id, Vec::new(), Mode::Now).await,
+        Err("This request no longer exists.".to_string())
+    );
+    assert_eq!(app.filenames().len(), 2);
+    app.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn says_nothing_was_picked_and_queues_for_later_when_asked() {
+    let server = server().await;
+    let fake = Arc::new(finding(&server));
+    let mut app = start_fake(&fake).await;
+    app.link(POST, CaptureSource::Manual, None).await;
+    let id = app.opened().await;
+    // nothing read yet
+    assert_eq!(
+        app.core.confirm_instagram(&id, Vec::new(), Mode::Now).await,
+        Err("This request no longer exists.".to_string())
+    );
+    app.core.find_instagram(&id).await;
+    assert_eq!(
+        app.core.confirm_instagram(&id, vec![7], Mode::Now).await,
+        Err("Nothing was picked.".to_string())
+    );
+    // a confirm that went wrong leaves the picker open
+    assert!(app.core.get_pending_instagram(&id).is_some());
+    assert_eq!(
+        app.core
+            .confirm_instagram(&id, vec![0, 9], Mode::Later)
+            .await,
+        Ok(())
+    );
+    let downloads = app.core.snapshot().downloads;
+    assert_eq!(downloads.len(), 1);
+    assert_eq!(downloads[0].record.filename, "3800000000000000001.jpg");
+    assert_eq!(downloads[0].record.status, DownloadStatus::Scheduled);
+    app.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gives_each_link_its_own_picker_closing_one_leaves_the_other() {
+    let server = server().await;
+    let fake = Arc::new(finding(&server));
+    let mut app = start_fake(&fake).await;
+    app.link(POST, CaptureSource::ContextMenu, Some(session_jar()))
+        .await;
+    let first = app.opened().await;
+    app.link(POST, CaptureSource::ContextMenu, Some(session_jar()))
+        .await;
+    let second = app.opened().await;
+    assert_ne!(first, second);
+    app.core.cancel_pending(&first);
+    assert_eq!(
+        app.core.find_instagram(&first).await,
+        InstagramFindResult::Gone
+    );
+    assert!(is_items(&app.core.find_instagram(&second).await));
+    app.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_a_public_post_without_a_session_as_instagram_shows_it_to_anyone() {
+    let server = server().await;
+    let fake = Arc::new(finding(&server));
+    let mut app = start_fake(&fake).await;
+    app.link(
+        "https://www.instagram.com/reel/C2reel/",
+        CaptureSource::Manual,
+        None,
+    )
+    .await;
+    let id = app.opened().await;
+    assert!(is_items(&app.core.find_instagram(&id).await));
+    assert_eq!(fake.pages.finds(), [("C2reel".to_string(), Vec::new())]);
+    assert!(fake.sign_in.pages.lock().unwrap().is_empty());
+    app.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asks_to_sign_in_when_instagram_shows_the_page_only_to_signed_in_visitors_and_signing_in_lets_it_be_read()
+ {
+    let server = server().await;
+    let found = items(&server);
+    let fake = Arc::new(
+        Fake::new(Arc::new(move |look, _| {
+            let items = found.clone();
+            async move {
+                if look == 0 {
+                    FindOutcome::SignedOut { at: None }
+                } else {
+                    FindOutcome::Items {
+                        items,
+                        details: None,
+                    }
+                }
+            }
+            .boxed()
+        }))
+        .signs_in(session_jar()),
+    );
+    let mut app = start_fake(&fake).await;
+    app.link(
+        "https://www.instagram.com/stories/highlights/17900000000000002/",
+        CaptureSource::Manual,
+        None,
+    )
+    .await;
+    let id = app.opened().await;
+    assert_eq!(
+        app.core.find_instagram(&id).await,
+        InstagramFindResult::SignedOut { at: None }
+    );
+    assert_eq!(app.core.instagram_sign_in(None).await, Ok(true));
+    assert!(is_items(&app.core.find_instagram(&id).await));
+    let cookies: Vec<Vec<String>> = fake.pages.finds().into_iter().map(|(_, c)| c).collect();
+    assert_eq!(
+        cookies,
+        [
+            Vec::<String>::new(),
+            vec!["sessionid".to_string(), "csrftoken".to_string()]
+        ]
+    );
+    assert_eq!(fake.sign_in.pages.lock().unwrap().len(), 1);
+    app.quit().await;
+}
+
+/// A post Instagram shows only to signed-in visitors asks the picker to sign in, as a hidden one does.
+#[tokio::test(flavor = "multi_thread")]
+async fn shows_a_post_for_signed_in_visitors_only_to_the_picker_as_signed_out() {
+    let fake = Arc::new(Fake::new(Arc::new(|_, _| {
+        async { FindOutcome::SignInOnly }.boxed()
+    })));
+    let mut app = start_fake(&fake).await;
+    app.link(POST, CaptureSource::Manual, None).await;
+    let id = app.opened().await;
+    assert_eq!(
+        app.core.find_instagram(&id).await,
+        InstagramFindResult::SignedOut { at: None }
+    );
+    app.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asks_a_signed_out_picker_to_sign_in_for_a_story_link_loading_no_page_for_it() {
+    let fake = Arc::new(Fake::nothing());
+    let mut app = start_fake(&fake).await;
+    app.link(
+        "https://www.instagram.com/stories/someone/3800000000000000001/",
+        CaptureSource::Manual,
+        None,
+    )
+    .await;
+    let story = app.opened().await;
+    assert_eq!(
+        app.core.find_instagram(&story).await,
+        InstagramFindResult::SignedOut { at: None }
+    );
+    assert!(fake.pages.finds().is_empty());
+    app.link(
+        "https://www.instagram.com/stories/highlights/17900000000000002/",
+        CaptureSource::Manual,
+        None,
+    )
+    .await;
+    let highlight = app.opened().await;
+    assert_eq!(
+        app.core.find_instagram(&highlight).await,
+        InstagramFindResult::Nothing
+    );
+    assert_eq!(fake.pages.codes(), ["highlight"]);
+    app.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opens_an_accounts_stories_link_with_no_story_in_it_in_the_picker_signed_in_or_not() {
+    let server = server().await;
+    let fake = Arc::new(finding(&server).signs_in(session_jar()));
+    let mut app = start_fake(&fake).await;
+    assert_eq!(
+        app.link(
+            "https://www.instagram.com/stories/someone/",
+            CaptureSource::Manual,
+            None
+        )
+        .await,
+        DownloadResponse::Accepted
+    );
+    let id = app.opened().await;
+    assert_eq!(
+        app.core.get_pending_instagram(&id).unwrap().link,
+        InstagramLink::Story {
+            username: "someone".into(),
+            item: None
+        }
+    );
+    assert_eq!(
+        app.core.find_instagram(&id).await,
+        InstagramFindResult::SignedOut { at: None }
+    );
+    assert!(fake.pages.finds().is_empty());
+    assert_eq!(app.core.instagram_sign_in(None).await, Ok(true));
+    assert!(is_items(&app.core.find_instagram(&id).await));
+    assert_eq!(fake.pages.codes(), ["story"]);
+    app.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_the_page_off_when_its_picker_is_closed() {
+    let aborted = Arc::new(AtomicUsize::new(0));
+    let fake = Arc::new(Fake::new(Arc::new({
+        let aborted = aborted.clone();
+        move |_, cancel: CancellationToken| {
+            let aborted = aborted.clone();
+            async move {
+                cancel.cancelled().await;
+                aborted.fetch_add(1, Ordering::SeqCst);
+                FindOutcome::Nothing
+            }
+            .boxed()
+        }
+    })));
+    let mut app = start_fake(&fake).await;
+    app.link(POST, CaptureSource::ContextMenu, Some(session_jar()))
+        .await;
+    let id = app.opened().await;
+    let search = app.core.spawn({
+        let id = id.clone();
+        move |c| async move { c.find_instagram(&id).await }
+    });
+    while fake.pages.finds().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    app.core.cancel_pending(&id);
+    let answer = tokio::task::spawn_blocking(move || search.wait())
+        .await
+        .unwrap();
+    assert_eq!(answer, Some(InstagramFindResult::Gone));
+    assert_eq!(aborted.load(Ordering::SeqCst), 1);
+    app.quit().await;
+}
+
+/// A new read calls off the picker's previous one, which answers `Gone`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_read_calls_off_the_pickers_previous_one() {
+    let server = server().await;
+    let found = items(&server);
+    let fake = Arc::new(Fake::new(Arc::new(
+        move |look, cancel: CancellationToken| {
+            let items = found.clone();
+            async move {
+                if look == 0 {
+                    cancel.cancelled().await;
+                    return FindOutcome::Nothing;
+                }
+                FindOutcome::Items {
+                    items,
+                    details: None,
+                }
+            }
+            .boxed()
+        },
+    )));
+    let mut app = start_fake(&fake).await;
+    app.link(POST, CaptureSource::Manual, None).await;
+    let id = app.opened().await;
+    let first = app.core.spawn({
+        let id = id.clone();
+        move |c| async move { c.find_instagram(&id).await }
+    });
+    while fake.pages.finds().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(is_items(&app.core.find_instagram(&id).await));
+    let first = tokio::task::spawn_blocking(move || first.wait())
+        .await
+        .unwrap();
+    assert_eq!(first, Some(InstagramFindResult::Gone));
+    // once read, the picker answers what it was shown without reading again
+    assert!(is_items(&app.core.find_instagram(&id).await));
+    assert_eq!(fake.pages.finds().len(), 2);
+    app.quit().await;
+}
+
+/// TS "answers nothing, not a stuck picker, when reading the page fails": a find that couldn't open a page says
+/// why (no browser) instead of throwing.
+#[tokio::test(flavor = "multi_thread")]
+async fn says_why_when_no_page_could_be_opened_for_the_picker() {
+    let fake = Arc::new(Fake::new(Arc::new(|_, _| {
+        async { FindOutcome::Failed(NO_BROWSER.into()) }.boxed()
+    })));
+    let mut app = start_fake(&fake).await;
+    app.link(POST, CaptureSource::ContextMenu, Some(session_jar()))
+        .await;
+    let id = app.opened().await;
+    assert_eq!(
+        app.core.find_instagram(&id).await,
+        InstagramFindResult::Failed {
+            message: NO_BROWSER.into()
+        }
+    );
+    app.quit().await;
+}
+
+/// The picker's read doesn't hold the quit: it is called off.
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_calls_off_a_pickers_read() {
+    let fake = Arc::new(Fake::new(Arc::new(|_, _| {
+        async {
+            std::future::pending::<()>().await;
+            FindOutcome::Nothing
+        }
+        .boxed()
+    })));
+    let mut app = start_fake(&fake).await;
+    app.link(POST, CaptureSource::Manual, None).await;
+    let id = app.opened().await;
+    let search = app
+        .core
+        .spawn(move |c| async move { c.find_instagram(&id).await });
+    while fake.pages.finds().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let started = std::time::Instant::now();
+    app.quit().await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let answer = tokio::task::spawn_blocking(move || search.wait())
+        .await
+        .unwrap();
+    assert_eq!(answer, Some(InstagramFindResult::Gone));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opens_the_sign_in_window_on_instagrams_check_page_when_that_is_where_the_page_landed() {
+    let at = "https://www.instagram.com/challenge/xyz/";
+    let fake = Arc::new(
+        Fake::new(Arc::new(move |_, _| {
+            async move {
+                FindOutcome::SignedOut {
+                    at: Some(at.into()),
+                }
+            }
+            .boxed()
+        }))
+        .signs_in(session_jar()),
+    );
+    let mut app = start_fake(&fake).await;
+    app.link(POST, CaptureSource::ContextMenu, Some(session_jar()))
+        .await;
+    let id = app.opened().await;
+    assert_eq!(
+        app.core.find_instagram(&id).await,
+        InstagramFindResult::SignedOut {
+            at: Some(at.into())
+        }
+    );
+    assert_eq!(app.core.instagram_sign_in(Some(&id)).await, Ok(true));
+    // a sign-in from elsewhere opens the sign-in page
+    app.core.instagram_sign_in(None).await.unwrap();
+    assert_eq!(
+        *fake.sign_in.pages.lock().unwrap(),
+        [Some(at.to_string()), None]
+    );
+    app.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn declines_instagram_pages_it_doesnt_read_yet_instead_of_handing_them_to_ytdlp() {
+    let fake = Arc::new(Fake::nothing());
+    let mut app = start_fake(&fake).await;
+    for url in [
+        "https://www.instagram.com/explore/",
+        "https://www.instagram.com/direct/inbox/",
+        "https://www.instagram.com/",
+    ] {
+        assert_eq!(
+            app.link(url, CaptureSource::ContextMenu, Some(session_jar()))
+                .await,
+            DownloadResponse::rejected(OPENS_INSTAGRAM),
+            "{url}"
+        );
+    }
+    assert!(app.core.snapshot().pending.is_empty());
+    assert!(
+        !app.drain()
+            .iter()
+            .any(|e| matches!(e, CoreEvent::PendingOpened(_)))
+    );
+    app.quit().await;
+}
+
+fn media(page_url: &str) -> MediaRequest {
+    MediaRequest {
+        page_url: page_url.into(),
+        title: "x".into(),
+        items: Vec::new(),
+        cookies: None,
+        cookie_jar: Some(session_jar()),
+        referrer: None,
+        user_agent: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sends_an_instagram_page_from_the_media_button_to_the_picker_too() {
+    let fake = Arc::new(Fake::nothing());
+    let mut app = start_fake(&fake).await;
+    app.core
+        .handle_media_request(media("https://www.instagram.com/reel/C2reel/"))
+        .await
+        .unwrap();
+    let id = app.opened().await;
+    assert_eq!(
+        app.core.get_pending_instagram(&id).unwrap().link,
+        InstagramLink::Post {
+            code: "C2reel".into()
+        }
+    );
+    assert!(app.core.snapshot().instagram.signed_in);
+    app.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_the_instagram_session_from_ytdlp_on_the_media_buttons_instagram_pages_it_doesnt_read()
+ {
+    let fake = Arc::new(Fake::nothing());
+    let mut app = start_fake(&fake).await;
+    app.core
+        .handle_media_request(media("https://www.instagram.com/explore/"))
+        .await
+        .unwrap();
+    let id = app.opened().await;
+    assert!(
+        app.core
+            .get_pending_media(&id)
+            .unwrap()
+            .cookie_jar
+            .is_empty()
+    );
+    // a page that isn't Instagram's keeps its jar
+    app.core
+        .handle_media_request(media("https://video.example/watch"))
+        .await
+        .unwrap();
+    let id = app.opened().await;
+    assert_eq!(
+        app.core.get_pending_media(&id).unwrap().cookie_jar,
+        session_jar()
+    );
+    app.quit().await;
+}
+
+/// TS `addUrl`: an Instagram link typed in Add URL opens the picker too.
+#[tokio::test(flavor = "multi_thread")]
+async fn add_url_opens_an_instagram_post_in_the_picker() {
+    let fake = Arc::new(Fake::nothing());
+    let mut app = start_fake(&fake).await;
+    assert_eq!(app.core.add_url(format!(" {POST} ")).await, Ok(()));
+    let id = app.opened().await;
+    assert_eq!(
+        app.core.get_pending_instagram(&id).unwrap().link,
+        InstagramLink::Post {
+            code: "C1abcDEF".into()
+        }
+    );
+    assert_eq!(
+        app.core
+            .add_url("https://www.instagram.com/explore/".into())
+            .await,
+        Err(OPENS_INSTAGRAM.to_string())
+    );
+    app.quit().await;
+}
+
+// --- links that open a screen ---
+
+fn opens(events: Vec<CoreEvent>) -> Vec<CoreEvent> {
+    events
+        .into_iter()
+        .filter(|e| matches!(e, CoreEvent::OpenSaved | CoreEvent::OpenProfile(_)))
+        .collect()
+}
+
+/// TS "opens Saved for a saved link, taking the browser's session".
+#[tokio::test(flavor = "multi_thread")]
+async fn opens_saved_for_a_saved_link_taking_the_browsers_session() {
+    let fake = Arc::new(Fake::nothing());
+    let mut app = start_fake(&fake).await;
+    assert_eq!(
+        app.link(
+            "https://www.instagram.com/sample.user/saved/",
+            CaptureSource::ContextMenu,
+            Some(session_jar())
+        )
+        .await,
+        DownloadResponse::Accepted
+    );
+    assert_eq!(opens(app.drain()), [CoreEvent::OpenSaved]);
+    assert!(app.core.snapshot().instagram.signed_in);
+    assert!(app.core.snapshot().pending.is_empty());
+    app.quit().await;
+}
+
+/// TS "opens a profile link in Profiles, and a post under a username in the picker".
+#[tokio::test(flavor = "multi_thread")]
+async fn opens_a_profile_link_in_profiles_and_a_post_under_a_username_in_the_picker() {
+    let fake = Arc::new(Fake::nothing());
+    let mut app = start_fake(&fake).await;
+    for url in [
+        "https://www.instagram.com/sample.user/",
+        "https://instagram.com/sample.user/reels/",
+        "https://www.instagram.com/Sample.User/tagged/?igsh=x",
+    ] {
+        assert_eq!(
+            app.link(url, CaptureSource::Manual, Some(session_jar()))
+                .await,
+            DownloadResponse::Accepted
+        );
+    }
+    let profile = CoreEvent::OpenProfile("sample.user".into());
+    assert_eq!(
+        opens(app.drain()),
+        [profile.clone(), profile.clone(), profile]
+    );
+    assert!(app.core.snapshot().instagram.signed_in);
+    app.link(
+        "https://www.instagram.com/sample.user/p/C1abcDEF/",
+        CaptureSource::Manual,
+        None,
+    )
+    .await;
+    app.link(
+        "https://www.instagram.com/sample.user/reel/C2reel/",
+        CaptureSource::Manual,
+        None,
+    )
+    .await;
+    let links: Vec<InstagramLink> = app
+        .core
+        .snapshot()
+        .pending
+        .iter()
+        .map(|id| app.core.get_pending_instagram(id).unwrap().link)
+        .collect();
+    assert_eq!(
+        links,
+        [
+            InstagramLink::Post {
+                code: "C1abcDEF".into()
+            },
+            InstagramLink::Post {
+                code: "C2reel".into()
+            }
+        ]
+    );
+    app.quit().await;
+}
+
+/// TS "keeps a link's request to open a screen until the main window takes it, once".
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_a_links_request_to_open_a_screen_until_the_main_window_takes_it_once() {
+    let fake = Arc::new(Fake::nothing());
+    let app = start_fake(&fake).await;
+    assert_eq!(app.core.take_open_request(), None);
+    app.link(
+        "https://www.instagram.com/sample.user/",
+        CaptureSource::ContextMenu,
+        Some(session_jar()),
+    )
+    .await;
+    assert_eq!(
+        app.core.take_open_request(),
+        Some(OpenRequest::Profiles {
+            username: "sample.user".into()
+        })
+    );
+    assert_eq!(app.core.take_open_request(), None);
+    app.link(
+        "https://www.instagram.com/sample.user/saved/",
+        CaptureSource::ContextMenu,
+        None,
+    )
+    .await;
+    assert_eq!(app.core.take_open_request(), Some(OpenRequest::Saved));
+    app.quit().await;
+}
+
+// --- the demo ---
+
+/// The demo's picker: three photos for a post, read signed in already; a pick downloads from the demo's server.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_demos_picker_reads_three_photos_and_downloads_the_picked_one() {
+    let server = TestServer::start().await;
+    for n in 0..3u8 {
+        server.set_file(
+            &format!("/ig/{n}.png"),
+            FileSpec {
+                content_type: Some("image/png".into()),
+                ..FileSpec::new(vec![n; 100])
+            },
+        );
+    }
+    let mut app = start(Arc::new(DemoPlatform::new(&server.url(""), false))).await;
+    app.link(POST, CaptureSource::ContextMenu, None).await;
+    let id = app.opened().await;
+    let InstagramFindResult::Items { items } = app.core.find_instagram(&id).await else {
+        panic!("no items");
+    };
+    let ids: Vec<_> = items.iter().filter_map(|i| i.media_id.clone()).collect();
+    assert_eq!(ids, ["demo0", "demo1", "demo2"]);
+    app.core
+        .confirm_instagram(&id, vec![2], Mode::Now)
+        .await
+        .unwrap();
+    let file = app.dl().join("Instagram").join("demo2.png");
+    for _ in 0..500 {
+        if file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), vec![2u8; 100]);
+    app.quit().await;
 }

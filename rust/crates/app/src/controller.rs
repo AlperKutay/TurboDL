@@ -121,7 +121,7 @@ impl BridgeHandlers for BridgeAdapter {
 
     async fn on_media(&self, req: MediaRequest) -> Result<(), String> {
         match self.core.upgrade() {
-            Some(core) => core.handle_media_request(req),
+            Some(core) => core.handle_media_request(req).await,
             None => Err(QUITTING.to_string()),
         }
     }

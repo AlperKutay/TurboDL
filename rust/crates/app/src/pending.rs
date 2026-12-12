@@ -1,10 +1,11 @@
-//! Confirmations waiting in a window (TS `PendingItem`): a download, or a video page and the
-//! media found on it. The Instagram kind comes with its window.
+//! Confirmations waiting in a window (TS `PendingItem`): a download, a video page and the media
+//! found on it, or an Instagram link (or picks) for the picker.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use turbodl_core::instagram::links::InstagramLink;
 use turbodl_core::manager::Mode;
 use turbodl_core::model::{CaptureSource, NewDownload, PendingMedia};
 
@@ -15,11 +16,26 @@ pub struct PendingDownload {
     pub item: NewDownload,
 }
 
+/// An Instagram link waiting in the picker (TS `PendingInstagram`): its items are read from its
+/// page (`find_instagram`), or came with picks made in Saved or on a profile.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingInstagram {
+    pub pending_id: String,
+    pub page_url: String,
+    pub link: InstagramLink,
+    /// Where items go when downloads aren't kept per account: `<base dir>/Instagram`.
+    pub default_dir: String,
+    /// Picks from a profile or its highlights: the folder their backups go to (`Instagram › name`),
+    /// whose files already there aren't downloaded again.
+    pub keeps_folder: Option<String>,
+}
+
 /// One open confirmation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PendingItem {
     Download(Box<PendingDownload>),
     Media(PendingMedia),
+    Instagram(PendingInstagram),
 }
 
 impl PendingItem {
@@ -27,6 +43,7 @@ impl PendingItem {
         match self {
             PendingItem::Download(d) => &d.pending_id,
             PendingItem::Media(m) => &m.pending_id,
+            PendingItem::Instagram(i) => &i.pending_id,
         }
     }
 }
@@ -73,6 +90,16 @@ impl PendingList {
         pending_id
     }
 
+    /// Keeps `instagram` under a new id (its own `pending_id` is replaced) and returns the id.
+    pub fn open_instagram(&self, instagram: PendingInstagram) -> String {
+        let pending_id = new_id();
+        self.lock().push(PendingItem::Instagram(PendingInstagram {
+            pending_id: pending_id.clone(),
+            ..instagram
+        }));
+        pending_id
+    }
+
     pub fn get(&self, pending_id: &str) -> Option<PendingItem> {
         self.lock()
             .iter()
@@ -84,7 +111,7 @@ impl PendingList {
     pub fn get_download(&self, pending_id: &str) -> Option<PendingDownload> {
         match self.get(pending_id)? {
             PendingItem::Download(d) => Some(*d),
-            PendingItem::Media(_) => None,
+            _ => None,
         }
     }
 
@@ -92,7 +119,15 @@ impl PendingList {
     pub fn get_media(&self, pending_id: &str) -> Option<PendingMedia> {
         match self.get(pending_id)? {
             PendingItem::Media(m) => Some(m),
-            PendingItem::Download(_) => None,
+            _ => None,
+        }
+    }
+
+    /// The Instagram picker `pending_id`; `None` when it is gone or of another kind.
+    pub fn get_instagram(&self, pending_id: &str) -> Option<PendingInstagram> {
+        match self.get(pending_id)? {
+            PendingItem::Instagram(i) => Some(i),
+            _ => None,
         }
     }
 
@@ -119,7 +154,7 @@ impl PendingList {
             .position(|p| matches!(p, PendingItem::Download(d) if d.pending_id == pending_id))?;
         match items.remove(index) {
             PendingItem::Download(d) => Some(*d),
-            PendingItem::Media(_) => None,
+            _ => None,
         }
     }
 
@@ -131,7 +166,19 @@ impl PendingList {
             .position(|p| matches!(p, PendingItem::Media(m) if m.pending_id == pending_id))?;
         match items.remove(index) {
             PendingItem::Media(m) => Some(m),
-            PendingItem::Download(_) => None,
+            _ => None,
+        }
+    }
+
+    /// Removes and returns it if it is an Instagram picker; one of another kind stays.
+    pub fn take_instagram(&self, pending_id: &str) -> Option<PendingInstagram> {
+        let mut items = self.lock();
+        let index = items
+            .iter()
+            .position(|p| matches!(p, PendingItem::Instagram(i) if i.pending_id == pending_id))?;
+        match items.remove(index) {
+            PendingItem::Instagram(i) => Some(i),
+            _ => None,
         }
     }
 
@@ -259,6 +306,32 @@ mod tests {
         assert_eq!(list.take_download(&d).unwrap().pending_id, d);
         assert!(list.ids().is_empty());
         assert!(!list.update_media(&m, |p| p.use_login = true));
+    }
+
+    #[test]
+    fn takes_an_instagram_picker_only_as_its_own_kind() {
+        let list = PendingList::default();
+        let d = list.open(CaptureSource::Manual, item("https://a/"));
+        let i = list.open_instagram(PendingInstagram {
+            pending_id: String::new(),
+            page_url: "https://www.instagram.com/p/C1/".into(),
+            link: InstagramLink::Post { code: "C1".into() },
+            default_dir: "dl/Instagram".into(),
+            keeps_folder: None,
+        });
+        assert_eq!(list.get_instagram(&i).unwrap().pending_id, i);
+        assert!(list.get_instagram(&d).is_none());
+        assert!(list.get_download(&i).is_none());
+        assert!(list.get_media(&i).is_none());
+        assert!(list.take_instagram(&d).is_none());
+        assert!(list.take_download(&i).is_none());
+        assert!(list.take_media(&i).is_none());
+        // a picker's page is not a known download link
+        assert!(!list.has_url("https://www.instagram.com/p/C1/"));
+        assert_eq!(list.ids(), vec![d.clone(), i.clone()]);
+        assert_eq!(list.take_instagram(&i).unwrap().pending_id, i);
+        assert!(list.take_instagram(&i).is_none());
+        assert_eq!(list.ids(), vec![d]);
     }
 
     #[test]

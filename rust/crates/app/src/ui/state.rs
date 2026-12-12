@@ -25,6 +25,8 @@ pub struct UiState {
     pub instagram: InstagramState,
     /// Confirmations whose window is still to be opened, oldest first.
     pending: Vec<String>,
+    /// A link asked for an Instagram screen: the main window is to show itself.
+    show_main: bool,
 }
 
 impl UiState {
@@ -39,6 +41,7 @@ impl UiState {
             countdown: snapshot.countdown,
             instagram: snapshot.instagram,
             pending: snapshot.pending,
+            show_main: false,
         };
         state.reindex();
         state
@@ -79,6 +82,7 @@ impl UiState {
             CoreEvent::Bridge(bridge) => self.bridge = bridge,
             CoreEvent::Countdown(state) => self.countdown = state,
             CoreEvent::Instagram(state) => self.instagram = state,
+            CoreEvent::OpenSaved | CoreEvent::OpenProfile(_) => self.show_main = true,
             CoreEvent::PendingOpened(id) => {
                 if !self.pending.contains(&id) {
                     self.pending.push(id);
@@ -90,6 +94,12 @@ impl UiState {
                 self.revision = revision + 1;
             }
         }
+    }
+
+    /// Whether a link asked for an Instagram screen since this was last asked (the main window
+    /// shows itself, TS `showMain`; the screen comes with `take_open_request`).
+    pub fn take_show_main(&mut self) -> bool {
+        std::mem::take(&mut self.show_main)
     }
 
     /// The confirmations to open a window for, once each. After a `Resync` the list holds every

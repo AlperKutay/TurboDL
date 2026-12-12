@@ -2,6 +2,36 @@
 //! this build, `OpenRequest`, `InstagramFindResult`).
 
 use serde::{Deserialize, Serialize};
+use turbodl_core::instagram::media::InstagramItem;
+
+/// What the picker's page showed (TS `InstagramFindResult`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum InstagramFindResult {
+    Items {
+        items: Vec<InstagramItem>,
+    },
+    /// Instagram wants a sign-in; `at`: the check page the page landed on, where the sign-in window opens.
+    SignedOut {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<String>,
+    },
+    Nothing,
+    /// The picker was closed (or its read called off).
+    Gone,
+    /// Rust only: no page could be opened (no browser), with the reason for the user.
+    Failed {
+        message: String,
+    },
+}
+
+/// The screen a link asked the main window for (TS `OpenRequest`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "section", rename_all = "camelCase")]
+pub enum OpenRequest {
+    Saved,
+    Profiles { username: String },
+}
 
 /// The session as the windows show it (TS: what `instagramAccount` answers without asking Instagram, and the
 /// Rust-only memory-only warning).

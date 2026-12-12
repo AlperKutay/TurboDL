@@ -21,11 +21,8 @@
 //! `crates/testkit/tests/app_media.rs`. The scheduler (no case in `controller.test.ts`) is
 //! `tests/scheduler.rs`.
 //!
-//! Skipped (not in this slice: Instagram, extension install, Telegram, CLI, jobs API):
-//! "copies the extension to Documents", `describe("Instagram links")`,
-//! `describe("Instagram Saved")`, `describe("Instagram profiles")` (with "profile lists"),
-//! `describe("Instagram highlights")`,
-//! `describe("Instagram signed out, and a folder per account")` and `describe("Telegram")`.
+//! The Instagram cases are `tests/instagram.rs`. Skipped (not in this slice: extension install,
+//! Telegram, CLI, jobs API): "copies the extension to Documents" and `describe("Telegram")`.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

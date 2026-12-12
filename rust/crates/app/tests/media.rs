@@ -82,7 +82,7 @@ impl Fixture {
 
     /// Opens a media confirmation for `req` and returns its id.
     async fn media(&mut self, req: MediaRequest) -> String {
-        self.core.handle_media_request(req).unwrap();
+        self.core.handle_media_request(req).await.unwrap();
         self.pending_opened().await
     }
 
@@ -255,7 +255,8 @@ async fn keeps_the_browser_cookies_of_a_right_clicked_link_that_turns_out_to_be_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_media_page_gets_the_pages_headers_and_the_video_folder_and_instagram_is_refused() {
+async fn a_media_page_gets_the_pages_headers_and_the_video_folder_and_instagram_goes_to_the_picker()
+{
     let mut f = Fixture::start().await;
     let id = f
         .media(MediaRequest {
@@ -276,15 +277,19 @@ async fn a_media_page_gets_the_pages_headers_and_the_video_folder_and_instagram_
     );
     assert_eq!(media.cookie_jar, login_jar());
     assert_eq!(f.core.snapshot().pending, vec![id]);
-    let refused = f.core.handle_media_request(MediaRequest {
-        page_url: "https://www.instagram.com/reel/abc/".into(),
-        ..page("", Vec::new())
-    });
-    assert_eq!(
-        refused,
-        Err("Instagram is not supported in this build yet.".to_string())
-    );
-    assert_eq!(f.core.snapshot().pending.len(), 1);
+    // TS: an Instagram post from the media button opens the Instagram picker
+    let picked = f
+        .core
+        .handle_media_request(MediaRequest {
+            page_url: "https://www.instagram.com/reel/abc/".into(),
+            ..page("", Vec::new())
+        })
+        .await;
+    assert_eq!(picked, Ok(()));
+    let pending = f.core.snapshot().pending;
+    assert_eq!(pending.len(), 2);
+    assert!(f.core.get_pending_media(&pending[1]).is_none());
+    assert!(f.core.get_pending_instagram(&pending[1]).is_some());
     f.core.shutdown().await.unwrap();
 }
 
@@ -318,17 +323,14 @@ async fn the_bridge_accepts_a_video_page_with_202() {
     let media = f.core.get_pending_media(&id).unwrap();
     assert_eq!(media.title, "Clip");
     assert_eq!(media.items[0].kind, MediaKind::Hls);
+    // an Instagram post goes to the Instagram picker
     let (status, body) = post(json!({
         "pageUrl": "https://instagram.com/p/x/", "title": "", "items": []
     }))
     .await;
-    assert_eq!(
-        (status, body),
-        (
-            501,
-            json!({ "error": "Instagram is not supported in this build yet." })
-        )
-    );
+    assert_eq!((status, body), (202, json!({ "accepted": true })));
+    let id = f.pending_opened().await;
+    assert!(f.core.get_pending_instagram(&id).is_some());
     f.core.shutdown().await.unwrap();
 }
 
@@ -666,7 +668,7 @@ async fn refuses_video_pages_once_the_quit_began() {
     let f = Fixture::start().await;
     f.core.shutdown().await.unwrap();
     assert_eq!(
-        f.core.handle_media_request(page("Clip", Vec::new())),
+        f.core.handle_media_request(page("Clip", Vec::new())).await,
         Err("TurboDL is quitting.".to_string())
     );
     assert!(f.core.snapshot().pending.is_empty());

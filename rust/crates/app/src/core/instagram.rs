@@ -9,15 +9,15 @@
 //! starts a browser while the app starts (a browser launch waits for the start sweep, which runs after `start`).
 //! Jobs are created only on runtime tasks (their runner runs its first steps in `Jobs::create`).
 
-use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use futures_util::FutureExt;
 use turbodl_core::engine::http::Headers;
+use turbodl_core::instagram::agent::Agent;
 use turbodl_core::instagram::backup::BackupView;
 use turbodl_core::instagram::backups::{Backups, BackupsDeps};
 use turbodl_core::instagram::driver::SignInWindow;
@@ -27,6 +27,7 @@ use turbodl_core::instagram::links::parse_instagram_link;
 use turbodl_core::instagram::pacer::InstagramPacer;
 use turbodl_core::instagram::profile_index::ProfileIndex;
 use turbodl_core::instagram::profile_list::ProfileListView;
+use turbodl_core::instagram::profile_pages::ProfilePages;
 use turbodl_core::instagram::profile_service::{ProfileService, ProfileServiceDeps};
 use turbodl_core::instagram::saved_service::{
     InstagramAccount, SavedService, SavedServiceDeps, SessionGate, SharedSession,
@@ -42,9 +43,10 @@ use turbodl_core::jobs::screen_job::{ScreenBackupView, ScreenBackups, ScreenBack
 use turbodl_core::manager::DownloadManager;
 use turbodl_core::model::BrowserCookie;
 
+use super::instagram_picker::Pickers;
 use super::{AppCore, CoreEvent, QUITTING, lock};
 use crate::instagram::platform::InstagramPlatform;
-use crate::instagram::view::InstagramState;
+use crate::instagram::view::{InstagramState, OpenRequest};
 use crate::settings_io::SharedSettings;
 
 /// The session's file in the data folder: the Rust app's own sealed format (see `InstagramSession`), never the
@@ -96,7 +98,11 @@ type Core = Weak<AppCore>;
 pub(crate) struct Instagram {
     pub(crate) session: SharedSession,
     pub(crate) writer: SessionGate,
+    /// Profile and tagged pages, and the picker's finder.
+    pub(crate) pages: Arc<dyn ProfilePages>,
     pub(crate) sign_in_window: Arc<dyn SignInWindow>,
+    /// What Instagram's CDN sees with the picker's downloads.
+    pub(crate) agent: Agent,
     pub(crate) backups: Backups,
     pub(crate) saved: SavedService,
     pub(crate) profiles: ProfileService,
@@ -107,15 +113,10 @@ pub(crate) struct Instagram {
     /// sign-in holds it while the keyring saves).
     signed_in: AtomicBool,
     memory_only: bool,
-    /// What each open picker was shown and where its page landed.
-    pickers: Mutex<Pickers>,
-}
-
-/// The open pickers' state, by pending id (TS `instagramItems`, `instagramChecks`, `instagramSearches`).
-#[derive(Default)]
-struct Pickers {
-    /// The check page each picker's page landed on (its sign-in opens there).
-    checks: HashMap<String, String>,
+    /// What each open picker was shown, where its page landed, and its read under way.
+    pub(super) pickers: Mutex<Pickers>,
+    /// The screen the last link asked for, until the main window takes it (TS `openRequest`).
+    pub(super) open_request: Mutex<Option<OpenRequest>>,
 }
 
 /// What [`Instagram::new`] is built from.
@@ -292,7 +293,9 @@ impl Instagram {
         Self {
             session,
             writer,
+            pages,
             sign_in_window: platform.sign_in_window(),
+            agent,
             backups,
             saved,
             profiles,
@@ -302,16 +305,8 @@ impl Instagram {
             signed_in: AtomicBool::new(signed_in),
             memory_only: loaded.memory_only,
             pickers: Mutex::default(),
+            open_request: Mutex::default(),
         }
-    }
-
-    fn pickers(&self) -> MutexGuard<'_, Pickers> {
-        self.pickers.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The check page the picker's page landed on.
-    fn check_of(&self, pending_id: &str) -> Option<String> {
-        self.pickers().checks.get(pending_id).cloned()
     }
 
     /// Keeps whether a session is kept; true when that changed.

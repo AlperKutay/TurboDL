@@ -1,8 +1,10 @@
-//! `AppCore`: the controller behind the window (port of the download and video halves of
-//! `apps/desktop/src/main/controller.ts` and the `ipc.ts` handlers the main window uses). It owns
-//! the data-folder lock, the settings, the download manager, the extension bridge, the video
-//! tools, the confirmations waiting in a window (downloads and video pages) and the scheduler. The
-//! UI talks to nothing else.
+//! `AppCore`: the controller behind the window (port of the download, video and Instagram halves
+//! of `apps/desktop/src/main/controller.ts` and the `ipc.ts` handlers the main window uses). It
+//! owns the data-folder lock, the settings, the download manager, the extension bridge, the video
+//! tools, the confirmations waiting in a window (downloads, video pages and Instagram pickers),
+//! the scheduler and Instagram's session and services (`core/instagram.rs`, the picker and the
+//! links that open Instagram's screens in `core/instagram_picker.rs`). The UI talks to nothing
+//! else.
 //!
 //! # Threads
 //!
@@ -10,18 +12,22 @@
 //! called from the UI thread, which has no runtime:
 //!
 //! - Quick commands (`snapshot`, `pause`, `resume`, `start_all`, `stop_all`, `refresh_url`,
-//!   `get_pending`, `get_pending_media`, `confirm_download`, `cancel_pending`, `is_known_url`,
-//!   `handle_media_request`, `cancel_countdown`) are plain methods: they take a lock, change
-//!   memory and schedule their saves on the runtime. Callable from any thread.
-//! - Commands that wait on the network, the disk, yt-dlp or the bridge (`add_url`, `remove`,
-//!   `update_settings`, `open_file`, `show_in_folder`, `probe_media_formats`, `probe_stream`,
-//!   `confirm_media`, `shutdown`) are `async fn`s. The UI runs them with [`AppCore::spawn`], which
-//!   returns at once with a [`Reply`] it can poll each frame (`try_take`) or drop (fire and
-//!   forget).
+//!   `get_pending`, `get_pending_media`, `get_pending_instagram`, `confirm_download`,
+//!   `cancel_pending`, `is_known_url`, `take_open_request`, `cancel_countdown`) are plain
+//!   methods: they take a lock, change memory and schedule their saves on the runtime. Callable
+//!   from any thread. The snapshot's Instagram state is kept apart from the session, so it never
+//!   waits for a keyring.
+//! - Commands that wait on the network, the disk, yt-dlp, a keyring, Instagram's pages or the
+//!   bridge (`add_url`, `remove`, `update_settings`, `open_file`, `show_in_folder`,
+//!   `handle_media_request`, `probe_media_formats`, `probe_stream`, `confirm_media`,
+//!   `find_instagram`, `confirm_instagram`, `instagram_sign_in`, `instagram_account`,
+//!   `instagram_sign_out`, `shutdown`) are `async fn`s. The UI runs them with
+//!   [`AppCore::spawn`], which returns at once with a [`Reply`] it can poll each frame
+//!   (`try_take`) or drop (fire and forget).
 //! - What changes on its own (download progress, completions, the bridge, settings, a new
-//!   confirmation) arrives as [`CoreEvent`]s from [`AppCore::subscribe`]. The waker set with
-//!   [`AppCore::set_waker`] runs after every event and every finished spawned command, so the UI
-//!   can request a repaint.
+//!   confirmation, the Instagram session, a link asking for an Instagram screen) arrives as
+//!   [`CoreEvent`]s from [`AppCore::subscribe`]. The waker set with [`AppCore::set_waker`] runs
+//!   after every event and every finished spawned command, so the UI can request a repaint.
 //!
 //! # The UI's contract
 //!
@@ -29,8 +35,10 @@
 //!    nothing falls through. (The bridge listens before `start` returns: an extension download
 //!    can come in before anyone subscribed.)
 //! 2. Open a confirmation window for every id in `Snapshot::pending`, then one per
-//!    `PendingOpened`.
-//! 3. A [`CoreEvent::Resync`] replaces everything the UI holds (downloads, settings, bridge,
+//!    `PendingOpened`, of its kind (`get_pending`, `get_pending_media`, `get_pending_instagram`).
+//! 3. On `OpenSaved` / `OpenProfile` show the main window and take the screen with
+//!    `take_open_request` (also once when the window is ready: the link may have come first).
+//! 4. A [`CoreEvent::Resync`] replaces everything the UI holds (downloads, settings, bridge,
 //!    pending windows to open): it comes instead of events that were missed, because a receiver
 //!    fell behind or the core itself missed manager events.
 //!
@@ -42,7 +50,10 @@
 //! download would come back at the next start or its file would stay behind. Link checks and a
 //! video page's probes (the tools download, yt-dlp, a playlist) are called off at once instead
 //! (they answer `TurboDL is quitting.`, yt-dlp's tree is killed): nothing of theirs is saved. The
-//! weekly yt-dlp update started with the app is called off too.
+//! weekly yt-dlp update started with the app is called off too, and so are a picker's page read
+//! (it answers `Gone`) and an open sign-in window (its browser closes). Then, as the TS quits, the
+//! profile list stops (the profile it was at comes back as waiting), the Instagram backup's item
+//! in flight is dropped (each for at most 3 s) and the profiles' pages close.
 //! New `spawn`s from then on never run. A settings change still running then (e.g. stuck in a
 //! bridge rebind) holds the quit no longer than `quit_wait` either. After that, commands do
 //! nothing: `add_url` and extension requests answer `TurboDL is quitting.`, settings are neither
@@ -93,6 +104,7 @@ use turbodl_core::settings::{Settings, merge_settings};
 use turbodl_core::store::JsonStore;
 
 mod instagram;
+mod instagram_picker;
 
 use crate::autostart::LaunchAtLogin;
 use crate::controller::{
@@ -117,12 +129,10 @@ const REQUEST_GONE: &str = "This request no longer exists.";
 const NOT_A_STREAM: &str = "This item is not a stream.";
 const MEDIA_NOT_FOUND: &str = "The selected media was not found.";
 const WEB_PAGE: &str = "This address returns a web page instead of a file.";
-/// Slice 1's answer for Instagram addresses (TurboDL's Instagram picker is not in this build).
 const EXTENSION_NOT_FOUND: &str =
     "Extension files not found. Build the extension first with `pnpm build`.";
 /// `RELEASES_URL`.
 pub const RELEASES_URL: &str = "https://github.com/AlperKutay/TurboDL/releases/latest";
-const INSTAGRAM_NOT_SUPPORTED: &str = "Instagram is not supported in this build yet.";
 /// TS `updateIfStale`'s default: yt-dlp is updated when it is older than a week.
 const TOOLS_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -299,6 +309,11 @@ pub enum CoreEvent {
     Countdown(Option<CountdownState>),
     /// The Instagram session changed: a sign-in, a sign-out, or a browser's session taken with a link.
     Instagram(InstagramState),
+    /// A saved link asks for the Saved section: show the main window (`take_open_request` has it).
+    OpenSaved,
+    /// A profile link asks for this profile in Profiles: show the main window (`take_open_request` has
+    /// it).
+    OpenProfile(String),
     /// Events were missed: this state replaces what the UI holds.
     Resync(Box<Snapshot>),
 }
@@ -677,16 +692,25 @@ impl AppCore {
         }
     }
 
-    /// TS `handleDownloadRequest`, without Instagram: probes the link, then asks for confirmation
-    /// (always for manual and clipboard links, else when `confirmBeforeDownload`) or starts the
-    /// download. A link that turns out to be a web page opens the video window, unless it came
+    /// TS `handleDownloadRequest`: a post, reel, story or highlight opens the Instagram picker, a
+    /// saved page Saved and a profile Profiles (each taking the extension's `cookieJar` as the
+    /// session first); any other Instagram page is refused (never handed to yt-dlp). Any other
+    /// link is probed, then asks for confirmation (always for manual and clipboard links, else
+    /// when `confirmBeforeDownload`) or starts the download. A link that turns out to be a web page opens the video window, unless it came
     /// from an intercepted download or the clipboard (then the browser keeps it).
     pub async fn handle_download_request(&self, req: DownloadRequest) -> DownloadResponse {
         if self.quitting.is_cancelled() {
             return DownloadResponse::rejected(QUITTING);
         }
+        // a post, reel, story or highlight opens the picker; a saved page Saved; a profile Profiles
+        if self
+            .open_instagram_link(&req.url, req.cookie_jar.clone())
+            .await
+        {
+            return DownloadResponse::accepted();
+        }
         if is_instagram_page(&req.url) {
-            return DownloadResponse::rejected(INSTAGRAM_NOT_SUPPORTED);
+            return DownloadResponse::rejected(instagram_picker::OPENS_INSTAGRAM);
         }
         let headers = build_headers(
             req.cookies.as_deref(),
@@ -714,15 +738,18 @@ impl AppCore {
             ) {
                 return DownloadResponse::rejected(WEB_PAGE);
             }
-            return match self.handle_media_request(MediaRequest {
-                page_url: req.url,
-                title: String::new(),
-                items: Vec::new(),
-                cookies: req.cookies,
-                cookie_jar: req.cookie_jar,
-                referrer: req.referrer,
-                user_agent: req.user_agent,
-            }) {
+            return match self
+                .handle_media_request(MediaRequest {
+                    page_url: req.url,
+                    title: String::new(),
+                    items: Vec::new(),
+                    cookies: req.cookies,
+                    cookie_jar: req.cookie_jar,
+                    referrer: req.referrer,
+                    user_agent: req.user_agent,
+                })
+                .await
+            {
                 Ok(()) => DownloadResponse::accepted(),
                 Err(reason) => DownloadResponse::rejected(reason),
             };
@@ -922,6 +949,7 @@ impl AppCore {
     /// TS `cancelPending`: the window closed without a choice, whatever its kind.
     pub fn cancel_pending(&self, pending_id: &str) {
         self.pending.take(pending_id);
+        self.instagram.forget_picker(pending_id);
     }
 
     /// The video page confirmation `pending_id`; `None` when it is gone or of another kind.
@@ -930,15 +958,25 @@ impl AppCore {
     }
 
     /// TS `handleMediaRequest`: a video page, and the media the extension saw on it, waits for
-    /// the user's choice in the video window. Instagram addresses are refused (not in this
-    /// build).
-    pub fn handle_media_request(&self, req: MediaRequest) -> Result<(), String> {
+    /// the user's choice in the video window. Instagram's posts, reels, stories and highlights go
+    /// to the Instagram picker, a saved page to Saved and a profile to Profiles (each taking the
+    /// browser's session first); any other Instagram page goes to the video window without the
+    /// browser's session, which yt-dlp must never get.
+    pub async fn handle_media_request(&self, req: MediaRequest) -> Result<(), String> {
         if self.quitting.is_cancelled() {
             return Err(QUITTING.to_string());
         }
-        if is_instagram_page(&req.page_url) {
-            return Err(INSTAGRAM_NOT_SUPPORTED.to_string());
+        if self
+            .open_instagram_link(&req.page_url, req.cookie_jar.clone())
+            .await
+        {
+            return Ok(());
         }
+        let cookie_jar = if is_instagram_page(&req.page_url) {
+            Vec::new()
+        } else {
+            req.cookie_jar.unwrap_or_default()
+        };
         let headers = build_headers(
             req.cookies.as_deref(),
             req.referrer.as_deref().or(Some(&req.page_url)),
@@ -952,7 +990,7 @@ impl AppCore {
             items: req.items,
             headers,
             default_dir,
-            cookie_jar: req.cookie_jar.unwrap_or_default(),
+            cookie_jar,
             use_login: false,
         });
         self.emit(CoreEvent::PendingOpened(pending_id));
