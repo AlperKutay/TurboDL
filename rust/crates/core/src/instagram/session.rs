@@ -97,20 +97,38 @@ impl InstagramSession {
     /// Takes a jar's Instagram cookies when they hold a session; a jar without one leaves the kept session alone.
     /// The session is kept in memory even when writing it to disk fails (that error is returned).
     pub fn take(&mut self, jar: &[BrowserCookie]) -> io::Result<bool> {
+        let Some(mine) = Self::session_in(jar) else {
+            return Ok(false);
+        };
+        self.jar = mine;
+        self.writer().save(&self.jar)?;
+        Ok(true)
+    }
+
+    /// What [`take`](Self::take) keeps of a jar: its Instagram cookies, when they hold a session.
+    pub fn session_in(jar: &[BrowserCookie]) -> Option<Vec<BrowserCookie>> {
         let mine: Vec<BrowserCookie> = jar
             .iter()
             .filter(|c| is_instagram(&c.domain))
             .cloned()
             .collect();
-        if !mine
-            .iter()
+        mine.iter()
             .any(|c| c.name == "sessionid" && !c.value.is_empty())
-        {
-            return Ok(false);
+            .then_some(mine)
+    }
+
+    /// What writes the session's file, usable without holding the session (the system's store may be slow): a
+    /// caller that takes a jar in steps saves with it, then [`set_cookies`](Self::set_cookies).
+    pub fn writer(&self) -> SessionWriter {
+        SessionWriter {
+            file: self.file.clone(),
+            crypt: self.crypt.clone(),
         }
-        self.jar = mine;
-        self.save()?;
-        Ok(true)
+    }
+
+    /// Replaces the cookies kept in memory (the file is [`SessionWriter`]'s).
+    pub fn set_cookies(&mut self, jar: Vec<BrowserCookie>) {
+        self.jar = jar;
     }
 
     /// Forgets the session: memory, the file (and a half-written one), and the key, so a file that could not be
@@ -133,27 +151,46 @@ impl InstagramSession {
     }
 
     fn tmp_file(&self) -> PathBuf {
-        let mut name = self.file.clone().into_os_string();
-        name.push(".tmp");
-        PathBuf::from(name)
+        tmp_of(&self.file)
     }
+}
 
-    fn save(&self) -> io::Result<()> {
+fn tmp_of(file: &std::path::Path) -> PathBuf {
+    let mut name = file.to_path_buf().into_os_string();
+    name.push(".tmp");
+    PathBuf::from(name)
+}
+
+/// Writes the session's file (see [`InstagramSession::writer`]).
+pub struct SessionWriter {
+    file: PathBuf,
+    crypt: Arc<dyn Crypt>,
+}
+
+impl SessionWriter {
+    /// Seals `jar` into the file; nothing without a system store (a memory-only session). When it can't be saved,
+    /// the file kept before (an older session, another account's maybe) and a half-written one are removed: the
+    /// next start must not read back a session other than the one in memory.
+    pub fn save(&self, jar: &[BrowserCookie]) -> io::Result<()> {
         if !self.crypt.available() {
             return Ok(());
         }
+        let tmp = tmp_of(&self.file);
+        let saved = self.seal(jar, &tmp);
+        if saved.is_err() {
+            let _ = remove_if_there(&tmp);
+            let _ = remove_if_there(&self.file);
+        }
+        saved
+    }
+
+    fn seal(&self, jar: &[BrowserCookie], tmp: &std::path::Path) -> io::Result<()> {
         if let Some(dir) = self.file.parent() {
             fs::create_dir_all(dir)?;
         }
-        let json = serde_json::to_vec(&self.jar).map_err(io::Error::other)?;
+        let json = serde_json::to_vec(jar).map_err(io::Error::other)?;
         let sealed = self.crypt.encrypt(&json)?;
-        let tmp = self.tmp_file();
-        let written = fs::write(&tmp, sealed).and_then(|()| fs::rename(&tmp, &self.file));
-        if written.is_err() {
-            // never leave a sealed session behind that sign-out would not know about
-            let _ = fs::remove_file(&tmp);
-        }
-        written
+        fs::write(tmp, sealed).and_then(|()| fs::rename(tmp, &self.file))
     }
 }
 
@@ -272,6 +309,58 @@ mod tests {
         assert!(s.take(&[session_cookie()]).unwrap());
         assert!(s.signed_in());
         assert!(!file.exists());
+    }
+
+    /// A keyring that refuses the new session: kept in memory, and the older sealed session (another account's,
+    /// maybe) is gone from disk, so the next start doesn't read it back.
+    #[test]
+    fn a_save_that_fails_leaves_no_older_session_on_disk() {
+        struct RefusesToSeal;
+        impl Crypt for RefusesToSeal {
+            fn available(&self) -> bool {
+                true
+            }
+            fn encrypt(&self, _: &[u8]) -> io::Result<Vec<u8>> {
+                Err(io::Error::other("the keyring is locked"))
+            }
+            fn decrypt(&self, sealed: &[u8]) -> io::Result<Vec<u8>> {
+                Xor(true).decrypt(sealed)
+            }
+        }
+        let (_d, file, mut s) = fixture(true);
+        s.take(&[session_cookie()]).unwrap();
+        let mut tmp = file.clone().into_os_string();
+        tmp.push(".tmp");
+        fs::write(&tmp, b"half").unwrap();
+        let mut refused = InstagramSession::new(file.clone(), Arc::new(RefusesToSeal));
+        refused.load().unwrap();
+        let err = refused.take(&[ig("sessionid", "new")]).unwrap_err();
+        assert_eq!(err.to_string(), "the keyring is locked");
+        assert_eq!(refused.cookies()[0].value, "new");
+        assert!(!file.exists());
+        assert!(!PathBuf::from(tmp).exists());
+    }
+
+    /// The parts of `take` a caller can run apart: what a jar holds, the file written without the session, the
+    /// memory replaced.
+    #[test]
+    fn takes_a_jar_in_steps_the_file_written_without_the_session() {
+        let (_d, file, mut s) = fixture(true);
+        assert_eq!(InstagramSession::session_in(&[ig("csrftoken", "c")]), None);
+        let jar = InstagramSession::session_in(&[
+            session_cookie(),
+            cookie("SID", "g", ".google.com", 0.0),
+        ])
+        .unwrap();
+        assert_eq!(jar, [session_cookie()]);
+        let writer = s.writer();
+        writer.save(&jar).unwrap();
+        assert!(!s.signed_in());
+        s.set_cookies(jar);
+        assert!(s.signed_in());
+        let mut again = InstagramSession::new(file, Arc::new(Xor(true)));
+        again.load().unwrap();
+        assert!(again.signed_in());
     }
 
     #[test]
