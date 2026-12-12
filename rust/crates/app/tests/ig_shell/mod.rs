@@ -228,9 +228,10 @@ impl CollectionsSource for Collections {
     }
 }
 
-/// The CDN of backups: a few bytes per file, each held while `gate` is.
+/// The CDN of backups: a few bytes per file, each held while `gate` is, but for the first `free` ones.
 pub struct Cdn {
     pub gate: Gate,
+    pub free: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
@@ -244,9 +245,19 @@ impl MediaFetch for Cdn {
         cancel: &CancellationToken,
     ) -> Result<(), SourceError> {
         progress(0.3);
-        tokio::select! {
-            () = self.gate.pass() => {}
-            () = cancel.cancelled() => return Err("The backup was stopped.".into()),
+        let free = self
+            .free
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| n.checked_sub(1),
+            )
+            .is_ok();
+        if !free {
+            tokio::select! {
+                () = self.gate.pass() => {}
+                () = cancel.cancelled() => return Err("The backup was stopped.".into()),
+            }
         }
         let file = file.to_path_buf();
         tokio::task::spawn_blocking(move || std::fs::write(file, b"demo"))
@@ -294,6 +305,7 @@ impl TestIg {
             }),
             cdn: Arc::new(Cdn {
                 gate: Gate::new(true),
+                free: Default::default(),
             }),
             demo,
         })

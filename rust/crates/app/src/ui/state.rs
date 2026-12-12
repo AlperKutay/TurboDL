@@ -36,6 +36,8 @@ pub struct UiState {
     pending: Vec<String>,
     /// A link asked for an Instagram screen: the main window is to show itself.
     show_main: bool,
+    /// A link's screen waits in the core: the window is to take it (`take_open_request`) now.
+    open_screen: bool,
 }
 
 impl UiState {
@@ -55,6 +57,7 @@ impl UiState {
             pending: snapshot.pending,
             // a screen a link asked for before this window (or this state) was there
             show_main: snapshot.open_request.is_some(),
+            open_screen: snapshot.open_request.is_some(),
         };
         state.reindex();
         state
@@ -95,7 +98,10 @@ impl UiState {
             CoreEvent::Bridge(bridge) => self.bridge = bridge,
             CoreEvent::Countdown(state) => self.countdown = state,
             CoreEvent::Instagram(state) => self.instagram = state,
-            CoreEvent::OpenSaved | CoreEvent::OpenProfile(_) => self.show_main = true,
+            CoreEvent::OpenSaved | CoreEvent::OpenProfile(_) => {
+                self.show_main = true;
+                self.open_screen = true;
+            }
             CoreEvent::InstagramBackup(view) => self.instagram_backup = Some(*view),
             CoreEvent::ScreenBackup(view) => self.screen_backup = view.map(|v| *v),
             CoreEvent::ProfileList(list) => self.profile_list = list.map(|l| *l),
@@ -109,9 +115,10 @@ impl UiState {
             CoreEvent::Resync(snapshot) => {
                 let revision = self.revision;
                 // a link's request to show the window is no event the snapshot carries
-                let show_main = self.show_main;
+                let (show_main, open_screen) = (self.show_main, self.open_screen);
                 *self = UiState::new(*snapshot);
                 self.show_main |= show_main;
+                self.open_screen |= open_screen;
                 self.revision = revision + 1;
             }
         }
@@ -121,6 +128,14 @@ impl UiState {
     /// shows itself, TS `showMain`; the screen comes with `take_open_request`).
     pub fn take_show_main(&mut self) -> bool {
         std::mem::take(&mut self.show_main)
+    }
+
+    /// Whether a link's screen waits to be taken (`AppCore::take_open_request`), since this was last
+    /// asked: on `OpenSaved` / `OpenProfile`, and when a snapshot shows one (the window opened, or
+    /// resynced, after the link). The window takes it at once, so a later `Resync` doesn't bring
+    /// the window forward for it again.
+    pub fn take_open_screen(&mut self) -> bool {
+        std::mem::take(&mut self.open_screen)
     }
 
     /// The confirmations to open a window for, once each. After a `Resync` the list holds every

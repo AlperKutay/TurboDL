@@ -159,7 +159,7 @@ fn every_category_has_an_icon() {
 fn shell_icons() -> Vec<IconName> {
     let mut icons: Vec<IconName> = toolbar::buttons().map(|b| b.icon).collect();
     icons.extend(sidebar::lines().iter().filter_map(|line| match line {
-        sidebar::Line::Item { icon, .. } => Some(*icon),
+        sidebar::Line::Item { icon, .. } | sidebar::Line::Section { icon, .. } => Some(*icon),
         sidebar::Line::Title(_) => None,
     }));
     icons
@@ -240,12 +240,12 @@ fn the_toolbar_is_that_of_toolbar_tsx() {
 }
 
 #[test]
-fn the_sidebar_is_that_of_sidebar_tsx_without_instagram() {
+fn the_sidebar_is_that_of_sidebar_tsx() {
     let text: Vec<&str> = sidebar::lines()
         .iter()
         .map(|line| match line {
             sidebar::Line::Title(text) => *text,
-            sidebar::Line::Item { label, .. } => *label,
+            sidebar::Line::Item { label, .. } | sidebar::Line::Section { label, .. } => *label,
         })
         .collect();
     assert_eq!(
@@ -263,12 +263,15 @@ fn the_sidebar_is_that_of_sidebar_tsx_without_instagram() {
             "Status",
             "Active",
             "Completed",
-            "Queue"
+            "Queue",
+            "Instagram",
+            "Saved",
+            "Profiles"
         ]
     );
     let icons = shell_icons();
-    assert!(!icons.contains(&IconName::Bookmark));
-    assert!(!icons.contains(&IconName::User));
+    assert!(icons.contains(&IconName::Bookmark));
+    assert!(icons.contains(&IconName::User));
 }
 
 fn view(id: &str, status: DownloadStatus) -> DownloadView {
@@ -531,6 +534,32 @@ fn a_window_opened_after_a_link_shows_itself_for_its_screen() {
     assert!(!UiState::new(snapshot(vec![], vec![])).take_show_main());
 }
 
+/// The screen a link asked for is taken from the core (`take_open_request`) at once: on `OpenSaved` /
+/// `OpenProfile`, and when a snapshot (the window's first, or a `Resync`'s) shows one still waiting.
+#[test]
+fn a_links_screen_is_to_be_taken_on_its_event_at_start_and_after_a_resync() {
+    let mut state = UiState::new(snapshot(vec![], vec![]));
+    assert!(!state.take_open_screen());
+    state.apply(CoreEvent::OpenSaved);
+    assert!(state.take_open_screen());
+    assert!(!state.take_open_screen());
+    state.apply(CoreEvent::OpenProfile("sample.user".into()));
+    assert!(state.take_open_screen());
+    state.apply(CoreEvent::Instagram(InstagramState::default()));
+    assert!(!state.take_open_screen());
+    let mut asked = snapshot(vec![], vec![]);
+    asked.open_request = Some(OpenRequest::Saved);
+    let mut state = UiState::new(asked.clone());
+    assert!(state.take_open_screen());
+    assert!(!state.take_open_screen());
+    state.apply(CoreEvent::Resync(Box::new(asked)));
+    assert!(state.take_open_screen());
+    // a resync after the event, before it was taken, keeps it
+    state.apply(CoreEvent::OpenSaved);
+    state.apply(CoreEvent::Resync(Box::new(snapshot(vec![], vec![]))));
+    assert!(state.take_open_screen());
+}
+
 #[test]
 fn pending_windows_to_open_come_once_each() {
     let mut state = UiState::new(snapshot(vec![], vec!["p1"]));
@@ -549,6 +578,35 @@ fn resync_replaces_everything() {
     assert_eq!(ids(&state), ["z"]);
     assert!(!state.bridge.ok);
     assert_eq!(state.take_pending(), ["p9"]);
+}
+
+/// `StatusBar.tsx`: the Instagram backup's line, while it runs.
+#[test]
+fn the_status_bar_names_the_instagram_backup_while_it_runs() {
+    use turbodl_core::instagram::backup::{BackupKind, BackupState, BackupView};
+    let mut backup = BackupView {
+        target_id: "collection-1".into(),
+        kind: BackupKind::Collection,
+        name: "Trips".into(),
+        state: BackupState::Running,
+        error: None,
+        done: 12,
+        failed: 0,
+        left: None,
+        saved: 3,
+        cover: None,
+        progress: 0.5,
+        sign_in_only: None,
+        warning: None,
+        reading: None,
+    };
+    assert_eq!(
+        status_bar::backup_text(Some(&backup)).as_deref(),
+        Some("Backing up Trips · 12 done")
+    );
+    backup.state = BackupState::Stopped;
+    assert_eq!(status_bar::backup_text(Some(&backup)), None);
+    assert_eq!(status_bar::backup_text(None), None);
 }
 
 #[test]

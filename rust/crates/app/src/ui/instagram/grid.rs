@@ -235,6 +235,10 @@ pub fn pressed<T: Clone + PartialEq>(
 
 /// After the tiles: turns a long press into a hold, and asks for a frame when one would.
 pub fn tick<T: Clone + PartialEq>(ui: &egui::Ui, preview: &mut PressPreview<T>) {
+    // the button went up over no tile (or over one scrolled away): the press is over
+    if !ui.input(|i| i.pointer.primary_down()) {
+        preview.release();
+    }
     let now = ui.input(|i| i.time);
     if let Some(left) = preview.tick(now) {
         ui.ctx()
