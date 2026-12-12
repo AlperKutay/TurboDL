@@ -92,7 +92,51 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    spawn(file, args, env, cwd, false)
+}
+
+/// As `spawn_tool`, and on Linux the tool also gets SIGKILL when TurboDL dies, however it dies
+/// (`PR_SET_PDEATHSIG`). The signal comes when the thread that started the tool ends: start it from
+/// a runtime worker or the main thread, never from a short-lived thread.
+pub fn spawn_tool_tied<I, S>(
+    file: &Path,
+    args: I,
+    env: &[(&str, &str)],
+    cwd: Option<&Path>,
+) -> io::Result<ToolProcess>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    spawn(file, args, env, cwd, true)
+}
+
+fn spawn<I, S>(
+    file: &Path,
+    args: I,
+    env: &[(&str, &str)],
+    cwd: Option<&Path>,
+    tied: bool,
+) -> io::Result<ToolProcess>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let mut cmd = Command::new(file);
+    #[cfg(target_os = "linux")]
+    if tied {
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = tied;
     cmd.args(args)
         .envs(env.iter().copied())
         .stdin(Stdio::null())

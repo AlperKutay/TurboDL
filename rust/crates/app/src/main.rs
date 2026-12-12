@@ -104,15 +104,28 @@ fn main() {
         Ok(runtime) => runtime,
         Err(err) => fail(alert, &format!("Cannot start the runtime: {err}"), 1),
     };
+    let paths = AppPaths::from_env();
+    // test runs (TURBODL_USER_DATA) never get the keyring, and say so
+    let plan =
+        turbodl_app::instagram::platform::run_plan(test_run(), |name| std::env::var(name).ok());
+    if let Some(note) = plan.memory_only_note() {
+        eprintln!("{note}");
+    }
     let options = StartOptions {
         port: args.port,
         launch_at_login: system_launch_at_login(),
         power: power_runner(args.headless),
+        instagram: plan.platform(&paths.data_dir),
         ..StartOptions::default()
     };
-    let paths = AppPaths::from_env();
     let data_dir = paths.data_dir.clone();
     install_panic_hook(data_dir.clone(), alert);
+    // no Instagram browser starts until the start sweep has run: the gate closes before anything could start one
+    // (the sweep itself runs once this is the only copy, below). Nothing awaited inside `AppCore::start` may reach a
+    // browser launch (`instagram_browser::launch`): it would wait for a gate that opens only after start returns.
+    let sweep = turbodl_app::instagram_browser::sweep_at_start(
+        turbodl_app::instagram_browser::profiles_root(&data_dir),
+    );
     let core = match runtime.block_on(AppCore::start(paths, options)) {
         Ok(core) => core,
         Err(StartError::AlreadyRunning) if alert => {
@@ -125,6 +138,9 @@ fn main() {
         }
         Err(err) => fail(alert, &err.to_string(), 1),
     };
+    // the only copy runs now: whatever an earlier, killed one left of its Instagram browsers goes (off the UI
+    // thread; it may list processes)
+    runtime.spawn_blocking(sweep);
     // let the extension start TurboDL; debug builds and test runs (TURBODL_USER_DATA) must not
     // touch the real browser registration (TS: packaged, without TURBODL_USER_DATA)
     if REGISTER_NATIVE_HOST && !cfg!(debug_assertions) && !test_run() {

@@ -10,6 +10,7 @@ serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
 url.workspace = true
+indexmap = "2"
 percent-encoding.workspace = true
 tokio = { workspace = true, features = ["macros", "sync", "net", "fs", "io-util", "process"] }
 tokio-util.workspace = true
@@ -25,9 +26,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 aes = "0.9"
 cbc = "0.2"
 tempfile.workspace = true
+fastrand = "2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

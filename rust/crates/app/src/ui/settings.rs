@@ -1,5 +1,5 @@
-//! Settings (`SettingsModal.tsx`): the Downloads, Browser (with the extension install box) and
-//! System sections. The Instagram, Telegram and command line sections are not in this build.
+//! Settings (`SettingsModal.tsx`): the Downloads, Browser (with the extension install box),
+//! Instagram and System sections. The Telegram and command line sections are not in this build.
 //!
 //! As in the TSX the dialog edits a draft of the settings it opened with, and Save sends it to
 //! `AppCore::update_settings` and closes once that answered; Cancel, Escape or the backdrop drop
@@ -71,6 +71,7 @@ pub struct SettingsForm {
     pub bridge_port: String,
     pub launch_at_login: bool,
     pub close_to_tray: bool,
+    pub instagram_by_account: bool,
     saving: bool,
     picking: bool,
     /// "Install the browser extension…" is running.
@@ -122,6 +123,7 @@ impl SettingsForm {
             bridge_port: settings.bridge_port.to_string(),
             launch_at_login: settings.launch_at_login,
             close_to_tray: settings.close_to_tray,
+            instagram_by_account: settings.instagram_by_account,
             saving: false,
             picking: false,
             installing: false,
@@ -210,6 +212,11 @@ impl SettingsForm {
             ("watchClipboard", self.watch_clipboard, i.watch_clipboard),
             ("launchAtLogin", self.launch_at_login, i.launch_at_login),
             ("closeToTray", self.close_to_tray, i.close_to_tray),
+            (
+                "instagramByAccount",
+                self.instagram_by_account,
+                i.instagram_by_account,
+            ),
         ] {
             if now != then {
                 patch.insert(key.to_string(), Value::Bool(now));
@@ -492,6 +499,19 @@ fn body(ui: &mut egui::Ui, form: &mut SettingsForm) -> Option<SettingsAction> {
     if let Some(install) = install_box(ui, form) {
         action = Some(install);
     }
+
+    heading(ui, "Instagram");
+    check(
+        ui,
+        &mut form.instagram_by_account,
+        "Put Instagram downloads in a folder per account",
+    );
+    // `.field-note`: under its box
+    modals::muted(
+        ui,
+        "Instagram › account (its highlights in Instagram › account › Highlights). Off: single \
+         links and Saved picks go to Instagram.",
+    );
 
     heading(ui, "System");
     check(

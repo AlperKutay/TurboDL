@@ -60,6 +60,10 @@ pub struct FileSpec {
     /// Serve at most `count` responses at once (the `bytes=0-0` probe is exempt); refuse the rest
     /// with the status (200 = the whole file).
     pub refuse_extra_connections: Option<(usize, u16)>,
+    /// More response headers (`Set-Cookie`, say), each added as it is.
+    pub headers: Vec<(String, String)>,
+    /// Wait this long before answering at all.
+    pub delay: Option<Duration>,
 }
 
 impl FileSpec {
@@ -81,6 +85,8 @@ impl FileSpec {
             redirect_to: None,
             omit_length: false,
             refuse_extra_connections: None,
+            headers: Vec::new(),
+            delay: None,
         }
     }
 }
@@ -138,6 +144,7 @@ struct ConnId(u64);
 
 pub struct TestServer {
     port: u16,
+    tls: bool,
     shared: Arc<Shared>,
     shutdown: CancellationToken,
     accept_task: Option<tokio::task::JoinHandle<()>>,
@@ -145,6 +152,38 @@ pub struct TestServer {
 
 impl TestServer {
     pub async fn start() -> TestServer {
+        Self::start_with(None).await
+    }
+
+    /// The same server over HTTPS, with a self-signed certificate no browser trusts: a leaf (not a CA) for
+    /// 127.0.0.1 and localhost, valid for a day, made in memory for this server and never written anywhere.
+    pub async fn start_tls() -> TestServer {
+        use rcgen::{CertificateParams, IsCa, KeyPair, SanType};
+        use tokio_rustls::rustls::ServerConfig;
+        use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        let mut params =
+            CertificateParams::new(vec!["localhost".to_string()]).expect("certificate names");
+        params
+            .subject_alt_names
+            .push(SanType::IpAddress(std::net::Ipv4Addr::LOCALHOST.into()));
+        params.is_ca = IsCa::ExplicitNoCa;
+        let now = time::OffsetDateTime::now_utc();
+        params.not_before = now - time::Duration::hours(1);
+        params.not_after = now + time::Duration::days(1);
+        let key = KeyPair::generate().expect("a key");
+        let cert = params.self_signed(&key).expect("a certificate");
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .expect("test certificate");
+        Self::start_with(Some(tokio_rustls::TlsAcceptor::from(Arc::new(config)))).await
+    }
+
+    async fn start_with(tls: Option<tokio_rustls::TlsAcceptor>) -> TestServer {
+        let secure = tls.is_some();
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind test server");
@@ -168,10 +207,19 @@ impl TestServer {
                                 app.clone().layer(Extension(ConnId(id))),
                             );
                             while connections.try_join_next().is_some() {}
+                            let tls = tls.clone();
                             connections.spawn(async move {
-                                let _ = Builder::new(TokioExecutor::new())
-                                    .serve_connection(TokioIo::new(stream), service)
-                                    .await;
+                                let builder = Builder::new(TokioExecutor::new());
+                                match tls {
+                                    Some(tls) => {
+                                        // a client that refuses the certificate ends the handshake here
+                                        let Ok(stream) = tls.accept(stream).await else { return };
+                                        let _ = builder.serve_connection(TokioIo::new(stream), service).await;
+                                    }
+                                    None => {
+                                        let _ = builder.serve_connection(TokioIo::new(stream), service).await;
+                                    }
+                                }
                             });
                         }
                     }
@@ -182,6 +230,7 @@ impl TestServer {
         });
         TestServer {
             port,
+            tls: secure,
             shared,
             shutdown,
             accept_task: Some(accept_task),
@@ -189,7 +238,8 @@ impl TestServer {
     }
 
     pub fn url(&self, path: &str) -> String {
-        format!("http://127.0.0.1:{}{path}", self.port)
+        let scheme = if self.tls { "https" } else { "http" };
+        format!("{scheme}://127.0.0.1:{}{path}", self.port)
     }
 
     pub fn set_file(&self, path: &str, spec: FileSpec) {
@@ -416,6 +466,9 @@ async fn handle(
         return plain(404);
     };
     let spec = &entry.spec;
+    if let Some(delay) = spec.delay {
+        tokio::time::sleep(delay).await;
+    }
     if let Some(target) = &spec.redirect_to {
         let mut res = plain(302);
         set_header(&mut res, header::LOCATION, target);
@@ -491,6 +544,14 @@ async fn handle(
     }
     if let Some(v) = &spec.last_modified {
         set_header(&mut res, header::LAST_MODIFIED, v);
+    }
+    for (name, value) in &spec.headers {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::try_from(name.as_str()),
+            HeaderValue::from_str(value),
+        ) {
+            res.headers_mut().append(name, value);
+        }
     }
     if body_len == 0 {
         return res;

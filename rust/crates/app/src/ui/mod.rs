@@ -12,6 +12,7 @@ pub mod countdown;
 pub mod details;
 pub mod fonts;
 pub mod icons;
+pub mod instagram;
 pub mod media_window;
 pub mod modals;
 pub mod model;
@@ -36,6 +37,8 @@ use turbodl_core::settings::Settings;
 use crate::core::{AppCore, Events, Reply};
 use confirm_window::{ConfirmWindows, pick_folder};
 use context_menu::{MenuAction, MenuState};
+use instagram::pictures::Pictures;
+use instagram::screens::Screens;
 use modals::add_url::{self, AddUrlForm, clipboard_url};
 use modals::delete::{self, DeleteAction, DeleteForm};
 use modals::refresh_url::{self, RefreshForm};
@@ -43,6 +46,7 @@ use model::{Counts, Filter, sidebar_counts};
 use scheduler::{SchedulerAction, SchedulerForm};
 use selection::Selection;
 use settings::{SaveRequest, SettingsAction, SettingsForm};
+use sidebar::{Choice, Section};
 use state::UiState;
 use table::{OpenAction, Shortcut, TableInput, TableRows, open_action};
 use toolbar::ToolbarAction;
@@ -157,6 +161,10 @@ pub struct MainWindow {
     menu: Option<MenuState>,
     modal: Option<Modal>,
     confirms: ConfirmWindows,
+    /// The Instagram screens' and pickers' pictures.
+    pictures: Pictures,
+    /// Which section shows (the downloads, Saved, Profiles) and Instagram's screens.
+    screens: Screens,
     clipboard: ClipboardReader,
     /// Add URL's clipboard link, being read.
     prefill: Option<mpsc::Receiver<String>>,
@@ -189,6 +197,7 @@ impl MainWindow {
         // subscribe, then take the snapshot: nothing in between is lost
         let events = core.subscribe();
         let state = UiState::new(core.snapshot());
+        let pictures = Pictures::default();
         let (tx, commands) = mpsc::channel();
         let remote = WindowRemote {
             tx,
@@ -206,7 +215,9 @@ impl MainWindow {
             current: None,
             menu: None,
             modal: None,
-            confirms: ConfirmWindows::default(),
+            confirms: ConfirmWindows::with_pictures(pictures.clone()),
+            pictures,
+            screens: Screens::default(),
             clipboard,
             prefill: None,
             hide_on_start: hidden,
@@ -222,6 +233,11 @@ impl MainWindow {
     /// Sends commands to this window (the tray's handlers, a second launch).
     pub fn remote(&self) -> WindowRemote {
         self.remote.clone()
+    }
+
+    /// The list dialog's open dialog for a .txt (tests give one that never shows a window).
+    pub fn set_list_file_picker(&mut self, picker: instagram::list_dialog::FilePicker) {
+        self.screens.file_picker = picker;
     }
 
     /// Keeps the tray icon alive with the window; set before its first pass.
@@ -578,7 +594,8 @@ impl MainWindow {
     }
 
     /// Opens a window for each newly reported confirmation, of its kind: "New download" for a
-    /// download, "Download video" for a video page. A main window hidden in the tray may only be
+    /// download, "Download video" for a video page, the Instagram picker for an Instagram link or
+    /// picks. A main window hidden in the tray may only be
     /// running its logic: it then asks for one full pass, which declares the windows (the ruling:
     /// they appear from the tray as in the Electron app). Also runs the video windows' commands.
     fn open_confirmations(&mut self, ctx: &egui::Context) {
@@ -591,9 +608,12 @@ impl MainWindow {
                 changed |= self.confirms.open(pending);
             } else if let Some(media) = self.core.get_pending_media(&id) {
                 changed |= self.confirms.open_media(media);
+            } else if let Some(instagram) = self.core.get_pending_instagram(&id) {
+                changed |= self.confirms.open_instagram(instagram);
             }
         }
         self.confirms.poll(ctx, &self.core);
+        self.pictures.pump(ctx, &self.core);
         changed |= self.confirms.prune(ctx);
         if changed {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaintWhileHidden);
@@ -626,6 +646,18 @@ impl eframe::App for MainWindow {
             // in the tray too
             self.on_command(ctx, WindowCommand::Show);
         }
+        if self.state.take_show_main() {
+            // TS `openSaved` / `openProfile`'s `showMain`: a saved or profile link brings the window
+            // forward
+            self.on_command(ctx, WindowCommand::Show);
+        }
+        // the screen a link asked for, taken at once: a later Resync won't bring the window forward
+        // for it again (TS `takeOpenRequest`)
+        if self.state.take_open_screen()
+            && let Some(request) = self.core.take_open_request()
+        {
+            self.screens.open(request);
+        }
         if !self.quitting && self.core.quit_requested() {
             // the scheduler's after-all quit: as the tray's Quit
             self.on_command(ctx, WindowCommand::Quit);
@@ -653,10 +685,13 @@ impl eframe::App for MainWindow {
         let p = theme::palette_of(ui);
         let ctx = ui.ctx().clone();
         self.confirms.show(&ctx, &self.core);
+        let downloads = self.screens.section() == Section::Downloads;
         if self.modal.is_none() && self.state.countdown.is_none() {
             if let Some(url) = add_url::pasted_link(&ctx) {
                 self.show_add_url(url, true);
-            } else if let Some(shortcut) = table::shortcut(&ctx, self.has_selection()) {
+            } else if downloads && let Some(shortcut) = table::shortcut(&ctx, self.has_selection())
+            {
+                // the table's keys, only while it shows (`MainWindow.tsx`)
                 self.on_shortcut(shortcut);
             }
         }
@@ -681,17 +716,40 @@ impl eframe::App for MainWindow {
             .resizable(false)
             .frame(status_bar::frame(p))
             .show(ui, |ui| {
-                status_bar::show(ui, self.state.downloads(), &self.state.bridge)
+                status_bar::show(
+                    ui,
+                    self.state.downloads(),
+                    &self.state.bridge,
+                    self.state.instagram_backup.as_ref(),
+                )
             });
         let chosen = egui::Panel::left("sidebar")
             .resizable(false)
             .exact_size(sidebar::WIDTH)
             .frame(sidebar::frame(p))
-            .show(ui, |ui| sidebar::show(ui, &self.counts, self.filter))
+            .show(ui, |ui| {
+                sidebar::show(ui, &self.counts, self.filter, self.screens.section())
+            })
             .inner;
-        if let Some(filter) = chosen {
-            self.filter = filter;
-            self.sync_rows();
+        match chosen {
+            // a filter shows the downloads, filtered
+            Some(Choice::Filter(filter)) => {
+                self.filter = filter;
+                self.screens.set_section(Section::Downloads);
+                self.sync_rows();
+            }
+            Some(Choice::Section(section)) => self.screens.set_section(section),
+            None => {}
+        }
+        if self.screens.section() != Section::Downloads {
+            let (core, pictures, state) = (&self.core, &self.pictures, &self.state);
+            let screens = &mut self.screens;
+            egui::CentralPanel::no_frame()
+                .frame(Frame::new().fill(p.bg))
+                .show(ui, |ui| screens.show(ui, core, pictures, state));
+            self.show_modal(&ctx);
+            self.show_countdown(&ctx);
+            return;
         }
         let current = self.current.as_deref().and_then(|id| self.state.get(id));
         let input = egui::CentralPanel::no_frame()
@@ -722,9 +780,15 @@ impl eframe::App for MainWindow {
             }
         }
         self.show_modal(&ctx);
-        // over any dialog, as it comes after them in `MainWindow.tsx`
+        self.show_countdown(&ctx);
+    }
+}
+
+impl MainWindow {
+    /// The after-all countdown, over any dialog, as it comes after them in `MainWindow.tsx`.
+    fn show_countdown(&self, ctx: &egui::Context) {
         if let Some(state) = self.state.countdown
-            && countdown::show(&ctx, state)
+            && countdown::show(ctx, state)
         {
             self.core.cancel_countdown();
         }

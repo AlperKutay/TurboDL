@@ -12,6 +12,11 @@ futures-util.workspace = true
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "macros", "sync", "time"] }
 tokio-util.workspace = true
+# serves the stand-in over HTTPS with a self-signed certificate (`TestServer::start_tls`)
+tokio-rustls = "0.26"
+# its certificate, made in memory for each server (a leaf for 127.0.0.1/localhost, valid for a day)
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+time = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }

@@ -108,7 +108,7 @@ impl Fixture {
     }
 
     async fn media(&mut self, req: MediaRequest) -> String {
-        self.core.handle_media_request(req).unwrap();
+        self.core.handle_media_request(req).await.unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             match tokio::time::timeout_at(deadline, self.events.recv()).await {

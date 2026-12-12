@@ -1,8 +1,10 @@
-//! `AppCore`: the controller behind the window (port of the download and video halves of
-//! `apps/desktop/src/main/controller.ts` and the `ipc.ts` handlers the main window uses). It owns
-//! the data-folder lock, the settings, the download manager, the extension bridge, the video
-//! tools, the confirmations waiting in a window (downloads and video pages) and the scheduler. The
-//! UI talks to nothing else.
+//! `AppCore`: the controller behind the window (port of the download, video and Instagram halves
+//! of `apps/desktop/src/main/controller.ts` and the `ipc.ts` handlers the main window uses). It
+//! owns the data-folder lock, the settings, the download manager, the extension bridge, the video
+//! tools, the confirmations waiting in a window (downloads, video pages and Instagram pickers),
+//! the scheduler and Instagram's session and services (`core/instagram.rs`, the picker and the
+//! links that open Instagram's screens in `core/instagram_picker.rs`). The UI talks to nothing
+//! else.
 //!
 //! # Threads
 //!
@@ -10,18 +12,26 @@
 //! called from the UI thread, which has no runtime:
 //!
 //! - Quick commands (`snapshot`, `pause`, `resume`, `start_all`, `stop_all`, `refresh_url`,
-//!   `get_pending`, `get_pending_media`, `confirm_download`, `cancel_pending`, `is_known_url`,
-//!   `handle_media_request`, `cancel_countdown`) are plain methods: they take a lock, change
-//!   memory and schedule their saves on the runtime. Callable from any thread.
-//! - Commands that wait on the network, the disk, yt-dlp or the bridge (`add_url`, `remove`,
-//!   `update_settings`, `open_file`, `show_in_folder`, `probe_media_formats`, `probe_stream`,
-//!   `confirm_media`, `shutdown`) are `async fn`s. The UI runs them with [`AppCore::spawn`], which
-//!   returns at once with a [`Reply`] it can poll each frame (`try_take`) or drop (fire and
-//!   forget).
+//!   `get_pending`, `get_pending_media`, `get_pending_instagram`, `confirm_download`,
+//!   `cancel_pending`, `is_known_url`, `take_open_request`, `cancel_countdown`) are plain
+//!   methods: they take a lock, change memory and schedule their saves on the runtime. Callable
+//!   from any thread. The snapshot's Instagram state is kept apart from the session, so it never
+//!   waits for a keyring.
+//! - Commands that wait on the network, the disk, yt-dlp, a keyring, Instagram's pages or the
+//!   bridge (`add_url`, `remove`, `update_settings`, `open_file`, `show_in_folder`,
+//!   `handle_media_request`, `probe_media_formats`, `probe_stream`, `confirm_media`,
+//!   `find_instagram`, `confirm_instagram`, `instagram_sign_in`, `instagram_account`,
+//!   `instagram_sign_out`, Saved's and the backup panel's commands in `core/instagram_saved.rs`,
+//!   the Profiles section's and a profile's screen's in `core/instagram_profiles.rs`, the
+//!   profile list's in `core/instagram_lists.rs`, the screens' pictures (`instagram_picture`),
+//!   `shutdown`) are `async fn`s. The UI runs them with
+//!   [`AppCore::spawn`], which returns at once with a [`Reply`] it can poll each frame
+//!   (`try_take`) or drop (fire and forget).
 //! - What changes on its own (download progress, completions, the bridge, settings, a new
-//!   confirmation) arrives as [`CoreEvent`]s from [`AppCore::subscribe`]. The waker set with
-//!   [`AppCore::set_waker`] runs after every event and every finished spawned command, so the UI
-//!   can request a repaint.
+//!   confirmation, the Instagram session, a link asking for an Instagram screen, the Instagram
+//!   backup, the screens' profile job, the profile list and its notices) arrives as
+//!   [`CoreEvent`]s from [`AppCore::subscribe`]. The waker set with [`AppCore::set_waker`] runs
+//!   after every event and every finished spawned command, so the UI can request a repaint.
 //!
 //! # The UI's contract
 //!
@@ -29,8 +39,15 @@
 //!    nothing falls through. (The bridge listens before `start` returns: an extension download
 //!    can come in before anyone subscribed.)
 //! 2. Open a confirmation window for every id in `Snapshot::pending`, then one per
-//!    `PendingOpened`.
-//! 3. A [`CoreEvent::Resync`] replaces everything the UI holds (downloads, settings, bridge,
+//!    `PendingOpened`, of its kind (`get_pending`, `get_pending_media`, `get_pending_instagram`).
+//! 3. On `OpenSaved` / `OpenProfile` show the main window and take the screen with
+//!    `take_open_request`. A link may come before the window, and a `Resync` carries no
+//!    `OpenSaved` / `OpenProfile` it replaced: `Snapshot::open_request` shows the screen still
+//!    waiting (not taken), so the window shows itself for it then too (`UiState` does both).
+//!    The screen's own first command takes it too (`saved_collections` a saved link's,
+//!    `profile_load` of that profile a profile link's): once the screen acts on it, a later
+//!    `Resync` no longer brings the window forward for it.
+//! 4. A [`CoreEvent::Resync`] replaces everything the UI holds (downloads, settings, bridge,
 //!    pending windows to open): it comes instead of events that were missed, because a receiver
 //!    fell behind or the core itself missed manager events.
 //!
@@ -42,7 +59,11 @@
 //! download would come back at the next start or its file would stay behind. Link checks and a
 //! video page's probes (the tools download, yt-dlp, a playlist) are called off at once instead
 //! (they answer `TurboDL is quitting.`, yt-dlp's tree is killed): nothing of theirs is saved. The
-//! weekly yt-dlp update started with the app is called off too.
+//! weekly yt-dlp update started with the app is called off too, and so are a picker's page read
+//! (it answers `Gone`) and an open sign-in window (its browser closes); so are the Instagram
+//! screens' long reads and a screen job's start or Continue (they answer `TurboDL is quitting.`). Then, as the TS quits, the
+//! profile list stops (the profile it was at comes back as waiting), the Instagram backup's item
+//! in flight is dropped (each for at most 3 s) and the profiles' pages close.
 //! New `spawn`s from then on never run. A settings change still running then (e.g. stuck in a
 //! bridge rebind) holds the quit no longer than `quit_wait` either. After that, commands do
 //! nothing: `add_url` and extension requests answer `TurboDL is quitting.`, settings are neither
@@ -70,6 +91,9 @@ use turbodl_core::clipboard::clipboard_link;
 use turbodl_core::engine::http::{EngineError, Headers, HttpClient};
 use turbodl_core::engine::probe::{ProbeResult, probe};
 use turbodl_core::filename::sanitize_filename;
+use turbodl_core::instagram::backup::BackupView;
+use turbodl_core::instagram::profile_list::ProfileListView;
+use turbodl_core::jobs::screen_job::ScreenBackupView;
 use turbodl_core::manager::{DownloadManager, DownloadView, ManagerEvent, ManagerOptions, Mode};
 use turbodl_core::media::cookies::{cookies_from_header, with_cookie_file};
 use turbodl_core::media::new_download::{
@@ -92,10 +116,19 @@ use turbodl_core::scheduler::{self, Clock, Scheduler, SchedulerOptions};
 use turbodl_core::settings::{Settings, merge_settings};
 use turbodl_core::store::JsonStore;
 
+mod instagram;
+mod instagram_lists;
+mod instagram_picker;
+mod instagram_pictures;
+mod instagram_profiles;
+mod instagram_saved;
+
 use crate::autostart::LaunchAtLogin;
 use crate::controller::{
     BridgeAdapter, build_headers, category_dir, is_instagram_page, item_headers, without_cookie,
 };
+use crate::instagram::platform::{InstagramPlatform, NoInstagram};
+use crate::instagram::view::{InstagramState, OpenRequest};
 use crate::paths;
 use crate::pending::{DownloadDecision, PendingDownload, PendingList};
 use crate::power::{PowerAction, PowerRunner, RecordingPowerRunner};
@@ -113,12 +146,10 @@ const REQUEST_GONE: &str = "This request no longer exists.";
 const NOT_A_STREAM: &str = "This item is not a stream.";
 const MEDIA_NOT_FOUND: &str = "The selected media was not found.";
 const WEB_PAGE: &str = "This address returns a web page instead of a file.";
-/// Slice 1's answer for Instagram addresses (TurboDL's Instagram picker is not in this build).
 const EXTENSION_NOT_FOUND: &str =
     "Extension files not found. Build the extension first with `pnpm build`.";
 /// `RELEASES_URL`.
 pub const RELEASES_URL: &str = "https://github.com/AlperKutay/TurboDL/releases/latest";
-const INSTAGRAM_NOT_SUPPORTED: &str = "Instagram is not supported in this build yet.";
 /// TS `updateIfStale`'s default: yt-dlp is updated when it is older than a week.
 const TOOLS_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -204,6 +235,9 @@ pub struct StartOptions {
     pub documents_dir: Option<PathBuf>,
     /// The extension's files to copy; the build's own (see [`paths::extension_dir`]) when `None`.
     pub extension_dir: Option<PathBuf>,
+    /// What Instagram is read with (TS `instagram`). The default reads nothing and keeps the session in memory
+    /// (TS `NO_INSTAGRAM`): only `main` brings the real browser and the keyring, so tests never touch either.
+    pub instagram: Arc<dyn InstagramPlatform>,
 }
 
 impl Default for StartOptions {
@@ -223,6 +257,7 @@ impl Default for StartOptions {
             countdown_seconds: None,
             documents_dir: None,
             extension_dir: None,
+            instagram: Arc::new(NoInstagram),
         }
     }
 }
@@ -271,6 +306,20 @@ pub struct Snapshot {
     pub pending: Vec<String>,
     /// The scheduler's after-all countdown, while it runs.
     pub countdown: Option<CountdownState>,
+    /// The Instagram session as the windows show it.
+    pub instagram: InstagramState,
+    /// The screen a link asked for, until the main window takes it (`take_open_request`): shown
+    /// here, not taken, for a window opened (or resynced) after the link.
+    pub open_request: Option<OpenRequest>,
+    /// The Instagram backup going on, or the last one run (TS `instagramBackup`).
+    pub instagram_backup: Option<BackupView>,
+    /// The profile job "Back up this profile" started, as the screens show it until another
+    /// backup starts after it ended (TS `screenBackup`).
+    pub screen_backup: Option<ScreenBackupView>,
+    /// The profile list (TS `profileList`), a list kept from before a restart included (stopped).
+    /// A list's first profile starts on the list's own task an instant after it was started or
+    /// continued: a snapshot taken right then shows that row still waiting, with no job yet.
+    pub profile_list: Option<ProfileListView>,
 }
 
 /// What changed (TS `AppEvent`, this slice's part, plus `openPending`).
@@ -287,6 +336,23 @@ pub enum CoreEvent {
     /// The after-all countdown went on a second, began (`Some`), or ended or was cancelled
     /// (`None`).
     Countdown(Option<CountdownState>),
+    /// The Instagram session changed: a sign-in, a sign-out, or a browser's session taken with a link.
+    Instagram(InstagramState),
+    /// A saved link asks for the Saved section: show the main window (`take_open_request` has it).
+    OpenSaved,
+    /// A profile link asks for this profile in Profiles: show the main window (`take_open_request` has
+    /// it).
+    OpenProfile(String),
+    /// A view of the Instagram backup going on (TS `instagramBackup`): every change, its progress
+    /// included.
+    InstagramBackup(Box<BackupView>),
+    /// The screens' profile job changed, or was forgotten (TS `screenBackup`).
+    ScreenBackup(Option<Box<ScreenBackupView>>),
+    /// The profile list changed, or was closed (TS `profileList`).
+    ProfileList(Option<Box<ProfileListView>>),
+    /// The profile list finished, or stopped by itself: a notification's text, its title before
+    /// the first `": "` (TS `notifyListFinished`). The notify module shows it.
+    ListNotice(String),
     /// Events were missed: this state replaces what the UI holds.
     Resync(Box<Snapshot>),
 }
@@ -394,6 +460,8 @@ pub struct AppCore {
     /// Held until `shutdown` (or drop): two copies on one data folder would run the same downloads
     /// into the same files and overwrite each other's state.json.
     instance_lock: Mutex<Option<File>>,
+    /// Instagram's session, services, jobs and profile list (`core/instagram.rs`).
+    instagram: instagram::Instagram,
     me: Weak<AppCore>,
 }
 
@@ -483,7 +551,18 @@ impl AppCore {
         let scheduler_clock = options.scheduler_clock;
         let countdown_seconds = options.countdown_seconds;
         let scheduler_interval = options.scheduler_interval;
+        let platform = options.instagram;
+        // the kept session, read on the blocking threads (it may ask the keyring); TS reads it in the constructor
+        let session = instagram::load_session(&paths.data_dir, platform.as_ref()).await;
         let core = Arc::new_cyclic(|me| AppCore {
+            instagram: instagram::Instagram::new(instagram::Wiring {
+                me: me.clone(),
+                platform: platform.as_ref(),
+                loaded: session,
+                data_dir: &paths.data_dir,
+                settings: settings.clone(),
+                manager: manager.clone(),
+            }),
             scheduler: new_scheduler(
                 me.clone(),
                 &manager,
@@ -529,6 +608,10 @@ impl AppCore {
             Arc::downgrade(&core),
             manager_events,
         )));
+        // demo and stand-in runs start signed in (TS `index.ts`), before the bridge listens
+        if let Some(jar) = platform.start_session() {
+            core.take_instagram_session(jar).await;
+        }
         // TS `init`: once, until the quit; its ticks read the settings as they are (and skip
         // while it is off), so a settings change never restarts it
         core.scheduler.start_every(scheduler_interval);
@@ -567,6 +650,11 @@ impl AppCore {
             version: self.version.clone(),
             pending: self.pending.ids(),
             countdown: self.scheduler.countdown(),
+            instagram: self.instagram.state(),
+            open_request: lock(&self.instagram.open_request).clone(),
+            instagram_backup: self.instagram.backups.view(),
+            screen_backup: self.instagram.screen.view(),
+            profile_list: self.instagram.lists.view(),
         }
     }
 
@@ -647,16 +735,25 @@ impl AppCore {
         }
     }
 
-    /// TS `handleDownloadRequest`, without Instagram: probes the link, then asks for confirmation
-    /// (always for manual and clipboard links, else when `confirmBeforeDownload`) or starts the
-    /// download. A link that turns out to be a web page opens the video window, unless it came
+    /// TS `handleDownloadRequest`: a post, reel, story or highlight opens the Instagram picker, a
+    /// saved page Saved and a profile Profiles (each taking the extension's `cookieJar` as the
+    /// session first); any other Instagram page is refused (never handed to yt-dlp). Any other
+    /// link is probed, then asks for confirmation (always for manual and clipboard links, else
+    /// when `confirmBeforeDownload`) or starts the download. A link that turns out to be a web page opens the video window, unless it came
     /// from an intercepted download or the clipboard (then the browser keeps it).
     pub async fn handle_download_request(&self, req: DownloadRequest) -> DownloadResponse {
         if self.quitting.is_cancelled() {
             return DownloadResponse::rejected(QUITTING);
         }
+        // a post, reel, story or highlight opens the picker; a saved page Saved; a profile Profiles
+        if self
+            .open_instagram_link(&req.url, req.cookie_jar.clone())
+            .await
+        {
+            return DownloadResponse::accepted();
+        }
         if is_instagram_page(&req.url) {
-            return DownloadResponse::rejected(INSTAGRAM_NOT_SUPPORTED);
+            return DownloadResponse::rejected(instagram_picker::OPENS_INSTAGRAM);
         }
         let headers = build_headers(
             req.cookies.as_deref(),
@@ -684,15 +781,18 @@ impl AppCore {
             ) {
                 return DownloadResponse::rejected(WEB_PAGE);
             }
-            return match self.handle_media_request(MediaRequest {
-                page_url: req.url,
-                title: String::new(),
-                items: Vec::new(),
-                cookies: req.cookies,
-                cookie_jar: req.cookie_jar,
-                referrer: req.referrer,
-                user_agent: req.user_agent,
-            }) {
+            return match self
+                .handle_media_request(MediaRequest {
+                    page_url: req.url,
+                    title: String::new(),
+                    items: Vec::new(),
+                    cookies: req.cookies,
+                    cookie_jar: req.cookie_jar,
+                    referrer: req.referrer,
+                    user_agent: req.user_agent,
+                })
+                .await
+            {
                 Ok(()) => DownloadResponse::accepted(),
                 Err(reason) => DownloadResponse::rejected(reason),
             };
@@ -892,6 +992,7 @@ impl AppCore {
     /// TS `cancelPending`: the window closed without a choice, whatever its kind.
     pub fn cancel_pending(&self, pending_id: &str) {
         self.pending.take(pending_id);
+        self.instagram.forget_picker(pending_id);
     }
 
     /// The video page confirmation `pending_id`; `None` when it is gone or of another kind.
@@ -900,15 +1001,25 @@ impl AppCore {
     }
 
     /// TS `handleMediaRequest`: a video page, and the media the extension saw on it, waits for
-    /// the user's choice in the video window. Instagram addresses are refused (not in this
-    /// build).
-    pub fn handle_media_request(&self, req: MediaRequest) -> Result<(), String> {
+    /// the user's choice in the video window. Instagram's posts, reels, stories and highlights go
+    /// to the Instagram picker, a saved page to Saved and a profile to Profiles (each taking the
+    /// browser's session first); any other Instagram page goes to the video window without the
+    /// browser's session, which yt-dlp must never get.
+    pub async fn handle_media_request(&self, req: MediaRequest) -> Result<(), String> {
         if self.quitting.is_cancelled() {
             return Err(QUITTING.to_string());
         }
-        if is_instagram_page(&req.page_url) {
-            return Err(INSTAGRAM_NOT_SUPPORTED.to_string());
+        if self
+            .open_instagram_link(&req.page_url, req.cookie_jar.clone())
+            .await
+        {
+            return Ok(());
         }
+        let cookie_jar = if is_instagram_page(&req.page_url) {
+            Vec::new()
+        } else {
+            req.cookie_jar.unwrap_or_default()
+        };
         let headers = build_headers(
             req.cookies.as_deref(),
             req.referrer.as_deref().or(Some(&req.page_url)),
@@ -922,7 +1033,7 @@ impl AppCore {
             items: req.items,
             headers,
             default_dir,
-            cookie_jar: req.cookie_jar.unwrap_or_default(),
+            cookie_jar,
             use_login: false,
         });
         self.emit(CoreEvent::PendingOpened(pending_id));
@@ -1323,9 +1434,11 @@ impl AppCore {
             .and_then(|opened| opened)
     }
 
-    /// Lets the spawned commands finish (see the module's "Quitting"), stops the downloads (saved
-    /// as queued, to start again with the app), writes state.json and settings.json now, closes
-    /// the bridge and frees the data folder. A second call does nothing.
+    /// Lets the spawned commands finish (see the module's "Quitting"), stops the profile list and
+    /// the Instagram backup (each for at most 3 s) and closes the profiles' pages, stops the
+    /// downloads (saved as queued, to start again with the app), writes state.json, settings.json
+    /// and the profile list now, closes the bridge and frees the data folder. A second call does
+    /// nothing.
     pub async fn shutdown(&self) -> io::Result<()> {
         // closing the tracker is atomic: only the first call goes on
         if !self.commands.close() {
@@ -1344,8 +1457,14 @@ impl AppCore {
         let _no_more_changes = tokio::time::timeout_at(deadline, self.updating.lock())
             .await
             .ok();
+        // TS: the profile list, then a backup's item in flight, then the profiles' pages
+        self.instagram.shut_down().await;
         let state = self.manager.shutdown().await;
         let settings = self.settings_file.flush();
+        // an unfinished list shows as stopped when the app starts again
+        if let Err(err) = self.instagram.flush_list() {
+            eprintln!("Could not write the profile list: {err}");
+        }
         // a free lock is taken even past the deadline (the lock is polled first); a rebind
         // stuck with it keeps the old bridge, which closes when the core is dropped
         if let Ok(mut slot) = tokio::time::timeout_at(deadline, self.bridge.lock()).await

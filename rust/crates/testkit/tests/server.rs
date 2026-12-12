@@ -402,3 +402,20 @@ async fn close_destroys_open_connections() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn the_tls_server_has_a_certificate_nobody_trusts() {
+    let server = TestServer::start_tls().await;
+    assert!(server.url("/f").starts_with("https://127.0.0.1:"));
+    server.set_file("/f", FileSpec::new(b"secret".to_vec()));
+    // a client that checks certificates refuses it before any request is made
+    assert!(client().get(server.url("/f")).send().await.is_err());
+    assert!(server.requests().is_empty());
+    // one that doesn't check gets the file
+    let trusting = Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let res = trusting.get(server.url("/f")).send().await.unwrap();
+    assert_eq!(res.bytes().await.unwrap().as_ref(), b"secret");
+}

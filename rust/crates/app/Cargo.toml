@@ -17,13 +17,23 @@ path = "src/main.rs"
 winresource = "0.1"
 
 [dependencies]
+aes-gcm = "0.11"
 arboard = { version = "3", default-features = false }
 async-trait = "0.1"
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# drives the installed Chrome or Edge over the DevTools protocol for Instagram's pages
+chromiumoxide = { version = "0.9.1", default-features = false }
 dirs = "6"
+# the read slot's random pause
+fastrand = "2"
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "glow", "wayland", "x11"] }
 egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
+futures-util.workspace = true
 getrandom = "0.4"
+# decodes Instagram's covers and thumbnails for the screens' grids, off the UI thread
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+keyring = "4"
 notify-rust = "4.19.0"
 opener = { version = "0.9", features = ["reveal"] }
 pollster = "0.4"
@@ -32,7 +42,8 @@ rfd = "0.18"
 skrifa = { version = "0.49", default-features = false, features = ["std"] }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "net", "sync"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "net", "sync", "io-util", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 # the StatusNotifierItem backend on Linux: its own D-Bus thread, no GTK main loop to run
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
@@ -42,6 +53,10 @@ url.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
 winreg = "0.56"
+
+[target.'cfg(unix)'.dependencies]
+# kills the browsers a killed TurboDL left running (instagram_browser::sweep_profiles)
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # asks the session bus whether a tray host is there (ksni can't tell)

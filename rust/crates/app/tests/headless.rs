@@ -428,7 +428,7 @@ async fn video_records_run_on_the_video_engine_without_fetching_the_page() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn rejects_instagram_html_and_probe_errors() {
+async fn rejects_instagram_pages_it_doesnt_read_html_and_probe_errors() {
     let server = TestServer::start().await;
     server.set_file(
         "/page",
@@ -448,9 +448,16 @@ async fn rejects_instagram_html_and_probe_errors() {
         v["reason"].as_str().unwrap().to_string()
     };
     assert_eq!(
-        reason(serde_json::json!({"url": "https://www.instagram.com/p/abc/"})).await,
-        "Instagram is not supported in this build yet."
+        reason(serde_json::json!({"url": "https://www.instagram.com/explore/"})).await,
+        "TurboDL opens Instagram posts, reels, stories and highlights."
     );
+    // a post opens the Instagram picker (no page is read until it asks)
+    let (_, v) = post_download(
+        port,
+        serde_json::json!({"url": "https://www.instagram.com/p/abc/"}),
+    )
+    .await;
+    assert_eq!(v["accepted"], true);
     // an intercepted download that is a page stays with the browser (a manual link opens the
     // video window instead: tests/media.rs)
     assert_eq!(

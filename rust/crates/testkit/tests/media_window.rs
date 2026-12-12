@@ -200,7 +200,9 @@ impl Shell {
     }
 
     fn media(&self, req: MediaRequest) {
-        self.core.handle_media_request(req).unwrap();
+        self.rt
+            .block_on(self.core.handle_media_request(req))
+            .unwrap();
     }
 }
 
@@ -493,11 +495,11 @@ fn each_confirmation_opens_its_own_kind_of_window_once() {
         // waiting before the window opens: they come with the snapshot
         rt.block_on(core.add_url(server.url("/files/a.zip")))
             .unwrap();
-        core.handle_media_request(page(
+        rt.block_on(core.handle_media_request(page(
             "https://video.example/w",
             "Clip",
             vec![item(server.url("/live/master.m3u8"), MediaKind::Hls, None)],
-        ))
+        )))
         .unwrap();
     });
     let out = s.until("both windows", |out| {

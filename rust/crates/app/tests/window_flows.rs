@@ -538,10 +538,10 @@ fn deleting_closes_the_dialog_and_clears_the_selection() {
     let out = s.frame(vec![]);
     assert!(has(&out, "Delete downloads"));
     s.click(bottom(&out, "Delete").rect.center());
+    // the dialog closes on the command's reply, the row on the core's event a moment later: wait for both on screen
     let out = s.until("the row removed", |out, core| {
-        core.snapshot().downloads.len() == 1 && !has(out, "Delete downloads")
+        core.snapshot().downloads.len() == 1 && !has(out, "Delete downloads") && !has(out, "a.zip")
     });
-    assert!(!has(&out, "a.zip"));
     assert!(top(&out, "Delete").disabled);
 }
 
@@ -597,7 +597,7 @@ fn settings_save_the_draft_and_cancel_drops_it() {
     );
     let browse = top(&out, "Browse…").rect;
     assert!((browse.min.x - field.rect.max.x - 8.0).abs() < 1.0);
-    for hidden in ["Instagram", "Telegram", "Command line"] {
+    for hidden in ["Telegram", "Command line"] {
         assert!(!has(&out, hidden), "{hidden}");
     }
 
@@ -662,6 +662,47 @@ fn settings_save_the_draft_and_cancel_drops_it() {
     s.until("saved and closed", |out, core| {
         core.snapshot().settings.close_to_tray != before.close_to_tray && !has(out, FOLDER)
     });
+}
+
+const BY_ACCOUNT: &str = "Put Instagram downloads in a folder per account";
+
+/// `SettingsModal.tsx`'s Instagram section: the folder-per-account box with its note, saved as
+/// `instagramByAccount`.
+#[test]
+fn settings_put_instagram_downloads_in_a_folder_per_account() {
+    let mut s = Shell::start();
+    let before = s.core.snapshot().settings;
+    assert!(before.instagram_by_account, "on by default");
+    let out = s.frame(vec![]);
+    s.click(top(&out, "Settings").rect.center());
+    s.frame(vec![]);
+    let out = scroll_settings_to(&mut s, BY_ACCOUNT);
+    assert!(has(&out, "Instagram"));
+    assert!(has(
+        &out,
+        "Instagram › account (its highlights in Instagram › account › Highlights). Off: single \
+         links and Saved picks go to Instagram."
+    ));
+    let field = top(&out, BY_ACCOUNT);
+    assert_eq!(field.toggled, Some(true));
+    // under the Browser section, above the System one
+    assert!(top(&out, INSTALL).rect.max.y < field.rect.min.y);
+    assert!(field.rect.max.y < top(&out, TRAY).rect.min.y);
+    s.click(field.rect.center());
+    let out = s.frame(vec![]);
+    assert_eq!(top(&out, BY_ACCOUNT).toggled, Some(false));
+    s.click(bottom(&out, "Save").rect.center());
+    s.until("saved and closed", |out, core| {
+        !core.snapshot().settings.instagram_by_account && !has(out, FOLDER)
+    });
+    assert_eq!(
+        turbodl_core::settings::Settings {
+            instagram_by_account: true,
+            ..s.core.snapshot().settings
+        },
+        before,
+        "only that field changed"
+    );
 }
 
 /// Review Focus 2 (`windows.ts`): with `closeToTray` and a tray, closing hides the window and the

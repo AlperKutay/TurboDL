@@ -1,5 +1,5 @@
 //! The sidebar (`Sidebar.tsx`, `.sidebar` / `.side-item` in `styles.css`): all downloads, the
-//! categories and the status filters with their counts. The Instagram block is not in this slice.
+//! categories and the status filters with their counts, then Instagram's Saved and Profiles.
 
 use std::sync::LazyLock;
 
@@ -44,13 +44,33 @@ fn title(ui: &mut egui::Ui, p: &Palette, text: &str) {
     ui.add_space(6.0);
 }
 
-/// `.side-item`: icon (16), label, count (11px, `--muted`); padding 6/10, radius 7, gap 9.
+/// What the main window shows: the downloads (filtered), or Instagram's Saved or Profiles (TS
+/// `Section`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Section {
+    #[default]
+    Downloads,
+    Saved,
+    Profiles,
+}
+
+/// What a click in the sidebar chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// A filter of the downloads (and the downloads with it).
+    Filter(Filter),
+    /// One of Instagram's sections.
+    Section(Section),
+}
+
+/// `.side-item`: icon (16), label, count (11px, `--muted`; none for a section); padding 6/10,
+/// radius 7, gap 9.
 fn item(
     ui: &mut egui::Ui,
     p: &Palette,
     icon: IconName,
     label: &str,
-    count: usize,
+    count: Option<usize>,
     active: bool,
 ) -> bool {
     let color = if active { p.accent } else { p.text };
@@ -66,9 +86,10 @@ fn item(
     let label = ui
         .painter()
         .layout_no_wrap(label.to_string(), font(13.0), color);
-    let count = ui
-        .painter()
-        .layout_no_wrap(count.to_string(), font(11.0), p.muted);
+    let count = count.map(|count| {
+        ui.painter()
+            .layout_no_wrap(count.to_string(), font(11.0), p.muted)
+    });
     let height = 6.0 + label.size().y.max(16.0) + 6.0;
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
@@ -93,9 +114,11 @@ fn item(
         let label_rect =
             Align2::LEFT_CENTER.anchor_size(egui::pos2(icon_rect.right() + 9.0, mid), label.size());
         ui.painter().galley(label_rect.min, label, color);
-        let count_rect =
-            Align2::RIGHT_CENTER.anchor_size(egui::pos2(rect.right() - 10.0, mid), count.size());
-        ui.painter().galley(count_rect.min, count, p.muted);
+        if let Some(count) = count {
+            let count_rect = Align2::RIGHT_CENTER
+                .anchor_size(egui::pos2(rect.right() - 10.0, mid), count.size());
+            ui.painter().galley(count_rect.min, count, p.muted);
+        }
     }
     response.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
@@ -105,15 +128,21 @@ fn item(
 pub enum Line {
     /// `.side-title` (written as in TS, shown uppercase).
     Title(&'static str),
-    /// `.side-item`.
+    /// `.side-item` of a filter.
     Item {
         filter: Filter,
         label: &'static str,
         icon: IconName,
     },
+    /// `.side-item` of an Instagram section (no count).
+    Section {
+        section: Section,
+        label: &'static str,
+        icon: IconName,
+    },
 }
 
-/// The sidebar, top to bottom (`Sidebar.tsx` without the Instagram block).
+/// The sidebar, top to bottom (`Sidebar.tsx`).
 pub fn lines() -> &'static [Line] {
     static LINES: LazyLock<Vec<Line>> = LazyLock::new(|| {
         let mut lines = vec![
@@ -139,6 +168,19 @@ pub fn lines() -> &'static [Line] {
                     icon,
                 }),
         );
+        lines.extend([
+            Line::Title("Instagram"),
+            Line::Section {
+                section: Section::Saved,
+                label: "Saved",
+                icon: IconName::Bookmark,
+            },
+            Line::Section {
+                section: Section::Profiles,
+                label: "Profiles",
+                icon: IconName::User,
+            },
+        ]);
         lines
     });
     &LINES
@@ -155,8 +197,14 @@ fn count_of(counts: &Counts, filter: Filter) -> usize {
     }
 }
 
-/// Draws the sidebar's contents; the filter clicked, if any.
-pub fn show(ui: &mut egui::Ui, counts: &Counts, current: Filter) -> Option<Filter> {
+/// Draws the sidebar's contents; what was clicked, if anything. A filter is shown active only
+/// while the downloads are (`section`).
+pub fn show(
+    ui: &mut egui::Ui,
+    counts: &Counts,
+    current: Filter,
+    section: Section,
+) -> Option<Choice> {
     let p = palette_of(ui);
     let mut chosen = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -170,8 +218,18 @@ pub fn show(ui: &mut egui::Ui, counts: &Counts, current: Filter) -> Option<Filte
                     icon,
                 } => {
                     let count = count_of(counts, filter);
-                    if item(ui, p, icon, label, count, filter == current) {
-                        chosen = Some(filter);
+                    let active = section == Section::Downloads && filter == current;
+                    if item(ui, p, icon, label, Some(count), active) {
+                        chosen = Some(Choice::Filter(filter));
+                    }
+                }
+                Line::Section {
+                    section: this,
+                    label,
+                    icon,
+                } => {
+                    if item(ui, p, icon, label, None, section == this) {
+                        chosen = Some(Choice::Section(this));
                     }
                 }
             }

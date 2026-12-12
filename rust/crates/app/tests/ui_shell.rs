@@ -6,6 +6,7 @@ use std::path::Path;
 
 use eframe::egui::{self, Color32, load::SizeHint};
 use turbodl_app::core::{BridgeStatus, CoreEvent, Snapshot};
+use turbodl_app::instagram::view::{InstagramState, OpenRequest};
 use turbodl_app::ui::icons::{self, IconName};
 use turbodl_app::ui::model::category_icon;
 use turbodl_app::ui::state::UiState;
@@ -158,7 +159,7 @@ fn every_category_has_an_icon() {
 fn shell_icons() -> Vec<IconName> {
     let mut icons: Vec<IconName> = toolbar::buttons().map(|b| b.icon).collect();
     icons.extend(sidebar::lines().iter().filter_map(|line| match line {
-        sidebar::Line::Item { icon, .. } => Some(*icon),
+        sidebar::Line::Item { icon, .. } | sidebar::Line::Section { icon, .. } => Some(*icon),
         sidebar::Line::Title(_) => None,
     }));
     icons
@@ -239,12 +240,12 @@ fn the_toolbar_is_that_of_toolbar_tsx() {
 }
 
 #[test]
-fn the_sidebar_is_that_of_sidebar_tsx_without_instagram() {
+fn the_sidebar_is_that_of_sidebar_tsx() {
     let text: Vec<&str> = sidebar::lines()
         .iter()
         .map(|line| match line {
             sidebar::Line::Title(text) => *text,
-            sidebar::Line::Item { label, .. } => *label,
+            sidebar::Line::Item { label, .. } | sidebar::Line::Section { label, .. } => *label,
         })
         .collect();
     assert_eq!(
@@ -262,12 +263,15 @@ fn the_sidebar_is_that_of_sidebar_tsx_without_instagram() {
             "Status",
             "Active",
             "Completed",
-            "Queue"
+            "Queue",
+            "Instagram",
+            "Saved",
+            "Profiles"
         ]
     );
     let icons = shell_icons();
-    assert!(!icons.contains(&IconName::Bookmark));
-    assert!(!icons.contains(&IconName::User));
+    assert!(icons.contains(&IconName::Bookmark));
+    assert!(icons.contains(&IconName::User));
 }
 
 fn view(id: &str, status: DownloadStatus) -> DownloadView {
@@ -315,6 +319,11 @@ fn snapshot(downloads: Vec<DownloadView>, pending: Vec<&str>) -> Snapshot {
         version: "0.1.0".into(),
         pending: pending.into_iter().map(String::from).collect(),
         countdown: None,
+        instagram: Default::default(),
+        open_request: None,
+        instagram_backup: None,
+        screen_backup: None,
+        profile_list: None,
     }
 }
 
@@ -395,6 +404,163 @@ fn countdown_events_replace_it() {
 }
 
 #[test]
+fn instagram_session_events_replace_it() {
+    let mut state = UiState::new(snapshot(vec![], vec![]));
+    assert_eq!(state.instagram, InstagramState::default());
+    let kept = InstagramState {
+        signed_in: true,
+        memory_only: true,
+        session_note: Some("TurboDL couldn't keep your Instagram sign-in.".into()),
+    };
+    state.apply(CoreEvent::Instagram(kept.clone()));
+    assert_eq!(state.instagram, kept);
+    let mut fresh = snapshot(vec![], vec![]);
+    fresh.instagram.signed_in = false;
+    state.apply(CoreEvent::Resync(Box::new(fresh)));
+    assert_eq!(state.instagram, InstagramState::default());
+}
+
+/// TS `useAppState`: the backup panel, the screen's backup and the profile list follow their
+/// events; a notice changes nothing the window holds.
+#[test]
+fn instagram_backup_screen_backup_and_list_events_replace_them() {
+    use turbodl_core::instagram::backup::{BackupKind, BackupState, BackupView};
+    use turbodl_core::instagram::options::DEFAULT_SAVE_OPTIONS;
+    use turbodl_core::instagram::profile_list::{ListState, ListWait, ProfileListView};
+    use turbodl_core::jobs::screen_job::{ScreenBackupState, ScreenBackupView};
+    let mut state = UiState::new(snapshot(vec![], vec![]));
+    assert_eq!(
+        (
+            &state.instagram_backup,
+            &state.screen_backup,
+            &state.profile_list
+        ),
+        (&None, &None, &None)
+    );
+    let backup = BackupView {
+        target_id: "102".into(),
+        kind: BackupKind::Collection,
+        name: "Trips".into(),
+        state: BackupState::Running,
+        error: None,
+        done: 1,
+        failed: 0,
+        left: Some(2),
+        saved: 1,
+        cover: None,
+        progress: 0.5,
+        sign_in_only: None,
+        warning: None,
+        reading: None,
+    };
+    state.apply(CoreEvent::InstagramBackup(Box::new(backup.clone())));
+    assert_eq!(state.instagram_backup, Some(backup));
+    let screen = ScreenBackupView {
+        username: "sample.user".into(),
+        state: ScreenBackupState::Running,
+        warnings: Vec::new(),
+        error: None,
+        ran: true,
+    };
+    state.apply(CoreEvent::ScreenBackup(Some(Box::new(screen.clone()))));
+    assert_eq!(state.screen_backup, Some(screen));
+    let list = ProfileListView {
+        name: "friends.txt".into(),
+        rows: Vec::new(),
+        index: 0,
+        state: ListState::Stopped,
+        next_at: None,
+        message: None,
+        options: DEFAULT_SAVE_OPTIONS,
+        wait: ListWait { min: 2, max: 5 },
+        progress: None,
+    };
+    state.apply(CoreEvent::ProfileList(Some(Box::new(list.clone()))));
+    assert_eq!(state.profile_list, Some(list));
+    state.apply(CoreEvent::ListNotice(
+        "Profile list finished: 1 backed up, 0 skipped.".into(),
+    ));
+    state.apply(CoreEvent::ScreenBackup(None));
+    state.apply(CoreEvent::ProfileList(None));
+    assert_eq!((&state.screen_backup, &state.profile_list), (&None, &None));
+    assert!(state.instagram_backup.is_some());
+    // a resync replaces them with the snapshot's
+    state.apply(CoreEvent::Resync(Box::new(snapshot(vec![], vec![]))));
+    assert_eq!(state.instagram_backup, None);
+}
+
+/// TS `openSaved` / `openProfile`'s `showMain`: a saved or profile link brings the main window
+/// forward, once per link.
+#[test]
+fn a_link_to_an_instagram_screen_shows_the_main_window_once() {
+    let mut state = UiState::new(snapshot(vec![], vec![]));
+    assert!(!state.take_show_main());
+    state.apply(CoreEvent::OpenSaved);
+    assert!(state.take_show_main());
+    assert!(!state.take_show_main());
+    state.apply(CoreEvent::OpenProfile("sample.user".into()));
+    assert!(state.take_show_main());
+    // the session changing is no reason to show it
+    state.apply(CoreEvent::Instagram(InstagramState::default()));
+    assert!(!state.take_show_main());
+}
+
+/// A `Resync` replaces the events it stands for: a link's request to show the main window survives it, and a
+/// screen a link asked for (still waiting in the snapshot) shows the window too.
+#[test]
+fn a_resync_keeps_a_links_request_to_show_the_main_window() {
+    let mut state = UiState::new(snapshot(vec![], vec![]));
+    state.apply(CoreEvent::OpenSaved);
+    state.apply(CoreEvent::Resync(Box::new(snapshot(vec![], vec![]))));
+    assert!(state.take_show_main());
+    let mut asked = snapshot(vec![], vec![]);
+    asked.open_request = Some(OpenRequest::Profiles {
+        username: "sample.user".into(),
+    });
+    state.apply(CoreEvent::Resync(Box::new(asked)));
+    assert!(state.take_show_main());
+    assert!(!state.take_show_main());
+}
+
+/// A window that opens after the link (TS: the window a link started takes its screen when it is ready) shows
+/// itself for the screen waiting in the snapshot.
+#[test]
+fn a_window_opened_after_a_link_shows_itself_for_its_screen() {
+    let mut asked = snapshot(vec![], vec![]);
+    asked.open_request = Some(OpenRequest::Saved);
+    let mut state = UiState::new(asked);
+    assert!(state.take_show_main());
+    assert!(!state.take_show_main());
+    assert!(!UiState::new(snapshot(vec![], vec![])).take_show_main());
+}
+
+/// The screen a link asked for is taken from the core (`take_open_request`) at once: on `OpenSaved` /
+/// `OpenProfile`, and when a snapshot (the window's first, or a `Resync`'s) shows one still waiting.
+#[test]
+fn a_links_screen_is_to_be_taken_on_its_event_at_start_and_after_a_resync() {
+    let mut state = UiState::new(snapshot(vec![], vec![]));
+    assert!(!state.take_open_screen());
+    state.apply(CoreEvent::OpenSaved);
+    assert!(state.take_open_screen());
+    assert!(!state.take_open_screen());
+    state.apply(CoreEvent::OpenProfile("sample.user".into()));
+    assert!(state.take_open_screen());
+    state.apply(CoreEvent::Instagram(InstagramState::default()));
+    assert!(!state.take_open_screen());
+    let mut asked = snapshot(vec![], vec![]);
+    asked.open_request = Some(OpenRequest::Saved);
+    let mut state = UiState::new(asked.clone());
+    assert!(state.take_open_screen());
+    assert!(!state.take_open_screen());
+    state.apply(CoreEvent::Resync(Box::new(asked)));
+    assert!(state.take_open_screen());
+    // a resync after the event, before it was taken, keeps it
+    state.apply(CoreEvent::OpenSaved);
+    state.apply(CoreEvent::Resync(Box::new(snapshot(vec![], vec![]))));
+    assert!(state.take_open_screen());
+}
+
+#[test]
 fn pending_windows_to_open_come_once_each() {
     let mut state = UiState::new(snapshot(vec![], vec!["p1"]));
     state.apply(CoreEvent::PendingOpened("p2".into()));
@@ -412,6 +578,35 @@ fn resync_replaces_everything() {
     assert_eq!(ids(&state), ["z"]);
     assert!(!state.bridge.ok);
     assert_eq!(state.take_pending(), ["p9"]);
+}
+
+/// `StatusBar.tsx`: the Instagram backup's line, while it runs.
+#[test]
+fn the_status_bar_names_the_instagram_backup_while_it_runs() {
+    use turbodl_core::instagram::backup::{BackupKind, BackupState, BackupView};
+    let mut backup = BackupView {
+        target_id: "collection-1".into(),
+        kind: BackupKind::Collection,
+        name: "Trips".into(),
+        state: BackupState::Running,
+        error: None,
+        done: 12,
+        failed: 0,
+        left: None,
+        saved: 3,
+        cover: None,
+        progress: 0.5,
+        sign_in_only: None,
+        warning: None,
+        reading: None,
+    };
+    assert_eq!(
+        status_bar::backup_text(Some(&backup)).as_deref(),
+        Some("Backing up Trips · 12 done")
+    );
+    backup.state = BackupState::Stopped;
+    assert_eq!(status_bar::backup_text(Some(&backup)), None);
+    assert_eq!(status_bar::backup_text(None), None);
 }
 
 #[test]
