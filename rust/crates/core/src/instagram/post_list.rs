@@ -11,8 +11,9 @@ use super::backup::SourceError;
 use super::media::{InstagramItem, InstagramMediaKind, PostDetails};
 use super::options::encode_uri_component;
 use super::pacer::{SLOW_DOWN, failure_text};
+use super::page_close::OnDrop;
 use super::profile::{InstagramProfile, is_locked};
-use super::profile_pages::{OnDrop, ProfileSource};
+use super::profile_pages::ProfileSource;
 use super::profile_reads::{PostPage, Reads, cancelled, kind_of, no_details};
 use super::saved::{SavedErrorKind, SavedPost};
 

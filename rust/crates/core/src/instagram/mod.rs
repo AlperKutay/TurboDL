@@ -21,6 +21,7 @@ pub mod links;
 pub mod media;
 pub mod options;
 pub mod pacer;
+pub mod page_close;
 pub mod partition;
 pub mod post_list;
 pub mod posts_request;
