@@ -16,27 +16,24 @@
 //! `save`, `on_change` and `notify` are called with the list's lock held, so they come in the order the changes were
 //! made: they must not call back into the list. The progress a run reports takes the list's lock.
 
-use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use chrono::{Local, TimeZone};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::model::{Job, JobProgress, JobReason, JobState};
 use super::registry::panic_text;
-use crate::instagram::json::{Json, js_trim};
-use crate::instagram::options::{
-    ProfileSaveOptions, effective_save_options, profile_name, save_options_problem,
-};
+use crate::instagram::json::js_trim;
+use crate::instagram::options::{ProfileSaveOptions, effective_save_options, save_options_problem};
 use crate::instagram::profile_list::{
-    ListProgress, ListRowState, ListState, ListWait, PROFILE_LIST_MAX, ProfileListRow,
-    ProfileListView, SLOW_DOWN_WAIT_MINUTES, wait_problem,
+    ListProgress, ListRowState, ListState, ListWait, ProfileListRow, ProfileListView,
+    SLOW_DOWN_WAIT_MINUTES, list_names, profile_list_from_json,
 };
 use crate::instagram::texts::{is_plan_warning, profile_showed_nothing};
 
@@ -53,10 +50,6 @@ const UNDELETABLE: &str = "TurboDL couldn't delete the list's file. Try again.";
 pub const UNFINISHED: &str = "Close the list that is there first.";
 pub const STOP_FIRST: &str = "Stop the list first.";
 const NO_LIST: &str = "There is no list.";
-const NO_PROFILES: &str = "The list has no profiles.";
-const NOT_A_NAME: &str = "The list holds something that isn't a profile's name.";
-/// `PROFILE_LIST_MAX.toLocaleString("en-US")` in the TS.
-const TOO_MANY: &str = "A list can hold at most 1,000 profiles.";
 const FINISHED: &str = "The list has finished.";
 const RUNNING: &str = "The list is running.";
 /// What a run's job that ended without an error of its own failed with.
@@ -121,171 +114,6 @@ pub struct ListStart {
     pub usernames: Vec<String>,
     pub options: ProfileSaveOptions,
     pub wait: ListWait,
-}
-
-/// A list's profiles as [`profile_name`] gives them (lowercased, repeats dropped), or why they can't make a list.
-pub fn list_names<S: AsRef<str>>(usernames: &[S]) -> Result<Vec<String>, String> {
-    if usernames.is_empty() {
-        return Err(NO_PROFILES.into());
-    }
-    let mut seen = HashSet::new();
-    let mut names = Vec::new();
-    for typed in usernames {
-        let typed = typed.as_ref();
-        let Some(name) = profile_name(typed) else {
-            return Err(format!("\"{typed}\" isn't a profile."));
-        };
-        if seen.insert(name.clone()) {
-            names.push(name);
-        }
-    }
-    if names.len() > PROFILE_LIST_MAX {
-        return Err(TOO_MANY.into());
-    }
-    Ok(names)
-}
-
-/// As [`list_names`], for names that come from outside the app (an API client): anything at all.
-pub fn list_names_json(usernames: &Value) -> Result<Vec<String>, String> {
-    let Some(items) = usernames.as_array().filter(|a| !a.is_empty()) else {
-        return Err(NO_PROFILES.into());
-    };
-    let mut typed = Vec::with_capacity(items.len());
-    for item in items {
-        match item.as_str() {
-            Some(text) => typed.push(text),
-            None => return Err(NOT_A_NAME.into()),
-        }
-    }
-    list_names(&typed)
-}
-
-// --- the stored list, read as JavaScript reads it ---
-
-/// A number, as JavaScript holds it.
-fn number(v: Option<&Value>) -> Option<f64> {
-    v?.as_f64()
-}
-
-/// `Number.isInteger(v) && v >= 0`.
-fn count(v: Option<&Value>) -> Option<u64> {
-    number(v)
-        .filter(|n| n.is_finite() && n.trunc() == *n && *n >= 0.0)
-        .map(|n| n as u64)
-}
-
-/// A field that is absent (`undefined`), or is there and reads as `read` says; None when it is there and doesn't.
-fn optional<T>(
-    o: &Map<String, Value>,
-    key: &str,
-    read: impl FnOnce(&Value) -> Option<T>,
-) -> Option<Option<T>> {
-    match o.get(key) {
-        None => Some(None),
-        Some(v) => read(v).map(Some),
-    }
-}
-
-fn text(v: &Value) -> Option<String> {
-    v.as_str().map(str::to_string)
-}
-
-fn row_state(v: Option<&Value>) -> Option<ListRowState> {
-    serde_json::from_value(v?.clone()).ok()
-}
-
-fn list_state(v: Option<&Value>) -> Option<ListState> {
-    serde_json::from_value(v?.clone()).ok()
-}
-
-fn row_of(v: &Value) -> Option<ProfileListRow> {
-    let o = v.as_object()?;
-    let username = o.get("username")?.as_str()?;
-    // as the app stores them: profile_name()'s own
-    if profile_name(username).as_deref() != Some(username) {
-        return None;
-    }
-    Some(ProfileListRow {
-        username: username.to_string(),
-        state: row_state(o.get("state"))?,
-        note: optional(o, "note", text)?,
-        files: optional(o, "files", |v| count(Some(v)))?,
-        fetched: optional(o, "fetched", |v| count(Some(v)))?,
-    })
-}
-
-fn options_of(v: Option<&Value>) -> Option<ProfileSaveOptions> {
-    let o = v?.as_object()?;
-    let flag = |key: &str| o.get(key)?.as_bool();
-    Some(ProfileSaveOptions {
-        posts: flag("posts")?,
-        highlights: flag("highlights")?,
-        tagged: flag("tagged")?,
-        photos: flag("photos")?,
-        videos: flag("videos")?,
-    })
-}
-
-fn wait_of(v: Option<&Value>) -> Option<ListWait> {
-    let o = v?.as_object()?;
-    let js = |key: &str| number(o.get(key)).map_or(Json::Null, Json::Number);
-    let (min, max) = (js("min"), js("max"));
-    if wait_problem(&min, &max).is_some() {
-        return None;
-    }
-    let (Json::Number(min), Json::Number(max)) = (min, max) else {
-        return None;
-    };
-    Some(ListWait {
-        min: min as u32,
-        max: max as u32,
-    })
-}
-
-/// Read as whole counts, rounded: a list loaded drops its progress anyway.
-fn progress_of(v: &Value) -> Option<ListProgress> {
-    let o = v.as_object()?;
-    let done = number(o.get("done"))?;
-    let total = optional(o, "total", |v| v.as_f64())?;
-    let whole = |n: f64| n.max(0.0).round() as u64;
-    Some(ListProgress {
-        done: whole(done),
-        total: total.map(whole),
-        note: optional(o, "note", text)?,
-    })
-}
-
-/// A stored list, when it has a list's shape (the file may be old, edited by hand or broken), read leniently as the
-/// TS reads it: whole numbers written with a fraction (`1.0`), fields it doesn't know. A `nextAt` with a fraction is
-/// rounded up, so the wait never ends before it.
-pub fn profile_list_from_json(v: &Value) -> Option<ProfileListView> {
-    let o = v.as_object()?;
-    let name = o.get("name")?.as_str()?.to_string();
-    let rows = o.get("rows")?.as_array()?;
-    if rows.is_empty() || rows.len() > PROFILE_LIST_MAX {
-        return None;
-    }
-    let rows = rows.iter().map(row_of).collect::<Option<Vec<_>>>()?;
-    let index = usize::try_from(count(o.get("index"))?).ok()?;
-    if index > rows.len() {
-        return None;
-    }
-    Some(ProfileListView {
-        name,
-        rows,
-        index,
-        state: list_state(o.get("state"))?,
-        next_at: optional(o, "nextAt", |v| v.as_f64().map(|n| n.ceil() as i64))?,
-        message: optional(o, "message", text)?,
-        options: options_of(o.get("options"))?,
-        wait: wait_of(o.get("wait"))?,
-        progress: optional(o, "progress", progress_of)?,
-    })
-}
-
-/// Whether a stored list has a list's shape (TS `isProfileListView`).
-pub fn is_profile_list_view(v: &Value) -> bool {
-    profile_list_from_json(v).is_some()
 }
 
 // --- the list ---

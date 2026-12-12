@@ -20,12 +20,12 @@ use turbodl_core::instagram::options::{DEFAULT_SAVE_OPTIONS, ProfileSaveOptions}
 use turbodl_core::instagram::pacer::SLOW_DOWN;
 use turbodl_core::instagram::profile_list::{
     ListProgress, ListRowState, ListState, ListWait, ProfileListRow, ProfileListView,
+    is_profile_list_view, list_names, list_names_json, profile_list_from_json,
 };
 use turbodl_core::instagram::texts::profile_showed_nothing;
 use turbodl_core::jobs::model::{Job, JobKind, JobProgress, JobReason, JobState};
 use turbodl_core::jobs::profile_lists::{
     ListStart, ProfileLists, ProfileListsDeps, ProfileRun, ProgressSink, RunEnded,
-    is_profile_list_view, list_names, list_names_json, profile_list_from_json,
 };
 
 const MIN: i64 = 60_000;
