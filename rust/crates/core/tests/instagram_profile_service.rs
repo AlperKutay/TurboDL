@@ -832,6 +832,28 @@ async fn backs_a_profile_up_without_a_session_reading_each_post_from_its_own_pag
 }
 
 #[tokio::test]
+async fn reads_no_page_for_a_post_known_by_its_cover_whose_code_is_empty() {
+    // as the TS `!code`: an empty code is none, so there is no page to read
+    let rig = signed_out_with(
+        public_profile(),
+        own(),
+        vec![vec![
+            signed_out_cover("p1", "C1"),
+            signed_out_cover("p0", ""),
+            signed_out_cover("p2", "C2"),
+        ]],
+        one_tray(),
+    );
+    assert!(rig.service.start_backup("sample.user", KINDS).await.is_ok());
+    let view = rig.backup_ends().await;
+    assert_eq!(
+        (view.state, view.done, view.failed),
+        (BackupState::Finished, 2, 1)
+    );
+    assert_eq!(rig.fake.read(), ["C1", "C2"]);
+}
+
+#[tokio::test]
 async fn reads_a_signed_out_backups_pages_one_at_a_time_in_the_read_slot_it_shares_3_to_6_s_apart()
 {
     let rig = signed_out_backup();

@@ -213,7 +213,8 @@ impl Reads {
         post: SavedPost,
         cancel: Option<&CancellationToken>,
     ) -> Result<SavedPost, SourceError> {
-        let Some(code) = post.code.clone() else {
+        // as the TS `!code`: an empty code is none
+        let Some(code) = post.code.clone().filter(|code| !code.is_empty()) else {
             return Ok(SavedPost {
                 items: Vec::new(),
                 ..post
