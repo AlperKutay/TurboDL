@@ -538,10 +538,10 @@ fn deleting_closes_the_dialog_and_clears_the_selection() {
     let out = s.frame(vec![]);
     assert!(has(&out, "Delete downloads"));
     s.click(bottom(&out, "Delete").rect.center());
+    // the dialog closes on the command's reply, the row on the core's event a moment later: wait for both on screen
     let out = s.until("the row removed", |out, core| {
-        core.snapshot().downloads.len() == 1 && !has(out, "Delete downloads")
+        core.snapshot().downloads.len() == 1 && !has(out, "Delete downloads") && !has(out, "a.zip")
     });
-    assert!(!has(&out, "a.zip"));
     assert!(top(&out, "Delete").disabled);
 }
 
