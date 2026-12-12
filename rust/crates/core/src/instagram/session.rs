@@ -114,12 +114,20 @@ impl InstagramSession {
     /// Forgets the session: memory, the file (and a half-written one), and the key, so a file that could not be
     /// deleted is unreadable anyway. Only a file that is already gone is fine; any other failure is returned.
     pub fn clear(&mut self) -> io::Result<()> {
+        self.start_clear().forget_key()
+    }
+
+    /// [`clear`](Self::clear) in two steps, so the key (in the system's store, maybe slow) is forgotten without
+    /// holding the session: memory and the files now, the key with [`ClearKey::forget_key`], in the same order.
+    pub fn start_clear(&mut self) -> ClearKey {
         self.jar = Vec::new();
         let file = remove_if_there(&self.file);
         let tmp = remove_if_there(&self.tmp_file());
-        let key = self.crypt.forget();
-        // the file's error comes first
-        file.and(tmp).and(key)
+        ClearKey {
+            // the file's error comes first
+            files: file.and(tmp),
+            crypt: self.crypt.clone(),
+        }
     }
 
     fn tmp_file(&self) -> PathBuf {
@@ -144,6 +152,21 @@ impl InstagramSession {
             let _ = fs::remove_file(&tmp);
         }
         written
+    }
+}
+
+/// The rest of a sign-out's clear: the key.
+#[must_use = "the key is forgotten only by `forget_key`"]
+pub struct ClearKey {
+    files: io::Result<()>,
+    crypt: Arc<dyn Crypt>,
+}
+
+impl ClearKey {
+    /// Destroys the key; the files' error, else the key's.
+    pub fn forget_key(self) -> io::Result<()> {
+        let key = self.crypt.forget();
+        self.files.and(key)
     }
 }
 

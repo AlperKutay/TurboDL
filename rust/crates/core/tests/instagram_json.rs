@@ -237,8 +237,28 @@ fn gives_up_on_documents_nested_past_the_limit() {
 #[test]
 fn tells_a_document_nested_past_the_limit_from_one_that_is_no_json() {
     let deep = |levels: usize| format!("{}{}", "[".repeat(levels), "]".repeat(levels));
-    assert!(!nests_too_deep(&deep(MAX_DEPTH)));
-    assert!(nests_too_deep(&deep(MAX_DEPTH + 2)));
+    // the same boundary as the parser's: the outermost value is at depth 0, so MAX_DEPTH + 1 brackets still read,
+    // and a value inside the innermost of them doesn't
+    let holding =
+        |levels: usize, value: &str| format!("{}{value}{}", "[".repeat(levels), "]".repeat(levels));
+    for (text, too_deep) in [
+        (deep(MAX_DEPTH), false),
+        (deep(MAX_DEPTH + 1), false),
+        (deep(MAX_DEPTH + 2), true),
+        (holding(MAX_DEPTH, "1"), false),
+        (holding(MAX_DEPTH + 1, "1"), true),
+        (holding(MAX_DEPTH + 1, r#""x""#), true),
+        (holding(MAX_DEPTH + 1, "null"), true),
+        (holding(MAX_DEPTH + 1, "-2"), true),
+    ] {
+        assert_eq!(nests_too_deep(&text), too_deep, "{}", text.len());
+        assert_eq!(
+            parse_document(&text) == Json::Null,
+            too_deep,
+            "{}",
+            text.len()
+        );
+    }
     assert!(nests_too_deep(&format!(r#"{{"a":{}}}"#, deep(100_000))));
     // brackets in strings are text
     let quoted = format!(r#"{{"a":"{}\"{}"}}"#, "[".repeat(1000), "{".repeat(1000));

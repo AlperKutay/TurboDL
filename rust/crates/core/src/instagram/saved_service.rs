@@ -70,8 +70,19 @@ impl From<FailedPage> for SavedPageResult {
 /// The account's collections, or no session (TS `SavedCollection[] | "signedOut"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CollectionsResult {
-    List(Vec<SavedCollection>),
+    /// The collections to show; `error` says why the saved page couldn't be opened (no browser, say) when that is
+    /// why `list` is only what was known already (the TS shows the same list and says nothing).
+    List {
+        list: Vec<SavedCollection>,
+        error: Option<String>,
+    },
     SignedOut,
+}
+
+impl CollectionsResult {
+    fn shown(list: Vec<SavedCollection>) -> Self {
+        Self::List { list, error: None }
+    }
 }
 
 /// The account's collections from its saved page.
@@ -212,15 +223,22 @@ impl SavedService {
     }
 
     /// Stops the backup going on (once its item in flight is dropped), forgets the session, the account and what
-    /// was served, empties the collections file and forgets the session in the hidden pages too. Every step runs;
-    /// the session's own error (a file or key that couldn't be removed) is returned.
+    /// was served, empties the collections file and forgets the session in the hidden pages too.
+    ///
+    /// Unlike the TS, where a throwing `session.clear()` ends the sign-out there, every step runs here, and the
+    /// session's own error (a file or key that couldn't be removed) is returned at the end. The session's lock is
+    /// held only while memory and its files are cleared, not while the system's store forgets the key.
     pub async fn sign_out(&self) -> io::Result<()> {
         let inner = &self.inner;
         inner.backups.stop().await;
         let session = inner.session.clone();
-        // the session's key is in the system's store: not on a runtime thread
+        // its files and the key in the system's store: not on a runtime thread
         let cleared = tokio::task::spawn_blocking(move || {
-            session.write().unwrap_or_else(|e| e.into_inner()).clear()
+            let key = session
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .start_clear();
+            key.forget_key()
         })
         .await
         .unwrap_or_else(|e| Err(io::Error::other(e)));
@@ -251,7 +269,7 @@ impl SavedService {
             if state.list.is_none() {
                 state.list = cached.map(|c| c.list);
             }
-            return CollectionsResult::List(state.list.clone().unwrap_or_default());
+            return CollectionsResult::shown(state.list.clone().unwrap_or_default());
         }
         let epoch = inner.state().signed_out;
         let username = match inner.username().await {
@@ -261,24 +279,26 @@ impl SavedService {
             }
             Err(_) => {
                 let shown = inner.state().list.clone();
-                return CollectionsResult::List(
+                return CollectionsResult::shown(
                     shown.or(cached.map(|c| c.list)).unwrap_or_default(),
                 );
             }
         };
-        let read = inner
+        // a page that couldn't be opened shows what one that listed none would, and says why
+        let (read, error) = match inner
             .collections
             .collections(&username, inner.cookies())
             .await
-            .unwrap_or_else(|message| {
-                eprintln!("Instagram's saved page couldn't be opened: {message}");
-                None
-            });
+        {
+            Ok(read) => (read, None),
+            Err(message) => (None, Some(message)),
+        };
         let Some(list) = read else {
-            return CollectionsResult::List(match cached {
+            let list = match cached {
                 Some(cached) if cached.username == username => cached.list,
                 _ => inner.state().list.clone().unwrap_or_default(),
-            });
+            };
+            return CollectionsResult::List { list, error };
         };
         // kept unless signed out meanwhile; under the state's lock, so a sign-out's `{}` comes after it
         let mut state = inner.state();
@@ -287,7 +307,7 @@ impl SavedService {
             // shown now, read again next time
             let _ = inner.cache().write(&username, &list);
         }
-        CollectionsResult::List(list)
+        CollectionsResult::shown(list)
     }
 
     /// One page of a feed for the grid, in the account's pace (a backup's requests too), not at all while

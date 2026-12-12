@@ -197,14 +197,25 @@ impl InstagramLane {
             .as_ref()
             .is_some_and(|h| h.is(job));
         if !holds {
+            // listening for slow-downs before the job is in the queue: none can slip past it
+            let slow_downs = self.subscribe();
             let turn = self.take(job);
-            let wake = self.until(job, turn).await;
+            let handed = async move {
+                // a place taken out of the queue without the turn (the sender gone) hands nothing: it waits on, as
+                // the TS promise that is never resolved, until the job is cancelled or slowed down
+                if turn.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let wake = self.until(job, slow_downs, handed).await;
             if wake != Wake::Go {
                 return self.leave(job, wake);
             }
         }
         loop {
-            let free = self.until(job, (self.shared.deps.settled)()).await;
+            let free = self
+                .until(job, self.subscribe(), (self.shared.deps.settled)())
+                .await;
             if free != Wake::Go {
                 return self.leave(job, free);
             }
@@ -230,10 +241,9 @@ impl InstagramLane {
             let clock = self.shared.deps.clock.clone();
             let cancel = job.cancel_token().clone();
             let again = self
-                .until(
-                    job,
-                    async move { clock.wait(BUSY_AGAIN, Some(&cancel)).await },
-                )
+                .until(job, self.subscribe(), async move {
+                    clock.wait(BUSY_AGAIN, Some(&cancel)).await
+                })
                 .await;
             if again != Wake::Go {
                 return self.leave(job, again);
@@ -308,10 +318,13 @@ impl InstagramLane {
 
     /// The job leaves the lane without a backup; a slow-down ends every other waiting job first.
     fn leave(&self, job: &LaneJob, why: Wake) -> LaneBackup {
-        self.shared
-            .turn()
-            .queue
-            .retain(|(waiting, _)| !waiting.is(job));
+        {
+            // one place, as the TS `splice(…, 1)`: another backup of the same job may wait in the queue too
+            let mut turn = self.shared.turn();
+            if let Some(at) = turn.queue.iter().position(|(waiting, _)| waiting.is(job)) {
+                turn.queue.remove(at);
+            }
+        }
         if why == Wake::RateLimited {
             self.shared.slow_down();
         }
@@ -323,12 +336,22 @@ impl InstagramLane {
         }
     }
 
-    /// What comes first: `work`, the job's cancel, or a slow-down.
-    async fn until(&self, job: &LaneJob, work: impl Future) -> Wake {
+    /// Listens for slow-downs from now on.
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.shared.slow_downs.subscribe()
+    }
+
+    /// What comes first: `work`, the job's cancel, or a slow-down `slow_downs` hears (it listens from when it was
+    /// subscribed, before `work` was asked for).
+    async fn until(
+        &self,
+        job: &LaneJob,
+        mut slow_downs: watch::Receiver<u64>,
+        work: impl Future,
+    ) -> Wake {
         if job.cancelled() {
             return Wake::Cancelled;
         }
-        let mut slow_downs = self.shared.slow_downs.subscribe();
         tokio::select! {
             biased;
             () = job.cancel_token().cancelled() => Wake::Cancelled,
@@ -347,5 +370,81 @@ impl Drop for Gap<'_> {
         let gap = READ_GAP.0 + (shared.deps.random)() * (READ_GAP.1 - READ_GAP.0);
         let at = shared.deps.clock.now() + gap.round() as u64;
         *shared.read_at.lock().unwrap_or_else(|e| e.into_inner()) = at;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use futures_util::FutureExt;
+
+    use super::*;
+    use crate::instagram::pacer::SystemClock;
+
+    fn lane() -> InstagramLane {
+        InstagramLane::new(LaneDeps {
+            clock: Arc::new(SystemClock::new()),
+            random: Arc::new(|| 0.0),
+            held: Arc::new(|| false),
+            settled: Arc::new(|| async {}.boxed()),
+        })
+    }
+
+    fn job() -> LaneJob {
+        LaneJob::new(CancellationToken::new(), CancellationToken::new())
+    }
+
+    fn queued(l: &InstagramLane) -> usize {
+        l.shared.turn().queue.len()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn takes_only_one_of_a_jobs_places_out_of_the_queue_as_it_leaves() {
+        let l = lane();
+        let (a, b) = (job(), job());
+        let _held = l.take(&a);
+        let _first = l.take(&b);
+        let _second = l.take(&b);
+        assert_eq!(queued(&l), 2);
+        assert_eq!(l.leave(&b, Wake::Cancelled), LaneBackup::Cancelled);
+        assert_eq!(queued(&l), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hands_no_turn_to_a_job_whose_place_in_the_queue_went() {
+        let l = lane();
+        let (a, b) = (job(), job());
+        l.backup(&a, || async { StartResult::Ok }).await;
+        let starts = Arc::new(AtomicUsize::new(0));
+        let mut waiting = Box::pin({
+            let (l, b, starts) = (l.clone(), b.clone(), starts.clone());
+            async move {
+                l.backup(&b, move || {
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    async { StartResult::Ok }
+                })
+                .await
+            }
+        });
+        assert!((&mut waiting).now_or_never().is_none());
+        assert_eq!(queued(&l), 1);
+        // its place is gone without it being handed the turn: it waits on, starting nothing
+        l.shared.turn().queue.clear();
+        assert!((&mut waiting).now_or_never().is_none());
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        b.cancel_token().cancel();
+        assert_eq!(waiting.await, LaneBackup::Cancelled);
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ends_a_wait_with_a_slow_down_that_came_after_it_was_asked_for_before_it_was_polled() {
+        let l = lane();
+        let a = job();
+        let slow_downs = l.subscribe();
+        let wait = l.until(&a, slow_downs, std::future::pending::<()>());
+        l.slow_down();
+        assert_eq!(wait.await, Wake::RateLimited);
     }
 }

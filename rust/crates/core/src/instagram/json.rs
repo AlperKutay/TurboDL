@@ -63,8 +63,9 @@ pub fn parse_document(text: &str) -> Json {
     }
 }
 
-/// Whether `text` nests brackets deeper than [`MAX_DEPTH`] (outside strings): a document [`parse_document`] gives up
-/// on for its depth rather than for not being JSON. Counted without parsing, so it needs no stack.
+/// Whether `text` has a value (outside strings) nested deeper than [`MAX_DEPTH`], the parser's limit: a document
+/// [`parse_document`] gives up on for its depth rather than for not being JSON. Counted without parsing, so it needs
+/// no stack.
 pub fn nests_too_deep(text: &str) -> bool {
     let mut depth = 0usize;
     let mut in_string = false;
@@ -79,14 +80,14 @@ pub fn nests_too_deep(text: &str) -> bool {
             }
             continue;
         }
+        // a value inside `depth` brackets is at the parser's depth `depth` (the outermost at 0); a key goes with a
+        // value at the same depth
         match byte {
-            b'"' => in_string = true,
-            b'{' | b'[' => {
-                depth += 1;
-                if depth > MAX_DEPTH {
-                    return true;
-                }
+            b'"' | b'{' | b'[' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n' if depth > MAX_DEPTH => {
+                return true;
             }
+            b'"' => in_string = true,
+            b'{' | b'[' => depth += 1,
             b'}' | b']' => depth = depth.saturating_sub(1),
             _ => {}
         }

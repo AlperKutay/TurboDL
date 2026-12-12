@@ -197,6 +197,63 @@ impl MediaFetch for FakeCdn {
     }
 }
 
+/// A stand-in store (no real one is ever touched) whose key takes until `release` to forget, telling `entered` as
+/// it starts, or fails to forget.
+struct KeyStore {
+    entered: Mutex<std::sync::mpsc::Sender<()>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    fails: bool,
+}
+
+impl KeyStore {
+    /// The store, what tells the test the forget started, and what lets it end.
+    fn slow() -> (
+        Arc<Self>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, started) = std::sync::mpsc::channel();
+        let (go, release) = std::sync::mpsc::channel();
+        let store = Self {
+            entered: Mutex::new(entered),
+            release: Mutex::new(release),
+            fails: false,
+        };
+        (Arc::new(store), started, go)
+    }
+
+    fn failing() -> Arc<Self> {
+        let (store, _, go) = Self::slow();
+        go.send(()).unwrap();
+        let store = Arc::into_inner(store).unwrap();
+        Arc::new(Self {
+            fails: true,
+            ..store
+        })
+    }
+}
+
+impl Crypt for KeyStore {
+    fn available(&self) -> bool {
+        false
+    }
+    fn encrypt(&self, plain: &[u8]) -> io::Result<Vec<u8>> {
+        Ok(plain.to_vec())
+    }
+    fn decrypt(&self, sealed: &[u8]) -> io::Result<Vec<u8>> {
+        Ok(sealed.to_vec())
+    }
+    fn forget(&self) -> io::Result<()> {
+        let _ = self.entered.lock().unwrap().send(());
+        let _ = self.release.lock().unwrap().recv();
+        if self.fails {
+            Err(io::Error::other("the key is locked"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// No system store: the session is kept in memory only.
 struct NoStore;
 
@@ -255,6 +312,7 @@ struct Setup {
     limit_first: bool,
     username_status: u16,
     hang: bool,
+    crypt: Arc<dyn Crypt>,
 }
 
 impl Default for Setup {
@@ -265,6 +323,7 @@ impl Default for Setup {
             limit_first: false,
             username_status: 200,
             hang: false,
+            crypt: Arc::new(NoStore),
         }
     }
 }
@@ -364,7 +423,7 @@ fn rig(o: Setup) -> Rig {
     });
     let session: SharedSession = Arc::new(RwLock::new(InstagramSession::new(
         user_data.join("instagram-session.bin"),
-        Arc::new(NoStore),
+        o.crypt,
     )));
     let sent: Arc<Mutex<Vec<(String, u64)>>> = Arc::default();
     let collections = Arc::new(FakeCollections {
@@ -423,10 +482,18 @@ fn signed_in(o: Setup) -> Rig {
     r
 }
 
+/// The ids listed, by a read that said nothing went wrong.
 fn list(result: CollectionsResult) -> Vec<String> {
     match result {
-        CollectionsResult::List(list) => list.into_iter().map(|c| c.id).collect(),
-        CollectionsResult::SignedOut => panic!("signed out"),
+        CollectionsResult::List { list, error: None } => list.into_iter().map(|c| c.id).collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn no_collections() -> CollectionsResult {
+    CollectionsResult::List {
+        list: vec![],
+        error: None,
     }
 }
 
@@ -547,10 +614,7 @@ async fn forgets_the_session_on_sign_out() {
         CollectionsResult::SignedOut
     );
     r.sign_in("t");
-    assert_eq!(
-        r.service.collections(false).await,
-        CollectionsResult::List(vec![])
-    );
+    assert_eq!(r.service.collections(false).await, no_collections());
 }
 
 #[tokio::test]
@@ -565,6 +629,53 @@ async fn stops_the_backup_and_waits_for_its_item_in_flight_before_signing_out() 
     r.service.sign_out().await.unwrap();
     assert!(r.cleaned.load(Ordering::SeqCst));
     assert_eq!(r.backups.view().unwrap().state, BackupState::Stopped);
+}
+
+#[tokio::test]
+async fn forgets_the_key_without_holding_the_session_and_after_forgetting_the_rest() {
+    let (store, started, go) = KeyStore::slow();
+    let r = signed_in(Setup {
+        crypt: store,
+        ..Setup::default()
+    });
+    let signing_out = tokio::spawn({
+        let service = r.service.clone();
+        async move { service.sign_out().await }
+    });
+    let mut entered = false;
+    for _ in 0..5000 {
+        if started.try_recv().is_ok() {
+            entered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(entered);
+    // the session is gone from memory already, and free to be read or signed in again meanwhile
+    assert!(!r.session.try_read().unwrap().signed_in());
+    assert!(r.session.try_write().is_ok());
+    go.send(()).unwrap();
+    signing_out.await.unwrap().unwrap();
+    assert_eq!(r.sign_outs.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn signs_out_all_the_way_and_says_so_when_the_key_cant_be_forgotten() {
+    let r = signed_in(Setup {
+        crypt: KeyStore::failing(),
+        ..Setup::default()
+    });
+    r.service.collections(true).await;
+    let err = r.service.sign_out().await.unwrap_err();
+    assert_eq!(err.to_string(), "the key is locked");
+    // every step ran all the same
+    assert!(!r.session.read().unwrap().signed_in());
+    assert_eq!(
+        fs::read_to_string(r.user_data.join("instagram-collections.json")).unwrap(),
+        "{}"
+    );
+    assert_eq!(r.service.known_username(), None);
+    assert_eq!(r.sign_outs.load(Ordering::SeqCst), 1);
 }
 
 // --- collections ---
@@ -607,10 +718,7 @@ async fn reads_the_collections_with_the_session_and_keeps_them_in_the_electron_f
 #[tokio::test]
 async fn shows_the_kept_collections_without_reading_them_unless_refreshed() {
     let r = signed_in(Setup::default());
-    assert_eq!(
-        r.service.collections(false).await,
-        CollectionsResult::List(vec![])
-    );
+    assert_eq!(r.service.collections(false).await, no_collections());
     r.cache().write("sample.user", &own_collections()).unwrap();
     assert_eq!(list(r.service.collections(false).await), ["100", "102"]);
     // what was shown stays, though the file changes
@@ -630,10 +738,7 @@ async fn keeps_the_kept_collections_of_the_same_account_when_the_page_lists_none
     assert_eq!(list(r.service.collections(true).await), ["100", "102"]);
     // another account's are not shown
     r.cache().write("someone.else", &own_collections()).unwrap();
-    assert_eq!(
-        r.service.collections(true).await,
-        CollectionsResult::List(vec![])
-    );
+    assert_eq!(r.service.collections(true).await, no_collections());
 }
 
 #[tokio::test]
@@ -668,20 +773,34 @@ async fn keeps_nothing_of_a_collections_read_a_sign_out_came_in_the_middle_of() 
         "{}"
     );
     r.sign_in("t");
-    assert_eq!(
-        r.service.collections(false).await,
-        CollectionsResult::List(vec![])
-    );
+    assert_eq!(r.service.collections(false).await, no_collections());
 }
 
 #[tokio::test]
-async fn takes_a_saved_page_that_could_not_be_opened_for_one_that_listed_none() {
+async fn shows_what_it_has_and_says_why_when_the_saved_page_could_not_be_opened() {
     let r = signed_in(Setup {
         collections: Err("No Chrome or Edge was found.".into()),
         ..Setup::default()
     });
+    // what one that listed none would show, and the reason
     r.cache().write("sample.user", &own_collections()).unwrap();
-    assert_eq!(list(r.service.collections(true).await), ["100", "102"]);
+    assert_eq!(
+        r.service.collections(true).await,
+        CollectionsResult::List {
+            list: own_collections(),
+            error: Some("No Chrome or Edge was found.".into()),
+        }
+    );
+    r.cache().write("someone.else", &own_collections()).unwrap();
+    assert_eq!(
+        r.service.collections(true).await,
+        CollectionsResult::List {
+            list: vec![],
+            error: Some("No Chrome or Edge was found.".into()),
+        }
+    );
+    // nothing written over what was kept
+    assert_eq!(r.cache().read().unwrap().username, "someone.else");
 }
 
 #[tokio::test]
