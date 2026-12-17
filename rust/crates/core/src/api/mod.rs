@@ -8,8 +8,8 @@ pub use model::{
     ApiFile, ApiInfo, ApiLaunch, InstagramLoginResult, ListOptions, ListRequest, api_features,
 };
 pub use parse::{
-    LIST_OPTION_DEFAULTS, ParsedListRequest, is_absolute_path, parse_iso_time, parse_job_request,
-    parse_list_request, posix_is_absolute, win32_is_absolute,
+    LIST_OPTION_DEFAULTS, ParsedListRequest, is_absolute_path, parse_iso_time, parse_iso_time_ms,
+    parse_job_request, parse_list_request, posix_is_absolute, since_seconds, win32_is_absolute,
 };
 
 /// Version of the local jobs API; clients check it against `api.json`.

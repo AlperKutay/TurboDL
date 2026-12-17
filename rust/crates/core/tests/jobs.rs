@@ -309,7 +309,10 @@ async fn tells_when_a_client_first_follows_it_or_when_it_is_cancelled_first() {
     flush().await;
     assert_eq!((&mut waiting).now_or_never(), None);
     jobs.subscribe(followed_job.id(), |_| {}).unwrap();
-    waiting.await;
+    // a lost wake-up fails rather than hangs
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the follow didn't end the wait");
     // a follower already there: at once
     assert_eq!(followed_job.followed().now_or_never(), Some(()));
     let cancelled = jobs
@@ -317,7 +320,9 @@ async fn tells_when_a_client_first_follows_it_or_when_it_is_cancelled_first() {
         .unwrap();
     let still_waiting = cancelled.followed();
     jobs.cancel(cancelled.id());
-    still_waiting.await;
+    tokio::time::timeout(Duration::from_secs(5), still_waiting)
+        .await
+        .expect("the cancel didn't end the wait");
     assert_eq!(cancelled.followers(), 0);
 }
 

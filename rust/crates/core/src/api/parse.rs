@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use crate::bridge::{is_http_url, js_len};
 use crate::instagram::json::Json;
 use crate::instagram::options::{JobOptions, ProfileSaveOptions, TAGGED_AVAILABLE};
-use crate::instagram::post_list::iso_time_ms;
+use crate::instagram::post_list::{iso_text_ms, iso_time_ms};
 use crate::instagram::profile_list::{DEFAULT_LIST_WAIT, ListWait, list_names_json, wait_problem};
 use crate::jobs::model::JobRequest;
 use crate::jobs::profile_lists::ListStart;
@@ -48,8 +48,28 @@ static ISO_DATE_TIME: LazyLock<Regex> = LazyLock::new(|| {
 /// (UTC midnight) and `YYYY-MM-DDTHH:MM[:SS[.fraction]]` with a required `Z` or `±HH:MM`; the calendar date must
 /// exist (no roll-over from 2026-02-30). A fraction past ms is cut, as V8 cuts it.
 pub fn parse_iso_time(s: &str) -> Option<String> {
+    iso_time_ms(parse_iso_time_ms(s)?)
+}
+
+/// As [`parse_iso_time`], the time in ms; None for what it refuses, and for a time no JS date holds.
+pub fn parse_iso_time_ms(s: &str) -> Option<i64> {
+    let ms = read_iso_time(s)?;
+    iso_time_ms(ms).map(|_| ms)
+}
+
+/// A post list's `since` in Unix seconds, as the TS `Math.floor(Date.parse(since) / 1000)`. `since` is the text
+/// [`parse_iso_time`] kept, which writes a year past 9999 or before 0 in six digits (`+010000`, `-000001`): those it
+/// doesn't read itself, JS does. None for a text JS doesn't read as a time.
+pub fn since_seconds(since: &str) -> Option<i64> {
+    parse_iso_time_ms(since)
+        .or_else(|| iso_text_ms(since))
+        .map(|ms| ms.div_euclid(1000))
+}
+
+/// The time in ms of a text [`parse_iso_time`] takes, unchecked against the range of JS dates.
+fn read_iso_time(s: &str) -> Option<i64> {
     if let Some(d) = ISO_DATE.captures(s) {
-        return iso_time_ms(date_ms(&d)?);
+        return date_ms(&d);
     }
     let t = ISO_DATE_TIME.captures(s)?;
     let number = |i: usize| {
@@ -81,7 +101,7 @@ pub fn parse_iso_time(s: &str) -> Option<String> {
         digits.parse::<i64>().unwrap_or(0)
     });
     let day = date_ms(&t)?;
-    iso_time_ms(day + hours * 3_600_000 + minutes * 60_000 + seconds * 1000 + ms - offset * 60_000)
+    Some(day + hours * 3_600_000 + minutes * 60_000 + seconds * 1000 + ms - offset * 60_000)
 }
 
 /// UTC midnight of the date in groups 1 to 3, in ms; None when the calendar has no such day.
@@ -170,32 +190,20 @@ pub fn parse_job_request(v: &Value) -> Result<JobRequest, String> {
 }
 
 /// The boolean options, in the order the TS checks them.
-const BOOLEAN_OPTIONS: [&str; 9] = [
-    "highlights",
-    "highlightsOnly",
-    "allCollections",
-    "audio",
-    "postsOnly",
-    "posts",
-    "tagged",
-    "photos",
-    "videos",
+const BOOLEAN_OPTIONS: [(&str, BooleanOption); 9] = [
+    ("highlights", |o| &mut o.highlights),
+    ("highlightsOnly", |o| &mut o.highlights_only),
+    ("allCollections", |o| &mut o.all_collections),
+    ("audio", |o| &mut o.audio),
+    ("postsOnly", |o| &mut o.posts_only),
+    ("posts", |o| &mut o.posts),
+    ("tagged", |o| &mut o.tagged),
+    ("photos", |o| &mut o.photos),
+    ("videos", |o| &mut o.videos),
 ];
 
-fn boolean_option<'a>(o: &'a mut JobOptions, key: &str) -> &'a mut Option<bool> {
-    match key {
-        "highlights" => &mut o.highlights,
-        "highlightsOnly" => &mut o.highlights_only,
-        "allCollections" => &mut o.all_collections,
-        "audio" => &mut o.audio,
-        "postsOnly" => &mut o.posts_only,
-        "posts" => &mut o.posts,
-        "tagged" => &mut o.tagged,
-        "photos" => &mut o.photos,
-        "videos" => &mut o.videos,
-        _ => unreachable!("not a boolean option: {key}"),
-    }
-}
+/// Where a boolean option goes in the options.
+type BooleanOption = fn(&mut JobOptions) -> &mut Option<bool>;
 
 /// A list of `min..=max` strings of `text_min..=text_max` units each.
 fn js_texts(
@@ -218,11 +226,11 @@ fn js_texts(
 fn parse_options(v: &Value) -> Result<JobOptions, &'static str> {
     let o = v.as_object().ok_or("options")?;
     let mut out = JobOptions::default();
-    for key in BOOLEAN_OPTIONS {
+    for (key, field) in BOOLEAN_OPTIONS {
         let Some(value) = o.get(key) else {
             continue;
         };
-        *boolean_option(&mut out, key) = Some(value.as_bool().ok_or("options")?);
+        *field(&mut out) = Some(value.as_bool().ok_or("options")?);
     }
     if let Some(v) = o.get("maxHeight") {
         out.max_height = Some(js_whole(v, 1.0, 100_000.0).ok_or("maxHeight")? as u32);

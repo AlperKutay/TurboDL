@@ -4,8 +4,8 @@
 use serde_json::{Value, json};
 use turbodl_core::api::{
     API_FILE, API_VERSION, ApiFile, ApiInfo, ApiLaunch, InstagramLoginResult, ListOptions,
-    ListRequest, api_features, parse_iso_time, parse_job_request, parse_list_request,
-    posix_is_absolute, win32_is_absolute,
+    ListRequest, api_features, parse_iso_time, parse_iso_time_ms, parse_job_request,
+    parse_list_request, posix_is_absolute, since_seconds, win32_is_absolute,
 };
 use turbodl_core::instagram::media::InstagramMediaKind;
 use turbodl_core::instagram::options::{JobOptions, ProfileSaveOptions};
@@ -108,6 +108,55 @@ fn reads_times_at_their_edges_as_javascript_does() {
         ("２０２６-10-01", None),
     ] {
         assert_eq!(parse_iso_time(input).as_deref(), expected, "{input:?}");
+    }
+}
+
+/// `parse_iso_time`'s time in ms, for what it reads, and nothing for what it refuses.
+#[test]
+fn gives_the_times_it_reads_in_ms() {
+    assert_eq!(
+        parse_iso_time_ms("2026-10-10T03:00+03:00"),
+        Some(1_791_590_400_000)
+    );
+    assert_eq!(parse_iso_time_ms("2026-10-10"), Some(1_791_590_400_000));
+    assert_eq!(
+        parse_iso_time_ms("0000-01-01T00:30:00+01:00"),
+        Some(-62_167_221_000_000)
+    );
+    assert_eq!(parse_iso_time_ms("2026-02-30"), None);
+    assert_eq!(parse_iso_time_ms("+010000-01-01T00:30:00.000Z"), None);
+}
+
+/// A post list's `since` (the text `parse_iso_time` kept) in Unix seconds, as the TS
+/// `Math.floor(Date.parse(since) / 1000)`: years written with six digits are read too, and a time before 1970 rounds
+/// down. Every value pinned with `node`.
+#[test]
+fn reads_a_lists_since_as_javascripts_date_parse_does() {
+    for (since, seconds) in [
+        ("2026-10-10T00:00:00.000Z", Some(1_791_590_400)),
+        ("-000001-12-31T23:30:00.000Z", Some(-62_167_221_000)),
+        ("+010000-01-01T00:30:00.000Z", Some(253_402_302_600)),
+        ("1969-12-31T23:59:59.500Z", Some(-1)),
+        ("1969-12-31T23:59:59.999Z", Some(-1)),
+        ("0000-01-01T00:00:00.000Z", Some(-62_167_219_200)),
+        ("-271821-04-20T00:00:00.000Z", Some(-8_640_000_000_000)),
+        ("+275760-09-13T00:00:00.000Z", Some(8_640_000_000_000)),
+        ("2026-10-10", Some(1_791_590_400)),
+        ("nonsense", None),
+        // what JS refuses, or what no JS date holds
+        ("-000000-01-01T00:00:00.000Z", None),
+        ("+275760-09-13T00:00:00.001Z", None),
+    ] {
+        assert_eq!(since_seconds(since), seconds, "{since}");
+    }
+    // each text `parse_iso_time` writes reads back as the time it was given
+    for input in ["0000-01-01T00:30:00+01:00", "9999-12-31T23:30:00-01:00"] {
+        let ms = parse_iso_time_ms(input).unwrap();
+        assert_eq!(
+            since_seconds(&parse_iso_time(input).unwrap()),
+            Some(ms.div_euclid(1000)),
+            "{input}"
+        );
     }
 }
 

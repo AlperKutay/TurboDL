@@ -164,6 +164,9 @@ pub struct Tweaks {
     pub profile_gate_on: Option<OpenHook<Option<watch::Receiver<bool>>>>,
     /// runs as a tagged page loads, by the number of the tagged page opened (from 1)
     pub tagged_load: Option<Arc<dyn Fn(usize) -> BoxFuture<'static, ()> + Send + Sync>>,
+    /// Post pages never answer until their read is called off (a list still reading; TS `hanging`): each is
+    /// logged as read, then holds.
+    pub posts_hang: bool,
 }
 
 /// What a page answers, by its username and the number of the page opened (from 1).
@@ -340,7 +343,7 @@ impl ProfilePages for Fake {
         &self,
         link: &InstagramLink,
         _cookies: Vec<BrowserCookie>,
-        _cancel: Option<&CancellationToken>,
+        cancel: Option<&CancellationToken>,
     ) -> FindOutcome {
         let shared = &self.0;
         let key = match link {
@@ -349,6 +352,13 @@ impl ProfilePages for Fake {
             _ => "other".to_string(),
         };
         shared.log().read.push((key.clone(), shared.now()));
+        if matches!(link, InstagramLink::Post { .. }) && shared.tweaks().posts_hang {
+            match cancel {
+                Some(cancel) => cancel.cancelled().await,
+                None => std::future::pending().await,
+            }
+            return FindOutcome::Failed("Cancelled.".into());
+        }
         let reading = shared.reading.fetch_add(1, Ordering::SeqCst) + 1;
         shared.most.fetch_max(reading, Ordering::SeqCst);
         // another read could start now, were the reads not one at a time

@@ -2,8 +2,9 @@
 //! `readPostInfo`): what the API and the bot send, saving nothing.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -487,6 +488,41 @@ pub(crate) fn iso_time_ms(ms: i64) -> Option<String> {
 }
 
 const DAY_MS: i64 = 86_400_000;
+
+/// What [`iso_time_ms`] writes: `toISOString`'s text, its year in four digits or, past 9999 or before 0, in six with
+/// a sign.
+static ISO_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^([+-][0-9]{6}|[0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})\.([0-9]{3})Z$",
+    )
+    .expect("iso text regex")
+});
+
+/// The time in ms of a text [`iso_time_ms`] writes (as JS `Date.parse` reads `toISOString`'s text); None for any
+/// other text, a day the calendar doesn't have included.
+pub(crate) fn iso_text_ms(text: &str) -> Option<i64> {
+    let c = ISO_TEXT.captures(text)?;
+    let part = |i: usize| c[i].parse::<i64>().ok();
+    let days = days_from_civil(part(1)?, part(2)?, part(3)?);
+    let ms = days.checked_mul(DAY_MS)?
+        + part(4)? * 3_600_000
+        + part(5)? * 60_000
+        + part(6)? * 1000
+        + part(7)?;
+    // a field out of its range (a 13th month, a 30th of February, 24 o'clock) writes another text
+    (iso_time_ms(ms).as_deref() == Some(text)).then_some(ms)
+}
+
+/// The day counted from 1970-01-01 of a proleptic Gregorian date (H. Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
 
 /// The proleptic Gregorian year, month and day of a day counted from 1970-01-01 (H. Hinnant's `civil_from_days`).
 fn civil_from_days(days: i64) -> (i64, i64, i64) {

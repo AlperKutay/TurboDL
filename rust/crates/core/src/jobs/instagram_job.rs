@@ -1,7 +1,8 @@
 //! Runs an Instagram link as a job (TS `jobs/instagram-job.ts`), into the app's Instagram folders: a post's, story's
 //! or highlight's items, a profile's backups (posts and highlights, signed out too; tagged posts, signed in), Saved's
 //! collections. Every page it reads waits for the jobs' read slot and the account's pace; nothing is asked while
-//! Instagram's slow-down holds. The API's post lists (`postsOnly`) come with the API's jobs.
+//! Instagram's slow-down holds. A posts-only job (the API's post lists) sends a profile's posts or one post instead,
+//! saving nothing ([`run_posts_job`]).
 //!
 //! "No browser" (`driver::NO_BROWSER`) reaches a job three ways, and each ends it with that text: a link's page that
 //! couldn't be opened, a backup run that ended with it, and Saved's collections page that couldn't be opened when the
@@ -19,6 +20,7 @@ use super::backup_follower::BackupFollower;
 use super::follow_downloads::{FollowOutcome, follow_downloads};
 use super::job_record::{JobOutcome, JobRecord};
 use super::model::JobReason;
+use super::posts_job::{UNFOLLOWED, run_posts_job};
 use super::registry::panic_text;
 use crate::format::format_bytes;
 use crate::instagram::agent::Agent;
@@ -92,6 +94,14 @@ fn called_off() -> StartResult {
 
 /// Runs an Instagram link as a job: a post's, story's or highlight's items, a profile's backups, Saved's collections.
 pub async fn run_instagram_job(job: JobRecord, link: InstagramLink, deps: InstagramJobDeps) {
+    let posts_only = job
+        .request()
+        .options
+        .as_ref()
+        .is_some_and(|o| o.posts_only == Some(true));
+    if posts_only {
+        return run_posts_job(job, link, deps, UNFOLLOWED).await;
+    }
     if deps.pacer.held() {
         return fail(&job, &deps, JobReason::RateLimited, SLOW_DOWN);
     }
