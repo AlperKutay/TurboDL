@@ -1,21 +1,31 @@
-//! The extension bridge's handlers: a thin adapter over `AppCore`, plus the helpers that turn an
-//! extension request into a download or a video page (port of the request half of
-//! `controller.ts`).
+//! The extension bridge's handlers and the jobs API's: a thin adapter over `AppCore`, plus the
+//! helpers that turn an extension request into a download or a video page (port of the request
+//! half of `controller.ts` and its `apiHandlers`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
-use turbodl_core::bridge::BridgeHandlers;
-use turbodl_core::consts::EXTENSION_ORIGIN;
+use futures_util::FutureExt;
+use turbodl_core::api::{
+    API_VERSION, ApiInfo, InstagramLoginResult, ParsedListRequest, api_features,
+};
+use turbodl_core::bridge::{ApiHandlers, BridgeHandlers};
+use turbodl_core::consts::{APP_ID, EXTENSION_ORIGIN};
+use turbodl_core::instagram::profile_list::ProfileListView;
+use turbodl_core::jobs::job_record::{JobListener, JobOutcome, JobRecord, Unsubscribe};
+use turbodl_core::jobs::model::{Job, JobReason, JobRequest};
+use turbodl_core::jobs::registry::{Jobs, JobsOptions};
 use turbodl_core::model::{
     BridgeConfig, Category, DownloadRequest, DownloadResponse, MediaRequest,
 };
 
 use crate::core::{AppCore, QUITTING};
 
-/// What the bridge calls. Holds the core weakly: the core owns the bridge.
+/// What the bridge calls, the jobs API included. Holds the core weakly: the core owns the bridge.
+/// Once the core is gone (the app quits) the API lets nobody in and starts nothing.
+#[derive(Clone)]
 pub struct BridgeAdapter {
     core: Weak<AppCore>,
     version: String,
@@ -124,6 +134,107 @@ impl BridgeHandlers for BridgeAdapter {
             Some(core) => core.handle_media_request(req).await,
             None => Err(QUITTING.to_string()),
         }
+    }
+
+    fn api(&self) -> Option<Arc<dyn ApiHandlers>> {
+        Some(Arc::new(self.clone()))
+    }
+}
+
+/// A job asked for once the app is gone: ended at once, kept nowhere.
+fn quitting_job(request: JobRequest) -> Job {
+    let jobs = Jobs::new(JobsOptions::new(Arc::new(|job: JobRecord| {
+        async move { job.end(JobOutcome::failed(JobReason::Error, QUITTING)) }.boxed()
+    })));
+    jobs.create(request)
+}
+
+/// TS `apiHandlers`, through `AppCore`.
+#[async_trait]
+impl ApiHandlers for BridgeAdapter {
+    fn token(&self) -> String {
+        // none once the app is gone: nobody is let in
+        self.core
+            .upgrade()
+            .map(|core| core.api_token())
+            .unwrap_or_default()
+    }
+
+    async fn info(&self) -> ApiInfo {
+        match self.core.upgrade() {
+            Some(core) => core.api_info().await,
+            None => ApiInfo {
+                app: APP_ID.to_string(),
+                version: self.version.clone(),
+                api: API_VERSION,
+                instagram: InstagramLoginResult {
+                    signed_in: false,
+                    username: None,
+                },
+                features: api_features(false),
+            },
+        }
+    }
+
+    fn create_job(&self, request: JobRequest) -> Job {
+        match self.core.upgrade() {
+            Some(core) => core.create_job(request),
+            None => quitting_job(request),
+        }
+    }
+
+    fn jobs(&self) -> Vec<Job> {
+        self.core
+            .upgrade()
+            .map(|core| core.jobs())
+            .unwrap_or_default()
+    }
+
+    fn job(&self, id: &str) -> Option<Job> {
+        self.core.upgrade()?.job(id)
+    }
+
+    fn cancel_job(&self, id: &str) -> Option<Job> {
+        self.core.upgrade()?.cancel_job(id)
+    }
+
+    fn follow(&self, id: &str, listener: JobListener) -> Option<(Job, Unsubscribe)> {
+        self.core.upgrade()?.follow_job(id, listener)
+    }
+
+    async fn instagram_login(&self) -> Result<InstagramLoginResult, String> {
+        let core = self.core.upgrade().ok_or(QUITTING)?;
+        core.instagram_login().await
+    }
+
+    async fn instagram_logout(&self) -> Result<(), String> {
+        let core = self.core.upgrade().ok_or(QUITTING)?;
+        core.instagram_sign_out().await
+    }
+
+    fn list(&self) -> Option<ProfileListView> {
+        self.core.upgrade()?.profile_list()
+    }
+
+    async fn start_list(&self, request: ParsedListRequest) -> Result<(), String> {
+        let core = self.core.upgrade().ok_or(QUITTING)?;
+        core.begin_profile_list(request).await
+    }
+
+    async fn stop_list(&self) {
+        if let Some(core) = self.core.upgrade() {
+            core.stop_profile_list().await;
+        }
+    }
+
+    async fn continue_list(&self) -> Result<(), String> {
+        let core = self.core.upgrade().ok_or(QUITTING)?;
+        core.continue_profile_list().await
+    }
+
+    async fn close_list(&self) -> Result<(), String> {
+        let core = self.core.upgrade().ok_or(QUITTING)?;
+        core.close_profile_list().await
     }
 }
 

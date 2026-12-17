@@ -89,6 +89,23 @@ impl ShowServer {
     }
 }
 
+/// The file a headless run (`--headless`) keeps its process id in, as decimal text, so whoever
+/// started it (a test, a script, a command-line client that started it through `api.json`) can
+/// stop it: a headless copy has no window or tray to quit from. Never part of `api.json`.
+pub const PID_FILE: &str = "turbodl.pid";
+
+/// Writes this process's id to the data folder (which this copy has locked), whole or not at all.
+pub fn write_pid_file(data_dir: &Path) -> io::Result<()> {
+    let temp = data_dir.join(format!("{PID_FILE}.tmp"));
+    write_private(&temp, std::process::id().to_string().as_bytes())?;
+    std::fs::rename(&temp, data_dir.join(PID_FILE))
+}
+
+/// Removes the pid file at quit, while this copy still holds the data folder.
+pub fn remove_pid_file(data_dir: &Path) {
+    let _ = std::fs::remove_file(data_dir.join(PID_FILE));
+}
+
 /// Writes a file only its owner can read on Unix (on Windows the data folder's ACL, the user's
 /// profile, already does that).
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {

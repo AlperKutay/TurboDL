@@ -12,7 +12,7 @@
 //! # Sign-out
 //!
 //! Every sign-out is `SavedService::sign_out`, whose hook ([`released_at_sign_out`]) lets go of the profile pages
-//! opened with the session. A later sign-out path (the API's, the bot's) calls it and gets the pages' release with it.
+//! opened with the session. The API's logout is [`AppCore::instagram_sign_out`] too (the bot's will be).
 
 use std::io;
 use std::path::Path;
@@ -28,7 +28,6 @@ use turbodl_core::instagram::backups::{Backups, BackupsDeps};
 use turbodl_core::instagram::driver::SignInWindow;
 use turbodl_core::instagram::lane::{InstagramLane, LaneDeps};
 use turbodl_core::instagram::ledger::LedgerStore;
-use turbodl_core::instagram::links::parse_instagram_link;
 use turbodl_core::instagram::pacer::InstagramPacer;
 use turbodl_core::instagram::profile_index::ProfileIndex;
 use turbodl_core::instagram::profile_list::ProfileListView;
@@ -38,16 +37,17 @@ use turbodl_core::instagram::saved_service::{
     InstagramAccount, SavedService, SavedServiceDeps, SessionGate, SharedSession, SignOutHook,
 };
 use turbodl_core::instagram::session::InstagramSession;
-use turbodl_core::jobs::instagram_job::{InstagramJobDeps, run_instagram_job};
-use turbodl_core::jobs::job_record::{JobOutcome, JobRecord};
+use turbodl_core::jobs::instagram_job::InstagramJobDeps;
+use turbodl_core::jobs::job_record::JobRecord;
 use turbodl_core::jobs::list_jobs::{ListDeps, ProfileListFile};
-use turbodl_core::jobs::model::JobReason;
 use turbodl_core::jobs::profile_lists::ProfileLists;
 use turbodl_core::jobs::registry::{Jobs, JobsOptions};
 use turbodl_core::jobs::screen_job::{ScreenBackupView, ScreenBackups, ScreenBackupsDeps};
+use turbodl_core::jobs::web_job::WebJobDeps;
 use turbodl_core::manager::DownloadManager;
 use turbodl_core::model::BrowserCookie;
 
+use super::api::run_job;
 use super::instagram_picker::Pickers;
 use super::{AppCore, CoreEvent, QUITTING, lock};
 use crate::instagram::pictures::PictureFetch;
@@ -61,9 +61,6 @@ use crate::settings_io::SharedSettings;
 pub(crate) const SESSION_FILE: &str = "instagram-session.bin";
 /// TS `shutdown`: how long the quit waits for the list to stop, and then for a backup's item in flight.
 const QUIT_STEP: Duration = Duration::from_secs(3);
-/// TS `runJob`: what a job of an address TurboDL doesn't read answers (this build runs Instagram's jobs only).
-const NOT_INSTAGRAM: &str =
-    "TurboDL opens Instagram posts, reels, stories, highlights, profiles and Saved.";
 
 /// The session as loaded at start, off the runtime's threads (it may ask the keyring).
 pub(crate) struct LoadedSession {
@@ -134,7 +131,7 @@ pub(crate) struct Instagram {
     pub(crate) saved: SavedService,
     pub(crate) profiles: ProfileService,
     pub(crate) screen: ScreenBackups,
-    /// The jobs a list's profiles and the screens' profile backups run as (the API's too, later).
+    /// Every job: the API's, a list's profiles and the screens' profile backups (`core/api.rs`'s `run_job`).
     pub(crate) jobs: Jobs,
     pub(crate) lists: ProfileLists,
     pub(crate) list_file: Arc<ProfileListFile>,
@@ -156,6 +153,8 @@ pub(crate) struct Wiring<'a> {
     pub data_dir: &'a Path,
     pub settings: SharedSettings,
     pub manager: Arc<DownloadManager>,
+    /// What the jobs of links that aren't Instagram's run with.
+    pub web: WebJobDeps,
 }
 
 impl Instagram {
@@ -169,6 +168,7 @@ impl Instagram {
             data_dir,
             settings,
             manager,
+            web,
         } = w;
         let signed_in = loaded.session.signed_in();
         let session: SharedSession = Arc::new(RwLock::new(loaded.session));
@@ -275,14 +275,7 @@ impl Instagram {
         let jobs = Jobs::new(JobsOptions {
             now: Some(now_ms.clone()),
             ..JobsOptions::new(Arc::new(move |job: JobRecord| {
-                let deps = job_deps.clone();
-                async move {
-                    match parse_instagram_link(&job.request().url) {
-                        Some(link) => run_instagram_job(job, link, deps).await,
-                        None => job.end(JobOutcome::failed(JobReason::Unsupported, NOT_INSTAGRAM)),
-                    }
-                }
-                .boxed()
+                run_job(job, job_deps.clone(), web.clone()).boxed()
             }))
         });
         let screen = ScreenBackups::new(ScreenBackupsDeps {

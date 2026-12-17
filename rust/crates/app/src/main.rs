@@ -14,6 +14,10 @@
 //! Release builds have no console, so what stops the app is also said in a message box, except
 //! in `--headless` runs. A bridge that can't bind doesn't stop the app: the window's banner says
 //! why.
+//!
+//! `api.json` tells the API's clients to start this exe in the mode it runs in (`--hidden`, or
+//! `--headless` for a headless run), never with its `--port`. A headless run also keeps its
+//! process id in `<data dir>/turbodl.pid` (`instance::PID_FILE`) until it quits.
 
 // a window app: no console window next to it on Windows (debug builds keep theirs for the logs)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -33,6 +37,7 @@ use turbodl_app::native_host::{
 use turbodl_app::power::{Platform, PowerAction, PowerCommand, PowerRunner, power_command};
 use turbodl_app::ui::{self, WindowCommand, WindowRemote, tray::Tray};
 use turbodl_app::{clipboard, notify};
+use turbodl_core::launch::{client_launch, system_env};
 
 struct Args {
     port: Option<u16>,
@@ -116,6 +121,14 @@ fn main() {
         launch_at_login: system_launch_at_login(),
         power: power_runner(args.headless),
         instagram: plan.platform(&paths.data_dir),
+        launch: Some(client_launch(
+            Platform::current(),
+            &std::env::current_exe()
+                .map(|exe| exe.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            &system_env(),
+            args.headless,
+        )),
         ..StartOptions::default()
     };
     let data_dir = paths.data_dir.clone();
@@ -155,6 +168,10 @@ fn main() {
 
     let mut window_error = None;
     if args.headless {
+        // only the copy holding the data folder gets here
+        if let Err(err) = instance::write_pid_file(&data_dir) {
+            eprintln!("Could not write {}: {err}", instance::PID_FILE);
+        }
         let quit_request = core.quit_request();
         runtime.block_on(async {
             let ctrl_c = async {
@@ -169,6 +186,7 @@ fn main() {
                 () = quit_request => {}
             }
         });
+        instance::remove_pid_file(&data_dir);
     } else {
         let remote: Arc<OnceLock<WindowRemote>> = Arc::default();
         let server = ShowServer::start(&data_dir, {
