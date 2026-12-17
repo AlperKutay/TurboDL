@@ -43,7 +43,7 @@ fn info() -> ApiInfo {
             signed_in: false,
             username: None,
         },
-        features: vec!["posts".into()],
+        features: api_features(false),
     }
 }
 
@@ -127,9 +127,10 @@ impl ApiHandlers for Fake {
         let id = format!("job{}", self.jobs.lock().unwrap().len() + 1);
         self.add(&id, JobState::Queued).view()
     }
+    /// Newest first, as the app's registry gives them.
     fn jobs(&self) -> Vec<Job> {
         let jobs = self.jobs.lock().unwrap();
-        jobs.iter().map(JobRecord::view).collect()
+        jobs.iter().rev().map(JobRecord::view).collect()
     }
     fn job(&self, id: &str) -> Option<Job> {
         Some(self.record(id)?.view())
@@ -626,7 +627,13 @@ async fn keeps_a_websites_preflight_out() {
             },
         )
         .await;
-    assert_eq!(res.status, 403);
+    assert_eq!((res.status, res.json), (403, json!({"error": "origin"})));
+    // the website's origin is never echoed back
+    assert_eq!(
+        header(&res.headers, "access-control-allow-origin"),
+        Some(EXTENSION_ORIGIN)
+    );
+    assert_eq!(header(&res.headers, "access-control-allow-methods"), None);
 }
 
 #[tokio::test]
@@ -637,6 +644,113 @@ async fn keeps_the_extensions_routes_behind_their_origin_rule() {
         .await;
     assert_eq!((res.status, res.json), (403, json!({"error": "origin"})));
     assert!(f.app.downloads.lock().unwrap().is_empty());
+}
+
+/// The extension's Origin (Chromium's or the Firefox build's) never stands in for the token on the API's routes.
+#[tokio::test]
+async fn the_extensions_origin_still_needs_the_token() {
+    let f = fixture().await;
+    let firefox = "moz-extension://0123abcd-0123-4abc-8def-0123456789ab";
+    for origin in [EXTENSION_ORIGIN, firefox] {
+        for token in [Some(None), Some(Some("wrong"))] {
+            let res = f
+                .call(
+                    "/v1/info",
+                    Call {
+                        origin: Some(origin),
+                        token,
+                        ..Call::default()
+                    },
+                )
+                .await;
+            assert_eq!(
+                (res.status, res.json),
+                (403, json!({"error": "token"})),
+                "{origin} {token:?}"
+            );
+        }
+    }
+    let create = f
+        .post_with(
+            "/v1/jobs",
+            json!({"url": "https://example.com/a.zip"}),
+            Call {
+                origin: Some(EXTENSION_ORIGIN),
+                token: Some(None),
+                ..Call::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        (create.status, create.json),
+        (403, json!({"error": "token"}))
+    );
+    let start = f
+        .post_with(
+            "/v1/lists",
+            json!({"profiles": ["a"]}),
+            Call {
+                origin: Some(EXTENSION_ORIGIN),
+                token: Some(None),
+                ..Call::default()
+            },
+        )
+        .await;
+    assert_eq!((start.status, start.json), (403, json!({"error": "token"})));
+    let close = f
+        .del(
+            "/v1/lists/current",
+            Call {
+                origin: Some(EXTENSION_ORIGIN),
+                token: Some(None),
+                ..Call::default()
+            },
+        )
+        .await;
+    assert_eq!((close.status, close.json), (403, json!({"error": "token"})));
+    assert!(f.fake().requests().is_empty());
+    assert!(f.fake().list_requests().is_empty());
+}
+
+/// With the API on, the extension's own routes answer as before, with no token.
+#[tokio::test]
+async fn keeps_the_extensions_routes_working_with_the_api_on() {
+    let f = fixture().await;
+    let ext = |method: &'static str| Call {
+        method: Some(method),
+        origin: Some(EXTENSION_ORIGIN),
+        token: Some(None),
+        ..Call::default()
+    };
+    let ping = f.call("/v1/ping", ext("GET")).await;
+    assert_eq!(
+        (ping.status, ping.json),
+        (200, json!({"app": "turbodl", "version": "1.2.3"}))
+    );
+    let download = f
+        .post_with(
+            "/v1/downloads",
+            json!({"url": "https://example.com/a.zip"}),
+            ext("POST"),
+        )
+        .await;
+    assert_eq!(
+        (download.status, download.json),
+        (202, json!({"accepted": true}))
+    );
+    let downloads = f.app.downloads.lock().unwrap().clone();
+    assert_eq!(downloads.len(), 1);
+    assert_eq!(downloads[0].url, "https://example.com/a.zip");
+    let preflight = f.call("/v1/downloads", ext("OPTIONS")).await;
+    assert_eq!(preflight.status, 204);
+    for (name, value) in [
+        ("access-control-allow-origin", EXTENSION_ORIGIN),
+        ("access-control-allow-methods", "GET, POST"),
+        ("access-control-allow-headers", "Content-Type"),
+        ("access-control-max-age", "600"),
+    ] {
+        assert_eq!(header(&preflight.headers, name), Some(value), "{name}");
+    }
 }
 
 /// Only the lists take DELETE, and nothing takes PUT: those go the extension's way, where no Origin is refused.
@@ -1154,6 +1268,8 @@ async fn names_the_features_in_info() {
     let f = fixture().await;
     let features = f.get("/v1/info").await.json["features"].clone();
     assert!(features.as_array().unwrap().contains(&json!("posts")));
+    // the app's own list, as the fake hands it over
+    assert_eq!(features, json!(api_features(false)));
 }
 
 #[tokio::test]
@@ -1248,13 +1364,19 @@ async fn answers_404_for_a_jobs_routes_with_the_wrong_method_or_shape() {
 async fn lists_jobs_newest_first_as_the_app_gives_them() {
     let f = fixture().await;
     assert_eq!(f.get("/v1/jobs").await.json, json!({"jobs": []}));
-    f.fake().add("a", JobState::Running);
+    f.fake().add("b", JobState::Running);
+    f.fake().add("a", JobState::Done);
+    f.fake().add("c", JobState::Queued);
     let res = f.get("/v1/jobs").await;
     assert_eq!(res.status, 200);
-    assert_eq!(
-        res.json,
-        json!({"jobs": [serde_json::to_value(f.fake().job("a").unwrap()).unwrap()]})
-    );
+    let ids: Vec<&str> = res.json["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| j["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["c", "a", "b"]);
+    assert_eq!(res.json, json!({"jobs": f.fake().jobs()}));
 }
 
 #[tokio::test]
