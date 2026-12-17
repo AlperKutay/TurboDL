@@ -3,6 +3,7 @@
 //! options, and a download manager whose HTTP downloads are real and whose stream downloads hold until paused.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -258,6 +259,18 @@ async fn ended(job: &JobRecord) -> Job {
         .expect("the job didn't end")
 }
 
+/// Awaits `work` a bounded while: what never ends fails the test rather than hanging it.
+async fn finish<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(20), work)
+        .await
+        .expect("it didn't end")
+}
+
+/// A spawned run's end, a bounded while.
+async fn joined(run: tokio::task::JoinHandle<()>) {
+    finish(run).await.unwrap();
+}
+
 async fn until(check: impl Fn() -> bool) {
     for _ in 0..1000 {
         if check() {
@@ -309,7 +322,7 @@ async fn downloads_a_file_into_its_categorys_folder_and_reports_its_path() {
     let r = rig().await;
     r.zip("/files/a.zip", 7);
     let job = new_job(request(r.server.url("/files/a.zip"), None, None), "j1");
-    run_web_job(job.clone(), r.deps()).await;
+    finish(run_web_job(job.clone(), r.deps())).await;
     let last = ended(&job).await;
     assert_eq!((last.state, last.kind), (JobState::Done, JobKind::File));
     assert_eq!(last.files, [r.path(&["cat", "archives", "a.zip"])]);
@@ -325,7 +338,7 @@ async fn uses_dir_and_a_name_made_safe_for_a_file_name() {
         request(r.server.url("/files/a.zip"), Some(&out), Some("a/b:c.zip")),
         "j1",
     );
-    run_web_job(job.clone(), r.deps()).await;
+    finish(run_web_job(job.clone(), r.deps())).await;
     let files = ended(&job).await.files;
     let expected = Path::new(&out)
         .join(sanitize_filename("a/b:c.zip"))
@@ -349,7 +362,7 @@ async fn falls_back_to_a_usable_name_when_the_given_one_is_empty_dots_or_a_devic
             request(r.server.url("/files/a.zip"), Some(&out), Some(name)),
             "j1",
         );
-        run_web_job(job.clone(), r.deps()).await;
+        finish(run_web_job(job.clone(), r.deps())).await;
         let last = ended(&job).await;
         assert_eq!(last.state, JobState::Done, "{name}: {last:?}");
         let file = Path::new(&last.files[0]);
@@ -385,7 +398,7 @@ async fn makes_a_media_name_safe_and_keeps_it_inside_dir() {
         assert!(!record.filename.contains(['\\', '/', ':']));
         assert_eq!(record.filename, expected);
         job.cancel();
-        run.await.unwrap();
+        joined(run).await;
         assert_eq!(ended(&job).await.state, JobState::Cancelled);
         assert!(r.manager.list().is_empty());
     }
@@ -396,7 +409,7 @@ async fn makes_a_media_name_safe_and_keeps_it_inside_dir() {
 async fn fails_not_found_for_a_404() {
     let r = rig().await;
     let job = new_job(request(r.server.url("/missing.zip"), None, None), "j1");
-    run_web_job(job.clone(), r.deps()).await;
+    finish(run_web_job(job.clone(), r.deps())).await;
     let last = ended(&job).await;
     assert_eq!(
         (last.state, last.reason),
@@ -420,7 +433,7 @@ async fn fails_with_a_message_when_dir_cant_be_created() {
         request(r.server.url("/files/a.zip"), Some(&dir), None),
         "j1",
     );
-    run_web_job(job.clone(), r.deps()).await;
+    finish(run_web_job(job.clone(), r.deps())).await;
     let last = ended(&job).await;
     assert_eq!(
         (last.state, last.reason),
@@ -459,7 +472,7 @@ async fn turns_a_page_into_one_stream_download_of_its_best_quality() {
     }
     assert_eq!(job.view().kind, JobKind::Media);
     job.cancel();
-    run.await.unwrap();
+    joined(run).await;
     assert_eq!(ended(&job).await.state, JobState::Cancelled);
     r.close().await;
 }
@@ -489,7 +502,7 @@ async fn takes_the_highest_quality_not_above_max_height_and_mp3_with_audio() {
         other => panic!("not a yt-dlp stream: {other:?}"),
     }
     small.cancel();
-    small_run.await.unwrap();
+    joined(small_run).await;
 
     let audio = new_job(
         with_options(
@@ -510,7 +523,7 @@ async fn takes_the_highest_quality_not_above_max_height_and_mp3_with_audio() {
     );
     assert_eq!(second.stream.as_ref().unwrap().output, StreamOutput::Mp3);
     audio.cancel();
-    audio_run.await.unwrap();
+    joined(audio_run).await;
     r.close().await;
 }
 
@@ -525,7 +538,7 @@ async fn fails_unsupported_with_yt_dlps_message_for_a_page_it_cant_read() {
         },
     );
     let job = new_job(request(r.server.url("/error"), None, None), "j1");
-    run_web_job(job.clone(), r.deps()).await;
+    finish(run_web_job(job.clone(), r.deps())).await;
     let last = ended(&job).await;
     assert_eq!(
         (last.state, last.reason),
@@ -567,7 +580,7 @@ async fn downloads_an_m3u8_address_as_an_hls_stream_not_as_a_file() {
     ));
     assert_eq!(job.view().kind, JobKind::Media);
     job.cancel();
-    run.await.unwrap();
+    joined(run).await;
     r.close().await;
 }
 
@@ -610,13 +623,14 @@ async fn lets_at_most_3_jobs_probe_at_once_one_cancelled_while_it_waits_for_a_pl
         .map(|job| spawn_run(job, deps.clone()))
         .collect();
     until(|| step.entered.load(Ordering::SeqCst) == 3).await;
+    // a while for a 4th to come in, were the gate letting one through: nothing to await for what must not happen
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(step.now.load(Ordering::SeqCst), 3);
     jobs[4].cancel();
     assert_eq!(ended(&jobs[4]).await.state, JobState::Cancelled);
     step.open();
     for run in runs {
-        run.await.unwrap();
+        joined(run).await;
     }
     assert_eq!(step.most.load(Ordering::SeqCst), 3);
     let expected: Vec<String> = (0..4)
@@ -674,6 +688,9 @@ async fn counts_a_job_asking_yt_dlp_for_a_page_the_same_as_one_probing() {
     until(|| step.now.load(Ordering::SeqCst) == 3).await;
     let file = new_job(request(r.server.url("/files/a.zip"), None, None), "f");
     let file_run = spawn_run(&file, deps.clone());
+    // the file job is at the gate once it runs; then a while for its probe, were it let through: nothing to await
+    // for what must not happen
+    until(|| file.view().state == JobState::Running).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
         !probed
@@ -682,7 +699,7 @@ async fn counts_a_job_asking_yt_dlp_for_a_page_the_same_as_one_probing() {
             .contains(&r.server.url("/files/a.zip"))
     );
     step.open();
-    file_run.await.unwrap();
+    joined(file_run).await;
     assert_eq!(ended(&file).await.state, JobState::Done);
     assert_eq!(step.most.load(Ordering::SeqCst), 3);
     // the pages' downloads hold until they are cancelled
@@ -691,7 +708,7 @@ async fn counts_a_job_asking_yt_dlp_for_a_page_the_same_as_one_probing() {
         job.cancel();
     }
     for run in page_runs {
-        run.await.unwrap();
+        joined(run).await;
     }
     r.close().await;
 }
@@ -709,7 +726,7 @@ async fn fails_sign_in_required_with_the_hint_for_a_page_that_needs_a_sign_in() 
         },
     );
     let job = new_job(request(r.server.url("/login"), None, None), "j1");
-    run_web_job(job.clone(), r.deps()).await;
+    finish(run_web_job(job.clone(), r.deps())).await;
     let last = ended(&job).await;
     assert_eq!(
         (last.state, last.reason, last.kind),
@@ -721,7 +738,9 @@ async fn fails_sign_in_required_with_the_hint_for_a_page_that_needs_a_sign_in() 
     );
     assert_eq!(
         last.error.as_deref(),
-        Some(turbodl_core::media::ytdlp::login_hint("", false).as_str())
+        Some(
+            "This video requires signing in (age limit, membership or bot check). Open the video in your browser while signed in and send it with the TurboDL button; your browser session will be used."
+        )
     );
     r.close().await;
 }
@@ -736,7 +755,7 @@ async fn ends_cancelled_stopped_when_its_download_is_paused_in_the_app() {
     let id = r.manager.list()[0].record.id.clone();
     until(|| r.manager.get(&id).unwrap().status == DownloadStatus::Downloading).await;
     r.manager.pause(&[id]);
-    run.await.unwrap();
+    joined(run).await;
     let last = ended(&job).await;
     assert_eq!(
         (last.state, last.reason, last.error.as_deref()),
@@ -746,5 +765,123 @@ async fn ends_cancelled_stopped_when_its_download_is_paused_in_the_app() {
             Some("A download was paused in TurboDL.")
         )
     );
+    r.close().await;
+}
+
+/// The job's cancel reaches its probe and yt-dlp (unlike the TS, which lets them finish): a job cancelled while it
+/// probes, or while yt-dlp reads its page, ends cancelled at once, with no reason and no error, and the place it held
+/// goes to the job waiting for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_cancelled_while_it_probes_ends_cancelled_and_its_place_goes_to_the_next() {
+    let r = rig().await;
+    r.zip("/files/held.zip", 1);
+    r.zip("/files/next.zip", 2);
+    let saw_cancel = Arc::new(AtomicUsize::new(0));
+    let probing = Arc::new(AtomicUsize::new(0));
+    let base = r.deps();
+    let held_url = r.server.url("/files/held.zip");
+    let deps = WebJobDeps {
+        slots: Gate::new(1),
+        probe: Arc::new({
+            let (saw_cancel, probing, probe) =
+                (saw_cancel.clone(), probing.clone(), base.probe.clone());
+            move |url, cancel| {
+                let (saw_cancel, probing, probe) =
+                    (saw_cancel.clone(), probing.clone(), probe.clone());
+                let held = url == held_url;
+                async move {
+                    if held {
+                        probing.fetch_add(1, Ordering::SeqCst);
+                        // held until the job's cancel reaches the probe
+                        cancel.cancelled().await;
+                        saw_cancel.fetch_add(1, Ordering::SeqCst);
+                    }
+                    probe(url, cancel).await
+                }
+                .boxed()
+            }
+        }),
+        ..base
+    };
+    let held = new_job(request(r.server.url("/files/held.zip"), None, None), "held");
+    let next = new_job(request(r.server.url("/files/next.zip"), None, None), "next");
+    let held_run = spawn_run(&held, deps.clone());
+    until(|| probing.load(Ordering::SeqCst) == 1).await;
+    let next_run = spawn_run(&next, deps.clone());
+    until(|| next.view().state == JobState::Running).await;
+    held.cancel();
+    joined(held_run).await;
+    let last = finish(held.ended()).await;
+    assert_eq!(
+        (last.state, last.reason, last.error),
+        (JobState::Cancelled, None, None)
+    );
+    assert_eq!(saw_cancel.load(Ordering::SeqCst), 1);
+    joined(next_run).await;
+    assert_eq!(finish(next.ended()).await.state, JobState::Done);
+    assert_eq!(r.manager.list().len(), 1);
+    r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_cancelled_while_yt_dlp_reads_its_page_ends_cancelled_and_its_place_goes_to_the_next()
+{
+    let r = rig().await;
+    // the fake yt-dlp sleeps a minute on `/sleep`, unless it is killed
+    r.server.set_file(
+        "/sleep",
+        FileSpec {
+            content_type: Some("text/html".into()),
+            ..FileSpec::new(b"<html></html>".to_vec())
+        },
+    );
+    r.zip("/files/next.zip", 2);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let saw_cancel = Arc::new(AtomicUsize::new(0));
+    let base = r.deps();
+    let deps = WebJobDeps {
+        slots: Gate::new(1),
+        media_info: Arc::new({
+            let (asked, saw_cancel, media_info) =
+                (asked.clone(), saw_cancel.clone(), base.media_info.clone());
+            move |page_url, cancel| {
+                let (asked, saw_cancel, media_info) =
+                    (asked.clone(), saw_cancel.clone(), media_info.clone());
+                async move {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    let read = media_info(page_url, cancel.clone()).await;
+                    if cancel.is_cancelled() {
+                        saw_cancel.fetch_add(1, Ordering::SeqCst);
+                    }
+                    read
+                }
+                .boxed()
+            }
+        }),
+        ..base
+    };
+    let page = new_job(request(r.server.url("/sleep"), None, None), "page");
+    let next = new_job(request(r.server.url("/files/next.zip"), None, None), "next");
+    let page_run = spawn_run(&page, deps.clone());
+    until(|| asked.load(Ordering::SeqCst) == 1).await;
+    let next_run = spawn_run(&next, deps.clone());
+    until(|| next.view().state == JobState::Running).await;
+    let started = std::time::Instant::now();
+    page.cancel();
+    joined(page_run).await;
+    // yt-dlp was killed, not waited for (it sleeps a minute)
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
+    let last = finish(page.ended()).await;
+    assert_eq!(
+        (last.state, last.reason, last.error, last.kind),
+        (JobState::Cancelled, None, None, JobKind::Media)
+    );
+    assert_eq!(saw_cancel.load(Ordering::SeqCst), 1);
+    joined(next_run).await;
+    assert_eq!(finish(next.ended()).await.state, JobState::Done);
     r.close().await;
 }

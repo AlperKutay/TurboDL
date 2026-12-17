@@ -82,10 +82,10 @@ fn media_name(name: &str, download: &NewDownload) -> String {
         .map_or("", |dot| &download.filename[dot..]);
     let safe = sanitize_filename(name);
     let (base, ext) = split_ext(&safe);
-    if ext.to_lowercase() == wanted {
-        return safe.clone();
+    if ext.to_lowercase() != wanted {
+        return format!("{base}{wanted}");
     }
-    format!("{base}{wanted}")
+    safe
 }
 
 /// A stream's title: its address's last path segment without its extension, else "video".
