@@ -490,7 +490,12 @@ async fn runs_an_instagram_link_as_an_instagram_job_and_cancels_it() {
         .await;
     assert_eq!(body["job"]["kind"], "instagramProfile", "{body}");
     let id = body["job"]["id"].as_str().unwrap().to_string();
-    // a post list waits for someone to follow it: nobody does, so it is still there to cancel
+    // a post list waits for someone to follow it: the app attaches no follower of its own, so it reads nothing
+    // (nothing to await for what must not happen)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, job) = app.call(Method::GET, &format!("/v1/jobs/{id}"), None).await;
+    assert_eq!(job["job"]["state"], "running", "{job}");
+    assert_eq!(job["job"]["progress"]["done"], 0, "{job}");
     let (status, cancelled) = app
         .call(Method::POST, &format!("/v1/jobs/{id}/cancel"), None)
         .await;
@@ -499,6 +504,96 @@ async fn runs_an_instagram_link_as_an_instagram_job_and_cancels_it() {
     let end = events_of(&app, &id).await.pop().unwrap();
     assert_eq!(end["job"]["state"], "cancelled", "{end}");
     app.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_list_starts_once_a_client_follows_it_and_streams_its_posts() {
+    let app = Start {
+        platform: Arc::new(DemoPlatform::new("http://127.0.0.1:9", false)),
+        ..Start::new()
+    }
+    .run()
+    .await;
+    let (_, body) = app
+        .call(
+            Method::POST,
+            "/v1/jobs",
+            // the demo's post pages carry no times, and a list ends after 3 such pages in a row (as in the TS): 2
+            Some(json!({ "url": "https://www.instagram.com/demo.open/", "options": { "postsOnly": true, "limit": 2 } })),
+        )
+        .await;
+    let id = body["job"]["id"].as_str().unwrap().to_string();
+    let events = events_of(&app, &id).await;
+    let posts: Vec<&str> = events
+        .iter()
+        .filter(|e| e["type"] == "post")
+        .map(|e| e["post"]["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(posts, ["DO1", "DO2"], "{events:?}");
+    let end = events.last().unwrap();
+    assert_eq!(
+        (
+            &end["type"],
+            &end["job"]["state"],
+            &end["job"]["progress"]["done"]
+        ),
+        (&json!("end"), &json!("done"), &json!(2)),
+        "{end}"
+    );
+    assert!(
+        app.core.snapshot().downloads.is_empty(),
+        "a post list downloads nothing"
+    );
+    app.quit().await;
+}
+
+/// The web jobs share 3 places for probing (TS `webSlots`): 5 file links whose probes each take a while reach the
+/// server 3 at a time, and all end.
+#[tokio::test(flavor = "multi_thread")]
+async fn lets_at_most_3_web_jobs_probe_at_once_across_the_apps_jobs() {
+    let server = TestServer::start().await;
+    for i in 0..5 {
+        server.set_file(
+            &format!("/slow/{i}.zip"),
+            FileSpec {
+                status: Some(404),
+                delay: Some(Duration::from_millis(1500)),
+                ..FileSpec::new(Vec::new())
+            },
+        );
+    }
+    let app = start().await;
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let (_, body) = app
+            .call(
+                Method::POST,
+                "/v1/jobs",
+                Some(json!({ "url": server.url(&format!("/slow/{i}.zip")) })),
+            )
+            .await;
+        ids.push(body["job"]["id"].as_str().unwrap().to_string());
+    }
+    for _ in 0..500 {
+        if server.requests().len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // a while for a 4th to come in, were each job given its own places (nothing to await for what must not happen)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(server.requests().len(), 3);
+    for id in &ids {
+        let end = events_of(&app, id).await.pop().unwrap();
+        assert_eq!(
+            (&end["job"]["state"], &end["job"]["reason"]),
+            (&json!("failed"), &json!("notFound")),
+            "{end}"
+        );
+    }
+    assert_eq!(server.requests().len(), 5);
+    app.quit().await;
+    server.close().await;
 }
 
 // ---- lists ----
@@ -628,9 +723,9 @@ async fn info_names_the_account_only_when_signed_in() {
     }
     .run()
     .await;
-    // signed in from the start; the name comes once the app has learned it
+    // signed in from the start, the name not learned yet: none, and nothing is asked of Instagram for it
     let (_, info) = app.call(Method::GET, "/v1/info", None).await;
-    assert_eq!(info["instagram"]["signedIn"], true);
+    assert_eq!(info["instagram"], json!({ "signedIn": true }));
     app.core.instagram_account().await;
     let (_, info) = app.call(Method::GET, "/v1/info", None).await;
     assert_eq!(

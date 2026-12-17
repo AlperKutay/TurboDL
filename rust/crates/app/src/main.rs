@@ -151,6 +151,12 @@ fn main() {
         }
         Err(err) => fail(alert, &err.to_string(), 1),
     };
+    // only the copy holding the data folder gets here; there before the "listening" line
+    if args.headless
+        && let Err(err) = instance::write_pid_file(&data_dir)
+    {
+        eprintln!("Could not write {}: {err}", instance::PID_FILE);
+    }
     // the only copy runs now: whatever an earlier, killed one left of its Instagram browsers goes (off the UI
     // thread; it may list processes)
     runtime.spawn_blocking(sweep);
@@ -169,9 +175,6 @@ fn main() {
     let mut window_error = None;
     if args.headless {
         // only the copy holding the data folder gets here
-        if let Err(err) = instance::write_pid_file(&data_dir) {
-            eprintln!("Could not write {}: {err}", instance::PID_FILE);
-        }
         let quit_request = core.quit_request();
         runtime.block_on(async {
             let ctrl_c = async {
