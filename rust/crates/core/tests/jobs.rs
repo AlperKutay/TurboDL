@@ -58,9 +58,11 @@ fn types(events: &[JobEvent]) -> Vec<&'static str> {
     events
         .iter()
         .map(|e| match e.body {
+            JobEventBody::Job { .. } => "job",
             JobEventBody::State { .. } => "state",
             JobEventBody::Progress { .. } => "progress",
             JobEventBody::File { .. } => "file",
+            JobEventBody::Post { .. } => "post",
             JobEventBody::Warning { .. } => "warning",
             JobEventBody::End { .. } => "end",
         })

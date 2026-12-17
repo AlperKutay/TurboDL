@@ -1,9 +1,10 @@
 //! A job as clients see it, and the events it sends (TS `packages/shared/src/api.ts`: `Job`, `JobEvent` and their
-//! parts). The post event and the `job` event (a kind that changed) belong to the API's jobs and come with them.
+//! parts).
 
 use serde::{Deserialize, Serialize};
 
 use crate::instagram::options::JobOptions;
+use crate::instagram::post_list::InstagramPostInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,6 +118,10 @@ pub struct Job {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum JobEventBody {
+    /// The job as it is: the first line of its event stream, and again when its kind changes.
+    Job {
+        job: Box<Job>,
+    },
     State {
         state: JobState,
     },
@@ -128,6 +133,10 @@ pub enum JobEventBody {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         existing: Option<bool>,
+    },
+    /// One post of a post list, as it is read.
+    Post {
+        post: Box<InstagramPostInfo>,
     },
     Warning {
         message: String,

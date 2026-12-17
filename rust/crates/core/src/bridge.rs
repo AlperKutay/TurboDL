@@ -60,7 +60,7 @@ static FIREFOX_ORIGIN: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// JS `string.length`: UTF-16 code units, so the limits match the TypeScript ones.
-fn js_len(s: &str) -> usize {
+pub(crate) fn js_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 

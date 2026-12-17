@@ -460,7 +460,11 @@ const MAX_JS_TIME: i64 = 8_640_000_000_000_000;
 /// Unix seconds as ISO 8601 UTC, as JS `toISOString` writes it (`2026-10-20T00:00:00.000Z`; a year past 9999 or
 /// before 0 as `+010000`/`-000001`); `None` for none, or a time no JS date has.
 pub fn iso_time(seconds: Option<i64>) -> Option<String> {
-    let ms = seconds?.checked_mul(1000)?;
+    iso_time_ms(seconds?.checked_mul(1000)?)
+}
+
+/// As [`iso_time`], for a time in ms.
+pub(crate) fn iso_time_ms(ms: i64) -> Option<String> {
     if ms.abs() > MAX_JS_TIME {
         return None;
     }
