@@ -1,6 +1,5 @@
-//! The jobs' records and registry (TS `test/jobs/jobs.test.ts`: every case but the post list's `post` events and the
-//! follower count `followed()`, which belong to the API's posts job and come with it), plus what the Rust record adds:
-//! events in order from several threads, a follow from one moment, and a job that ends however its runner goes.
+//! The jobs' records and registry (TS `test/jobs/jobs.test.ts`), plus what the Rust record adds: events in order from
+//! several threads, a follow from one moment, a kind that changes, and a job that ends however its runner goes.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -12,6 +11,7 @@ use serde_json::json;
 use turbodl_core::instagram::backups::StartResult;
 use turbodl_core::instagram::lane::{InstagramLane, LaneBackup, LaneDeps};
 use turbodl_core::instagram::pacer::SystemClock;
+use turbodl_core::instagram::post_list::InstagramPostInfo;
 use turbodl_core::jobs::job_record::{JobOutcome, JobRecord};
 use turbodl_core::jobs::kind::job_kind_of;
 use turbodl_core::jobs::model::{
@@ -214,6 +214,156 @@ async fn marks_a_limited_job_done_with_sign_in_required() {
         (job.state, job.limited, job.reason),
         (JobState::Done, Some(true), Some(JobReason::SignInRequired))
     );
+}
+
+fn post(code: &str) -> InstagramPostInfo {
+    InstagramPostInfo {
+        code: code.into(),
+        url: format!("https://www.instagram.com/p/{code}/"),
+        taken_at: None,
+        pinned: false,
+        owner: Some("u".into()),
+        caption: None,
+        tagged_users: Vec::new(),
+        sign_in_only: None,
+        known: None,
+        items: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn emits_a_post_event_and_counts_it_in_progress() {
+    let (open, wait) = gate();
+    let jobs = make(
+        runner(move |job| {
+            let wait = wait.clone();
+            async move {
+                wait.notified().await;
+                job.start();
+                job.post(post("C1"));
+                job.post(post("C2"));
+                job.end(JobOutcome::done());
+            }
+        }),
+        None,
+    );
+    let job = jobs.create(JobRequest::url(URL_A));
+    let (seen, push) = events();
+    jobs.subscribe(&job.id, push).unwrap();
+    open.notify_one();
+    let last = jobs.ended(&job.id).unwrap().await;
+    let seen = seen.lock().unwrap().clone();
+    let posts: Vec<_> = seen
+        .iter()
+        .filter_map(|e| match &e.body {
+            JobEventBody::Post { post } => Some((e.job_id.as_str(), post.code.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(posts, [("j1", "C1"), ("j1", "C2")]);
+    assert_eq!(last.progress.done, 2);
+}
+
+#[tokio::test]
+async fn sends_no_post_event_once_ended() {
+    let (open, wait) = gate();
+    let jobs = make(
+        runner(move |job| {
+            let wait = wait.clone();
+            async move {
+                wait.notified().await;
+                job.end(JobOutcome::cancelled());
+                job.post(post("C1"));
+            }
+        }),
+        None,
+    );
+    let job = jobs.create(JobRequest::url(URL_A));
+    let (seen, push) = events();
+    jobs.subscribe(&job.id, push).unwrap();
+    open.notify_one();
+    let last = jobs.ended(&job.id).unwrap().await;
+    assert!(!types(&seen.lock().unwrap()).contains(&"post"));
+    assert_eq!(last.progress.done, 0);
+}
+
+#[tokio::test]
+async fn counts_its_followers() {
+    let jobs = make(runner(|_job| std::future::pending()), None);
+    let job = jobs.create(JobRequest::url(URL_A));
+    let record = jobs.record(&job.id).unwrap();
+    assert_eq!(record.followers(), 0);
+    let off = jobs.subscribe(&job.id, |_| {}).unwrap();
+    assert_eq!(record.followers(), 1);
+    off.unsubscribe();
+    assert_eq!(record.followers(), 0);
+}
+
+#[tokio::test]
+async fn tells_when_a_client_first_follows_it_or_when_it_is_cancelled_first() {
+    let jobs = make(runner(|_job| std::future::pending()), None);
+    let followed_job = jobs
+        .record(&jobs.create(JobRequest::url(URL_A)).id)
+        .unwrap();
+    let mut waiting = Box::pin(followed_job.followed());
+    flush().await;
+    assert_eq!((&mut waiting).now_or_never(), None);
+    jobs.subscribe(followed_job.id(), |_| {}).unwrap();
+    waiting.await;
+    // a follower already there: at once
+    assert_eq!(followed_job.followed().now_or_never(), Some(()));
+    let cancelled = jobs
+        .record(&jobs.create(JobRequest::url(URL_A)).id)
+        .unwrap();
+    let still_waiting = cancelled.followed();
+    jobs.cancel(cancelled.id());
+    still_waiting.await;
+    assert_eq!(cancelled.followers(), 0);
+}
+
+/// What the TS does that its tests leave out: a follower that left before the call is none, one that comes and goes
+/// after it still counts (the TS resolves the wait as it subscribes), a job cancelled before the call answers at once,
+/// and a job dropped (its runner gone) lets the wait go.
+#[tokio::test]
+async fn waits_for_a_follower_as_the_typescript_does() {
+    let left = record();
+    left.subscribe(|_| {}).unsubscribe();
+    let mut waiting = Box::pin(left.followed());
+    flush().await;
+    assert_eq!((&mut waiting).now_or_never(), None);
+    let came_and_went = left.subscribe(|_| {});
+    came_and_went.unsubscribe();
+    assert_eq!(waiting.now_or_never(), Some(()));
+
+    let cancelled = record();
+    cancelled.cancel();
+    assert_eq!(cancelled.followed().now_or_never(), Some(()));
+
+    let dropped = record();
+    let waiting = dropped.followed();
+    drop(dropped);
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("a dropped job lets its wait go");
+}
+
+#[test]
+fn tells_a_new_kind_as_the_job_and_nothing_for_the_same_kind_or_once_ended() {
+    let job = record();
+    let (seen, push) = events();
+    job.subscribe(push);
+    job.set_kind(JobKind::File);
+    job.set_kind(JobKind::Media);
+    job.end(JobOutcome::done());
+    job.set_kind(JobKind::InstagramPost);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(types(&seen), ["job", "state", "end"]);
+    let JobEventBody::Job { job: told } = &seen[0].body else {
+        unreachable!()
+    };
+    assert_eq!(told.kind, JobKind::Media);
+    assert_eq!(told.state, JobState::Queued);
+    assert_eq!(job.view().kind, JobKind::Media);
 }
 
 #[tokio::test]
