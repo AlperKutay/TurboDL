@@ -22,7 +22,7 @@ use turbodl_core::instagram::profile_list::{
     ListRowState, ListState, ListWait, ProfileListRow, ProfileListView,
 };
 use turbodl_core::jobs::job_record::{JobListener, JobOutcome, JobRecord, Unsubscribe};
-use turbodl_core::jobs::model::{Job, JobKind, JobReason, JobRequest, JobState};
+use turbodl_core::jobs::model::{Job, JobKind, JobProgress, JobReason, JobRequest, JobState};
 use turbodl_core::jobs::profile_lists::{STOP_FIRST, UNFINISHED};
 use turbodl_core::model::{BridgeConfig, DownloadRequest, DownloadResponse, MediaRequest};
 
@@ -1115,8 +1115,8 @@ async fn answers_415_413_and_400_for_a_body_it_cant_read() {
 }
 
 /// What `JSON.parse` reads and serde_json doesn't: a number past f64 (JS: `Infinity`, then "maxHeight"), a lone
-/// surrogate escape (JS: a string, then "url"), a body nested past serde_json's 128 levels (JS: "url"). Rust
-/// answers "json" for each; documented in the bridge's API module.
+/// surrogate escape (JS: a string, which `new URL` takes as U+FFFD, so the job is created), a body nested past
+/// serde_json's 128 levels (JS: "url"). Rust answers "json" for each; documented in the bridge's API module.
 #[tokio::test]
 async fn answers_json_for_bodies_javascript_reads_and_serde_json_does_not() {
     let f = fixture().await;
@@ -1774,4 +1774,44 @@ async fn streams_a_kind_change_a_warning_and_a_post_as_they_come() {
     job.end(JobOutcome::cancelled());
     let stream = stream.closed().await;
     assert_eq!(stream.types().last().unwrap(), "end");
+}
+
+/// A whole speed goes out as JS writes it, in a job's answer and in its events alike, however large.
+#[tokio::test]
+async fn writes_a_whole_speed_as_javascript_does() {
+    let f = fixture().await;
+    let job = f.fake().add("j", JobState::Running);
+    let stream = f.follow("/v1/jobs/j/events").await;
+    stream.wait_for(1).await;
+    job.progress(JobProgress {
+        done: 1,
+        speed: Some(7.0),
+        ..JobProgress::default()
+    });
+    stream.wait_for(2).await;
+    assert!(
+        stream.text.lock().unwrap().contains("\"speed\":7}"),
+        "{}",
+        stream.text.lock().unwrap()
+    );
+    let text = f
+        .request("/v1/jobs/j", &Call::default())
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(text.contains("\"speed\":7}"), "{text}");
+    f.fake()
+        .add("big", JobState::Running)
+        .progress(JobProgress {
+            done: 1,
+            speed: Some(2f64.powi(66)),
+            ..JobProgress::default()
+        });
+    let big = f.get("/v1/jobs/big").await;
+    assert_eq!(big.status, 200);
+    assert_eq!(big.json["job"]["progress"]["speed"], 2f64.powi(66));
+    assert_eq!(f.get("/v1/jobs").await.status, 200);
 }

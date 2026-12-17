@@ -1,11 +1,11 @@
 //! Doubles written as JavaScript's `JSON.stringify` writes them, for the API's clients: a whole number goes out as
-//! `7`, where serde writes `7.0`. Fractions and numbers from 1e21 on keep serde_json's own text, which is JS's
-//! (`7.5`, `1e-7`, `1e+21`).
+//! `7`, where serde writes `7.0`. Fractions keep serde_json's own text, which is JS's (`7.5`, `1e-7`), and so do numbers
+//! from 1e21 on (`1e+21`). The one gap is between 2^64 and 1e21 (see `number`).
 
 use serde::Serializer;
 
-/// Past this JS writes whole numbers with an exponent too.
-const EXPONENT_FROM: f64 = 1e21;
+/// 2^64: no wider integer goes into serde_json's `Value`.
+const TWO_TO_64: f64 = 18_446_744_073_709_551_616.0;
 
 /// For `#[serde(serialize_with = "...")]` on an `Option<f64>`.
 pub fn option<S: Serializer>(value: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
@@ -15,13 +15,18 @@ pub fn option<S: Serializer>(value: &Option<f64>, s: S) -> Result<S::Ok, S::Erro
     }
 }
 
-/// A whole finite number under 1e21 as JS writes it: the shortest digits that read back as it, then zeros, which is
-/// what Rust's `Display` writes (`2^66` is `73786976294838210000`, not its exact value), and `-0` as `0`.
+/// A whole finite number as JS writes it: the shortest digits that read back as it, then zeros, which is what Rust's
+/// `Display` writes (`2^60` is `1152921504606847000`, not its exact value), and `-0` as `0`. Only what an i64 or a
+/// u64 holds: serde_json's `Value` takes no wider integer, so from 2^64 (where JS writes digits up to 1e21) serde's
+/// `7.378697629483821e+19` stays; no speed or duration comes near.
 fn number<S: Serializer>(n: f64, s: S) -> Result<S::Ok, S::Error> {
-    if n.is_finite() && n.fract() == 0.0 && n.abs() < EXPONENT_FROM {
+    if n.is_finite() && n.fract() == 0.0 && n.abs() < TWO_TO_64 {
         let digits = n.to_string();
-        if let Ok(whole) = digits.parse::<i128>() {
-            return s.serialize_i128(whole);
+        if let Ok(whole) = digits.parse::<i64>() {
+            return s.serialize_i64(whole);
+        }
+        if let Ok(whole) = digits.parse::<u64>() {
+            return s.serialize_u64(whole);
         }
     }
     s.serialize_f64(n)
