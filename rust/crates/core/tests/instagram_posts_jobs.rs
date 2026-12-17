@@ -236,12 +236,13 @@ async fn passes_since_limit_and_known_to_the_list() {
     assert_eq!(r.r.fake.read(), ["C2"]);
 }
 
-/// The list ends at its `since`: at the first post taken before it past the first 3 places (C4, on the 4th), which
-/// isn't sent; C3, old too, is in the places a pinned post may hold. Without the `since`, all 5 would be sent.
+/// The list ends at its `since`, in seconds: at the first post taken before it past the first 3 places (C5, on the
+/// 5th), which isn't sent. C3, old too, is in the places a pinned post may hold; C4 is newer than the `since`.
+/// Without the `since` all 5 would be sent; with it in ms (every post older), the list would end at C4.
 #[tokio::test]
 async fn ends_the_list_at_since() {
     let r = signed_out(
-        &[("C1", 20), ("C2", 19), ("C3", 5), ("C4", 4), ("C5", 3)],
+        &[("C1", 20), ("C2", 19), ("C3", 5), ("C4", 17), ("C5", 5)],
         vec![covers(&["C1", "C2", "C3", "C4", "C5"])],
     )
     .await;
@@ -252,7 +253,7 @@ async fn ends_the_list_at_since() {
     };
     let (job, events) = run(&r, PROFILE, options).await;
     assert_eq!(job.state, JobState::Done);
-    assert_eq!(post_codes(&events), ["C1", "C2", "C3"]);
+    assert_eq!(post_codes(&events), ["C1", "C2", "C3", "C4"]);
 }
 
 #[tokio::test]
