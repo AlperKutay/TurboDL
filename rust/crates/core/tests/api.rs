@@ -1112,3 +1112,56 @@ fn writes_the_info_the_api_file_and_a_list_request_in_their_shapes() {
         json!({ "profiles": ["a"] })
     );
 }
+
+/// Speeds and durations are doubles: a whole one goes on the wire as JavaScript's `JSON.stringify` writes it, `7` and
+/// not serde's `7.0`, up to 1e21 (each row pinned with `node`). A fraction, and anything JS writes with an exponent,
+/// stays serde_json's own text, which is JS's.
+#[test]
+fn writes_whole_speeds_and_durations_as_javascript_does() {
+    let speed = |speed: f64| {
+        serde_json::to_string(&JobProgress {
+            speed: Some(speed),
+            ..JobProgress::default()
+        })
+        .unwrap()
+    };
+    for (value, text) in [
+        (7.0, "7"),
+        (7.5, "7.5"),
+        (-0.0, "0"),
+        (0.0, "0"),
+        (-3.0, "-3"),
+        (9_007_199_254_740_992.0, "9007199254740992"),
+        (9_007_199_254_740_994.0, "9007199254740994"),
+        (18_014_398_509_481_984.0, "18014398509481984"),
+        (2f64.powi(66), "73786976294838210000"),
+        (1e20, "100000000000000000000"),
+        (1e21, "1e+21"),
+        (1.5e300, "1.5e+300"),
+        (1e-7, "1e-7"),
+        (0.1, "0.1"),
+        (f64::NAN, "null"),
+        (f64::INFINITY, "null"),
+    ] {
+        assert_eq!(
+            speed(value),
+            format!("{{\"done\":0,\"speed\":{text}}}"),
+            "{value}"
+        );
+    }
+    let mut post = post_info();
+    post.items[0].duration = Some(12.0);
+    let line = serde_json::to_string(&post).unwrap();
+    assert!(line.contains("\"duration\":12}"), "{line}");
+    post.items[0].duration = Some(12.25);
+    assert!(
+        serde_json::to_string(&post)
+            .unwrap()
+            .contains("\"duration\":12.25}")
+    );
+    // and both read back
+    let progress: JobProgress = serde_json::from_str("{\"done\":0,\"speed\":7}").unwrap();
+    assert_eq!(progress.speed, Some(7.0));
+    let back: InstagramPostInfo = serde_json::from_str(&line).unwrap();
+    assert_eq!(back.items[0].duration, Some(12.0));
+}

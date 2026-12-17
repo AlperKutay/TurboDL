@@ -41,7 +41,11 @@ pub struct InstagramPostItem {
     pub width: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::js_number::option"
+    )]
     pub duration: Option<f64>,
 }
 

@@ -11,6 +11,7 @@ pub mod filename;
 pub mod format;
 pub mod instagram;
 pub mod jobs;
+pub mod js_number;
 pub mod manager;
 pub mod media;
 pub mod model;

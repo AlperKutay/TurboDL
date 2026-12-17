@@ -80,7 +80,11 @@ pub struct JobProgress {
     pub bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::js_number::option"
+    )]
     pub speed: Option<f64>,
     /// What the job is doing, in words, when the counts don't say it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
