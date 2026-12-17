@@ -1,6 +1,8 @@
 //! Doubles written as JavaScript's `JSON.stringify` writes them, for the API's clients: a whole number goes out as
-//! `7`, where serde writes `7.0`. Fractions keep serde_json's own text, which is JS's (`7.5`, `1e-7`), and so do numbers
-//! from 1e21 on (`1e+21`). The one gap is between 2^64 and 1e21 (see `number`).
+//! `7`, where serde writes `7.0`. Everything else keeps serde_json's own text, which is mostly JS's (`7.5`, `1e-7`,
+//! `1e+21`). Two gaps are left, same values in other words, and no speed or duration meets them:
+//! - whole numbers from 2^64 to 1e21: serde `1.8446744073709552e+19`, JS `18446744073709552000` (see `number`);
+//! - 1e-6 ≤ |n| < 1e-5: serde_json writes plain digits only from 1e-5 (`1e-6`, `1.5e-6`), JS from 1e-6 (`0.000001`).
 
 use serde::Serializer;
 

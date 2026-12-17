@@ -1114,9 +1114,10 @@ fn writes_the_info_the_api_file_and_a_list_request_in_their_shapes() {
 }
 
 /// Speeds and durations are doubles: a whole one goes on the wire as JavaScript's `JSON.stringify` writes it, `7` and
-/// not serde's `7.0`. A fraction, and anything JS writes with an exponent, stays serde_json's own text, which is JS's.
-/// The JS rows were pinned with `node -e "console.log(JSON.stringify([...]))"`. The one gap: whole numbers from 2^64
-/// to 1e21, which JS writes as digits and serde_json's `Value` holds only as a double (no speed comes near).
+/// not serde's `7.0`. Anything else stays serde_json's own text, mostly JS's. The JS rows were pinned with
+/// `node -e "console.log(JSON.stringify([...]))"`. Two gaps, same values in other words (no speed or duration meets
+/// them): whole numbers from 2^64 to 1e21, which JS writes as digits and serde_json's `Value` holds only as a double;
+/// and 1e-6 ≤ |n| < 1e-5, which JS writes as plain digits and serde_json with an exponent.
 #[test]
 fn writes_whole_speeds_and_durations_as_javascript_does() {
     let progress = |speed: f64| JobProgress {
@@ -1137,15 +1138,22 @@ fn writes_whole_speeds_and_durations_as_javascript_does() {
         (1e21, "1e+21"),
         (1.5e300, "1.5e+300"),
         (1e-7, "1e-7"),
+        (1e-5, "0.00001"),
+        (1.5e-5, "0.000015"),
         (0.1, "0.1"),
         (f64::NAN, "null"),
         (f64::INFINITY, "null"),
     ];
-    // JS: 18446744073709552000, 73786976294838210000, 100000000000000000000
+    // JS: 18446744073709552000, 73786976294838210000, 100000000000000000000, 0.000001, 0.0000015, -0.000001,
+    // 0.00000999
     let gap_rows = [
         (2f64.powi(64), "1.8446744073709552e+19"),
         (2f64.powi(66), "7.378697629483821e+19"),
         (1e20, "1e+20"),
+        (1e-6, "1e-6"),
+        (1.5e-6, "1.5e-6"),
+        (-1e-6, "-1e-6"),
+        (9.99e-6, "9.99e-6"),
     ];
     for (value, text) in js_rows.into_iter().chain(gap_rows) {
         let wanted = format!("{{\"done\":0,\"speed\":{text}}}");
