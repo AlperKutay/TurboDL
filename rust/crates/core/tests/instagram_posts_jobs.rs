@@ -176,11 +176,12 @@ async fn ms(n: u64) {
     tokio::time::sleep(Duration::from_millis(n)).await;
 }
 
-/// Waits for a job's run to end; one that doesn't fails the test (at once on paused time) rather than hanging it.
+/// Waits for a job's run to end, by now: the no-follower stop (or a cancel) has come already, so the run ends within
+/// a moment of tokio's time (as the TS `await running` after its timers ran); one that doesn't fails the test.
 async fn ends(run: tokio::task::JoinHandle<()>) {
-    tokio::time::timeout(Duration::from_secs(120), run)
+    tokio::time::timeout(Duration::from_millis(100), run)
         .await
-        .expect("the job's run didn't end")
+        .expect("the job's run didn't end in time")
         .unwrap();
 }
 
@@ -444,6 +445,39 @@ async fn ends_rate_limited_on_the_login_wall_and_ends_the_lanes_waiting_jobs_wit
     holder.end();
 }
 
+/// The link's kind is looked at before Instagram's slow-down: a story link is refused as one a list doesn't take, even
+/// while the slow-down holds; a profile link is then refused as slowed down, asking nothing.
+#[tokio::test]
+async fn tells_a_link_it_doesnt_take_before_instagrams_slow_down() {
+    let r = signed_out(&[("C1", 20)], vec![covers(&["C1"])]).await;
+    r.r.pacer.hold();
+    let (job, _) = run(
+        &r,
+        "https://www.instagram.com/stories/sample.user/3000000000000000001/",
+        JobOptions::default(),
+    )
+    .await;
+    assert_eq!(
+        failed(&job),
+        (
+            JobState::Failed,
+            Some(JobReason::Unsupported),
+            Some(UNSUPPORTED)
+        )
+    );
+    let (job, _) = run(&r, PROFILE, JobOptions::default()).await;
+    assert_eq!(
+        failed(&job),
+        (
+            JobState::Failed,
+            Some(JobReason::RateLimited),
+            Some(SLOW_DOWN)
+        )
+    );
+    assert!(r.r.fake.opened().is_empty());
+    assert!(r.r.fake.read().is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn is_cancelled_after_60_s_with_nobody_following_and_asks_instagram_nothing_more() {
     let r = signed_out(&[], vec![covers(&["C1", "C2"])]).await;
@@ -525,6 +559,8 @@ async fn starts_once_a_follower_subscribes() {
         r.deps.clone(),
         Duration::from_secs(60),
     ));
+    // a while for a read, were it not waiting for a follower (as the TS case waits): nothing to await for what
+    // must not happen
     ms(20).await;
     assert!(r.r.fake.opened().is_empty());
     let events: Arc<Mutex<Vec<JobEvent>>> = Arc::default();
