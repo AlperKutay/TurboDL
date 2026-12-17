@@ -1,9 +1,11 @@
 //! The local jobs API's contract (TS `packages/shared/src/api.ts` and the request parsers of `api-routes.ts`): what
 //! clients get and send, and the requests read by hand, with the TS checks and texts, before any job sees them.
 
+pub mod file;
 pub mod model;
 pub mod parse;
 
+pub use file::{ApiFileWrite, api_token, held_code, write_api_file, write_api_file_with};
 pub use model::{
     ApiFile, ApiInfo, ApiLaunch, InstagramLoginResult, ListOptions, ListRequest, api_features,
 };

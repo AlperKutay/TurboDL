@@ -26,25 +26,8 @@ impl PowerAction {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Platform {
-    Windows,
-    MacOs,
-    /// Linux and the other Unixes.
-    Other,
-}
-
-impl Platform {
-    pub const fn current() -> Self {
-        if cfg!(windows) {
-            Self::Windows
-        } else if cfg!(target_os = "macos") {
-            Self::MacOs
-        } else {
-            Self::Other
-        }
-    }
-}
+/// The system, as starting and powering it differs (shared with core's launch rules).
+pub use turbodl_core::launch::Platform;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PowerCommand {
