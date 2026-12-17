@@ -5,12 +5,16 @@
 //! - A request is read by hand ([`parse_job_request`], [`parse_list_request`]) before the app sees it.
 //! - A job's events are a stream of JSON lines: the job as it is, then every event after it with nothing missed,
 //!   until its end. A client that hangs up, or the bridge closing, lets go of the job.
+//! - The lines wait for their reader in memory, without a bound, as Node's unchecked `res.write` lets them: one
+//!   job's events per open stream (progress at most every 250 ms, a post list's posts up to its limit). A client
+//!   that keeps its connection open and never reads never takes its `end` either, so it holds the follow, and a post
+//!   list counts as followed, until it hangs up or the bridge closes, as in the TS.
 //! - The Telegram routes answer 404 behind the token: the bot is postponed.
+//! - An answer the app's values can't be written as fails with 500 (the bridge's answer), not a 200 of `null`.
 //!
 //! Bodies serde_json can't read where `JSON.parse` can answer `"json"`, where the TS reads on: a number past f64
 //! (`1e400`, JS `Infinity`), a lone surrogate escape (`"\ud800"`), and nesting deeper than 128 levels.
 
-use std::convert::Infallible;
 use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
@@ -107,8 +111,10 @@ pub(super) fn has_token(header: Option<&HeaderValue>, token: &str) -> bool {
 static JOB_ROUTE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/v1/jobs/([^/]+)(/events|/cancel)?$").expect("job route regex"));
 
-fn send_json(status: StatusCode, body: &impl Serialize) -> Response {
-    let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"null".to_vec());
+/// A route's answer; an `Err` answers 500 with its text (the bridge's own answer, as a TS handler that throws).
+type Answer = Result<Response, String>;
+
+fn respond(status: StatusCode, bytes: Vec<u8>) -> Response {
     let mut res = Response::new(Body::from(bytes));
     *res.status_mut() = status;
     let h = res.headers_mut();
@@ -120,8 +126,20 @@ fn send_json(status: StatusCode, body: &impl Serialize) -> Response {
     res
 }
 
+/// The app's value as the answer; one that can't be written as JSON fails the request (500), never a 200 of `null`.
+fn send_json(status: StatusCode, body: &impl Serialize) -> Answer {
+    let bytes = serde_json::to_vec(body).map_err(|err| err.to_string())?;
+    Ok(respond(status, bytes))
+}
+
+/// `{key: value}`, as the TS `{ job }`, `{ jobs }`, `{ list }`.
+fn send_field(status: StatusCode, key: &str, value: &impl Serialize) -> Answer {
+    let value = serde_json::to_value(value).map_err(|err| err.to_string())?;
+    send_json(status, &json!({ key: value }))
+}
+
 fn error(status: StatusCode, text: &str) -> Response {
-    send_json(status, &json!({ "error": text }))
+    respond(status, json!({ "error": text }).to_string().into_bytes())
 }
 
 fn not_found() -> Response {
@@ -140,32 +158,25 @@ async fn read_json(req: Request) -> Result<Value, Response> {
 }
 
 /// Answers an API request whose token and Origin were already checked; an `Err` answers 500 with its text.
-pub(super) async fn handle_api(
-    req: Request,
-    path: &str,
-    api: Arc<dyn ApiHandlers>,
-) -> Result<Response, String> {
+pub(super) async fn handle_api(req: Request, path: &str, api: Arc<dyn ApiHandlers>) -> Answer {
     let get = req.method() == Method::GET;
     let post = req.method() == Method::POST;
     if get && path == "/v1/info" {
-        return Ok(send_json(StatusCode::OK, &api.info().await));
+        return send_json(StatusCode::OK, &api.info().await);
     }
     if path == "/v1/jobs" {
         if get {
-            return Ok(send_json(StatusCode::OK, &json!({ "jobs": api.jobs() })));
+            return send_field(StatusCode::OK, "jobs", &api.jobs());
         }
         if post {
             let json = match read_json(req).await {
                 Ok(json) => json,
                 Err(refused) => return Ok(refused),
             };
-            return Ok(match parse_job_request(&json) {
-                Err(field) => error(StatusCode::BAD_REQUEST, &field),
-                Ok(request) => send_json(
-                    StatusCode::CREATED,
-                    &json!({ "job": api.create_job(request) }),
-                ),
-            });
+            return match parse_job_request(&json) {
+                Err(field) => Ok(error(StatusCode::BAD_REQUEST, &field)),
+                Ok(request) => send_field(StatusCode::CREATED, "job", &api.create_job(request)),
+            };
         }
     }
     if let Some(route) = JOB_ROUTE.captures(path) {
@@ -174,70 +185,71 @@ pub(super) async fn handle_api(
         };
         let action = route.get(2).map(|m| m.as_str());
         let job = |job: Option<Job>| match job {
-            Some(job) => send_json(StatusCode::OK, &json!({ "job": job })),
-            None => not_found(),
+            Some(job) => send_field(StatusCode::OK, "job", &job),
+            None => Ok(not_found()),
         };
         match action {
-            None if get => return Ok(job(api.job(&id))),
-            Some("/events") if get => return Ok(stream_events(id, api.as_ref())),
-            Some("/cancel") if post => return Ok(job(api.cancel_job(&id))),
+            None if get => return job(api.job(&id)),
+            Some("/events") if get => return stream_events(id, api.as_ref()),
+            Some("/cancel") if post => return job(api.cancel_job(&id)),
             _ => {}
         }
     }
     if path.starts_with("/v1/lists") {
-        return Ok(handle_lists(req, path, api.as_ref()).await);
+        return handle_lists(req, path, api.as_ref()).await;
     }
     if post && path == "/v1/instagram/login" {
         let account = api.instagram_login().await?;
-        return Ok(send_json(StatusCode::OK, &account));
+        return send_json(StatusCode::OK, &account);
     }
     if post && path == "/v1/instagram/logout" {
         api.instagram_logout().await?;
-        return Ok(send_json(StatusCode::OK, &json!({ "signedIn": false })));
+        return send_json(StatusCode::OK, &json!({ "signedIn": false }));
     }
     // the Telegram routes too, while the app has no bot
     Ok(not_found())
 }
 
 /// The list routes: start it, read it, stop it, continue it, close it.
-async fn handle_lists(req: Request, path: &str, api: &dyn ApiHandlers) -> Response {
+async fn handle_lists(req: Request, path: &str, api: &dyn ApiHandlers) -> Answer {
     let method = req.method().clone();
-    let list = |api: &dyn ApiHandlers| send_json(StatusCode::OK, &json!({ "list": api.list() }));
+    let list = |status: StatusCode, api: &dyn ApiHandlers| send_field(status, "list", &api.list());
     if path == "/v1/lists" && method == Method::POST {
         let json = match read_json(req).await {
             Ok(json) => json,
-            Err(refused) => return refused,
+            Err(refused) => return Ok(refused),
         };
         let request = match parse_list_request(&json) {
             Ok(request) => request,
-            Err(field) => return error(StatusCode::BAD_REQUEST, &field),
+            Err(field) => return Ok(error(StatusCode::BAD_REQUEST, &field)),
         };
         return match api.start_list(request).await {
-            Ok(()) => send_json(StatusCode::CREATED, &json!({ "list": api.list() })),
-            Err(refused) if refused == UNFINISHED => error(StatusCode::CONFLICT, &refused),
-            Err(refused) => error(StatusCode::BAD_REQUEST, &refused),
+            Ok(()) => list(StatusCode::CREATED, api),
+            Err(refused) if refused == UNFINISHED => Ok(error(StatusCode::CONFLICT, &refused)),
+            Err(refused) => Ok(error(StatusCode::BAD_REQUEST, &refused)),
         };
     }
+    let none = || send_json(StatusCode::OK, &json!({ "list": null }));
     match (path, method) {
-        ("/v1/lists/current", Method::GET) => list(api),
+        ("/v1/lists/current", Method::GET) => list(StatusCode::OK, api),
         ("/v1/lists/current/stop", Method::POST) => {
             api.stop_list().await;
-            list(api)
+            list(StatusCode::OK, api)
         }
         ("/v1/lists/current/continue", Method::POST) => match api.continue_list().await {
-            Ok(()) => list(api),
-            Err(refused) => error(StatusCode::CONFLICT, &refused),
+            Ok(()) => list(StatusCode::OK, api),
+            Err(refused) => Ok(error(StatusCode::CONFLICT, &refused)),
         },
         ("/v1/lists/current", Method::DELETE) => {
             if api.list().is_none() {
-                return send_json(StatusCode::OK, &json!({ "list": null }));
+                return none();
             }
             match api.close_list().await {
-                Ok(()) => send_json(StatusCode::OK, &json!({ "list": null })),
-                Err(refused) => error(StatusCode::CONFLICT, &refused),
+                Ok(()) => none(),
+                Err(refused) => Ok(error(StatusCode::CONFLICT, &refused)),
             }
         }
-        _ => not_found(),
+        _ => Ok(not_found()),
     }
 }
 
@@ -253,21 +265,22 @@ impl Drop for Following {
     }
 }
 
-fn line(event: &JobEvent) -> Result<Bytes, Infallible> {
-    let mut text = serde_json::to_string(event).expect("a job event is JSON");
+/// An event as its line; one that can't be written as JSON is an error, which ends the stream.
+fn line(event: &JobEvent) -> Result<Bytes, String> {
+    let mut text = serde_json::to_string(event).map_err(|err| err.to_string())?;
     text.push('\n');
     Ok(Bytes::from(text))
 }
 
 /// Streams a job's events, one JSON line each: the job as it is first, then every event until its end, then closes.
-/// An ended job gets its end at once.
-fn stream_events(id: String, api: &dyn ApiHandlers) -> Response {
+/// An ended job gets its end at once. A first line that can't be written answers 500 before the stream starts.
+fn stream_events(id: String, api: &dyn ApiHandlers) -> Answer {
     let (tx, rx) = mpsc::unbounded_channel::<JobEvent>();
     let listener: JobListener = Arc::new(move |event: &JobEvent| {
         let _ = tx.send(event.clone());
     });
     let Some((job, unsubscribe)) = api.follow(&id, listener) else {
-        return not_found();
+        return Ok(not_found());
     };
     let following = Following(Some(unsubscribe));
     let ended = job.state.is_ended();
@@ -276,27 +289,28 @@ fn stream_events(id: String, api: &dyn ApiHandlers) -> Response {
             job: Box::new(job.clone()),
         },
         job_id: id.clone(),
-    });
+    })?;
     let body = if ended {
         drop(following);
         let end = line(&JobEvent {
             body: JobEventBody::End { job: Box::new(job) },
             job_id: id,
-        });
-        Body::from_stream(stream::iter([first, end]))
+        })?;
+        Body::from_stream(stream::iter([Ok::<_, String>(first), Ok(end)]))
     } else {
         let rest = stream::unfold(Some((rx, following)), |going| async move {
             let (mut rx, following) = going?;
             let event = rx.recv().await?;
-            let going = if matches!(event.body, JobEventBody::End { .. }) {
+            let line = line(&event);
+            let going = if line.is_err() || matches!(event.body, JobEventBody::End { .. }) {
                 drop(following);
                 None
             } else {
                 Some((rx, following))
             };
-            Some((line(&event), going))
+            Some((line, going))
         });
-        Body::from_stream(stream::once(async { first }).chain(rest))
+        Body::from_stream(stream::once(async { Ok(first) }).chain(rest))
     };
     let mut res = Response::new(body);
     let h = res.headers_mut();
@@ -305,7 +319,7 @@ fn stream_events(id: String, api: &dyn ApiHandlers) -> Response {
         HeaderValue::from_static("application/x-ndjson; charset=utf-8"),
     );
     h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    res
+    Ok(res)
 }
 
 #[cfg(test)]
@@ -367,5 +381,30 @@ mod tests {
         assert!(!is_api_method(&Method::PUT, "/v1/lists/current"));
         assert!(!is_api_method(&Method::OPTIONS, "/v1/jobs"));
         assert!(!is_api_method(&Method::HEAD, "/v1/info"));
+    }
+
+    /// A value serde can't write.
+    struct Unwritable;
+
+    impl Serialize for Unwritable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("can't be written"))
+        }
+    }
+
+    #[test]
+    fn fails_an_answer_it_cant_write_instead_of_sending_null() {
+        assert_eq!(
+            send_json(StatusCode::OK, &Unwritable).err().as_deref(),
+            Some("can't be written")
+        );
+        assert_eq!(
+            send_field(StatusCode::OK, "job", &Unwritable)
+                .err()
+                .as_deref(),
+            Some("can't be written")
+        );
+        let ok = send_field(StatusCode::CREATED, "list", &None::<u8>).unwrap();
+        assert_eq!(ok.status(), StatusCode::CREATED);
     }
 }
