@@ -18,7 +18,9 @@ use turbodl_core::jobs::model::{Job, JobRequest};
 use turbodl_core::model::{
     BridgeConfig, Category, DownloadRequest, DownloadResponse, MediaRequest,
 };
-use turbodl_core::telegram::types::{TelegramPairResult, TelegramState, TelegramStatus};
+use turbodl_core::telegram::types::{
+    TelegramPairResult, TelegramState, TelegramStatus, TokenChangeError,
+};
 
 use crate::core::{AppCore, QUITTING};
 
@@ -266,10 +268,10 @@ impl ApiHandlers for BridgeAdapter {
         }
     }
 
-    async fn telegram_set_token(&self, token: Option<String>) -> Result<(), String> {
+    async fn telegram_set_token(&self, token: Option<String>) -> Result<(), TokenChangeError> {
         self.command(|core| async move { core.telegram_set_token(token).await })
             .await
-            .unwrap_or_else(|| Err(QUITTING.to_string()))
+            .unwrap_or_else(|| Err(TokenChangeError::Refused(QUITTING.to_string())))
     }
 
     async fn telegram_set_chat(&self, chat_id: Option<i64>) -> Result<(), String> {

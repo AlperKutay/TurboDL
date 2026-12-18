@@ -27,7 +27,9 @@ use turbodl_core::jobs::model::{
     Job, JobEvent, JobEventBody, JobKind, JobProgress, JobRequest, JobState,
 };
 use turbodl_core::model::{BridgeConfig, DownloadRequest, DownloadResponse, MediaRequest};
-use turbodl_core::telegram::types::{TelegramPairResult, TelegramState, TelegramStatus};
+use turbodl_core::telegram::types::{
+    TelegramPairResult, TelegramState, TelegramStatus, TokenChangeError,
+};
 
 pub const TOKEN: &str = "secret-token-0123456789";
 /// How long a test waits for the command before it fails instead of hanging.
@@ -303,8 +305,8 @@ impl ApiHandlers for Handlers {
             error: None,
         }
     }
-    async fn telegram_set_token(&self, _token: Option<String>) -> Result<(), String> {
-        Err("not in the fake".into())
+    async fn telegram_set_token(&self, _token: Option<String>) -> Result<(), TokenChangeError> {
+        Err(TokenChangeError::Refused("not in the fake".into()))
     }
     async fn telegram_set_chat(&self, _chat_id: Option<i64>) -> Result<(), String> {
         Err("not in the fake".into())

@@ -40,7 +40,7 @@ use crate::jobs::job_record::{JobListener, Unsubscribe};
 use crate::jobs::model::{Job, JobEvent, JobEventBody, JobRequest};
 use crate::jobs::profile_lists::UNFINISHED;
 use crate::telegram::types::{
-    CHAT_ID_PROBLEM, TelegramPairResult, TelegramStatus, chat_id_problem,
+    CHAT_ID_PROBLEM, TelegramPairResult, TelegramStatus, TokenChangeError, chat_id_problem,
 };
 
 /// What the bridge needs from the app to serve the jobs API (TS `ApiHandlers`). An `Err` from a call that has no
@@ -72,8 +72,8 @@ pub trait ApiHandlers: Send + Sync {
     async fn close_list(&self) -> Result<(), String>;
     /// The Telegram bot's status; never the token.
     fn telegram_status(&self) -> TelegramStatus;
-    /// Saves the bot token (None removes it); `Err` is the app's refusal.
-    async fn telegram_set_token(&self, token: Option<String>) -> Result<(), String>;
+    /// Saves the bot token (None removes it); a refusal answers 400, a failure 500.
+    async fn telegram_set_token(&self, token: Option<String>) -> Result<(), TokenChangeError>;
     /// Binds the chat (None unbinds it); the id was checked already.
     async fn telegram_set_chat(&self, chat_id: Option<i64>) -> Result<(), String>;
     async fn telegram_set_enabled(&self, enabled: bool) -> Result<(), String>;
@@ -272,7 +272,12 @@ async fn handle_telegram(req: Request, path: &str, api: &dyn ApiHandlers) -> Ans
                 Some(Value::String(token)) => Some(token.clone()),
                 _ => return Ok(error(StatusCode::BAD_REQUEST, "token")),
             };
-            api.telegram_set_token(token).await
+            match api.telegram_set_token(token).await {
+                Ok(()) => Ok(()),
+                Err(TokenChangeError::Refused(refused)) => Err(refused),
+                // TS: the handler throws, and the bridge answers 500 with its message
+                Err(TokenChangeError::Failed(failed)) => return Err(failed),
+            }
         }
         "/v1/telegram/chat" => {
             let chat_id = match body.get("chatId") {

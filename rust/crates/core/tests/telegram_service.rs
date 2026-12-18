@@ -26,6 +26,7 @@ use turbodl_core::telegram::texts::{PAIRED, RESTARTED_LINK};
 use turbodl_core::telegram::token_store::{LoadedToken, READ_TIMEOUT, TokenStore};
 use turbodl_core::telegram::types::{
     PAIRING_MS, TelegramPairResult, TelegramPairing, TelegramState, TelegramStatus,
+    TokenChangeError,
 };
 use turbodl_testkit::fake_telegram::{FAKE_BOT_ID, FAKE_BOT_NAME, FAKE_TOKEN, FakeTelegram};
 use turbodl_testkit::{HandlerAnswer, TestServer};
@@ -177,6 +178,8 @@ struct Host {
     /// Set: saving works as the app's settings change, which holds `updating` and applies the service inside.
     service: OnceLock<Weak<TelegramService>>,
     updating: tokio::sync::Mutex<()>,
+    /// Set: reading the settings panics (a broken app).
+    broken: AtomicBool,
     me: Weak<Host>,
 }
 
@@ -191,6 +194,7 @@ impl Host {
             logs: Mutex::default(),
             service: OnceLock::new(),
             updating: tokio::sync::Mutex::new(()),
+            broken: AtomicBool::new(false),
             me: me.clone(),
         })
     }
@@ -228,6 +232,7 @@ impl Host {
 
 impl ServiceHost for Host {
     fn settings(&self) -> TelegramSettings {
+        assert!(!self.broken.load(Ordering::SeqCst), "the settings broke");
         self.now()
     }
 
@@ -740,7 +745,7 @@ async fn a_bad_token_format_is_refused() {
     ] {
         assert_eq!(
             service.set_token(Some(token)).await,
-            Err(BAD_FORMAT.to_string()),
+            Err(TokenChangeError::Refused(BAD_FORMAT.to_string())),
             "{token}"
         );
     }
@@ -763,6 +768,31 @@ async fn a_token_is_trimmed_before_it_is_checked_and_saved() {
         std::fs::read_to_string(rig.dir.path().join("telegram-token")).unwrap(),
         TOKEN_A
     );
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_token_change_that_fails_is_a_failure_not_a_refusal() {
+    let rig = Rig::new().await;
+    let service = rig.service();
+    service.start().await;
+    rig.host.broken.store(true, Ordering::SeqCst);
+    let failed = service.set_token(Some(TOKEN_A)).await;
+    rig.host.broken.store(false, Ordering::SeqCst);
+    assert_eq!(
+        failed,
+        Err(TokenChangeError::Failed("the settings broke".to_string()))
+    );
+    assert!(
+        rig.host
+            .logs()
+            .contains(&"lifecycle change failed: the settings broke".to_string()),
+        "{:?}",
+        rig.host.logs()
+    );
+    // the lifecycle goes on
+    service.apply().await;
+    until("ok", || service.status().state == TelegramState::Ok).await;
     rig.finish().await;
 }
 
@@ -1070,6 +1100,73 @@ async fn pairing_while_the_apps_settings_change_runs_completes() {
 }
 
 #[tokio::test]
+async fn a_paired_chat_counts_at_once_while_its_save_waits() {
+    let rig = Rig::new().await;
+    rig.host.set(false, None);
+    rig.save_token(TOKEN_A, Arc::new(Plain));
+    let service = rig.service();
+    rig.host.service.set(Arc::downgrade(&service)).ok().unwrap();
+    service.start().await;
+    let (_, pairing) = paired(service.pair().await);
+    rig.fake.wait_for(|f| f.open_polls() == 1, WAIT).await;
+    // the app's settings are busy: the paired chat's save waits behind them
+    let held = rig.host.updating.lock().await;
+    rig.fake.text(OWNER, &format!("/start {}", pairing.code));
+    rig.fake
+        .wait_for(|f| f.sent(Some(OWNER)).len() == 1, WAIT)
+        .await;
+    assert_eq!(rig.host.now().chat_id, None);
+    // the chat is bound and the bot on, as far as the service is concerned (TS assigns the settings at once)
+    let now = service.status();
+    assert_eq!((now.chat_id, now.enabled), (Some(CHAT), true));
+    // an apply meanwhile keeps the bot, and the owner is answered
+    tokio::time::timeout(WAIT, service.apply())
+        .await
+        .expect("apply waited for ever");
+    assert_eq!(rig.fake.open_polls(), 1);
+    rig.fake.text(OWNER, "/help");
+    rig.fake
+        .wait_for(|f| f.sent(Some(OWNER)).len() == 2, WAIT)
+        .await;
+    drop(held);
+    until("saved", || {
+        rig.host.now()
+            == TelegramSettings {
+                enabled: true,
+                chat_id: Some(CHAT),
+            }
+    })
+    .await;
+    assert_eq!(service.status().state, TelegramState::Ok);
+    assert_eq!(rig.fake.max_open_polls(), 1);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn turning_it_off_and_on_during_a_poll_leaves_one_loop() {
+    let rig = Rig::new().await;
+    rig.save_token(TOKEN_A, Arc::new(Plain));
+    let service = rig.service();
+    service.start().await;
+    // a getUpdates is held by the fake
+    rig.fake.wait_for(|f| f.open_polls() == 1, WAIT).await;
+    // off and at once on again, while that poll is held; then both at the same time
+    assert_eq!(service.set_enabled(false).await, Ok(()));
+    assert_eq!(service.set_enabled(true).await, Ok(()));
+    let (off, on) = tokio::join!(service.set_enabled(false), service.set_enabled(true));
+    assert_eq!((off, on), (Ok(()), Ok(())));
+    service.apply().await;
+    let after = rig.fake.calls().len();
+    until("polling", || service.status().state == TelegramState::Ok).await;
+    // two polls after the changes: an update ends the first at once
+    rig.fake.text(99, "from a stranger");
+    until("two polls", || rig.polls_after(after).len() >= 2).await;
+    assert!(rig.host.now().enabled);
+    assert_eq!(rig.fake.max_open_polls(), 1);
+    rig.finish().await;
+}
+
+#[tokio::test]
 async fn the_quit_stops_the_bot_and_nothing_starts_after_it() {
     let rig = Rig::new().await;
     rig.save_token(TOKEN_A, Arc::new(Plain));
@@ -1116,7 +1213,9 @@ async fn the_quit_lets_go_of_the_bot_at_once_while_a_lifecycle_change_hangs() {
     let saved = tokio::time::timeout(WAIT, saving).await.unwrap().unwrap();
     assert_eq!(
         saved,
-        Err("TurboDL couldn't save the token: the keyring gave up".to_string())
+        Err(TokenChangeError::Refused(
+            "TurboDL couldn't save the token: the keyring gave up".to_string()
+        ))
     );
     assert_eq!(service.status().state, TelegramState::Off);
     rig.finish().await;

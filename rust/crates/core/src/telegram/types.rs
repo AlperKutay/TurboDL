@@ -87,6 +87,16 @@ pub enum TelegramPairResult {
     },
 }
 
+/// Why a token change didn't go through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenChangeError {
+    /// The app's refusal (TS `{ok: false, error}`): the API answers 400 with it, the window shows it.
+    Refused(String),
+    /// The change itself failed (TS: its promise rejected): the API answers 500 with the text, the window says it
+    /// couldn't change the bot. Scrubbed of the token.
+    Failed(String),
+}
+
 /// [`TelegramPairResult`] on the wire: one flat object told apart by `ok`.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

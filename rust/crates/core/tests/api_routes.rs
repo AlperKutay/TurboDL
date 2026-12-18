@@ -24,7 +24,7 @@ use turbodl_core::jobs::model::{Job, JobKind, JobProgress, JobReason, JobRequest
 use turbodl_core::jobs::profile_lists::{STOP_FIRST, UNFINISHED};
 use turbodl_core::model::{BridgeConfig, DownloadRequest, DownloadResponse, MediaRequest};
 use turbodl_core::telegram::types::{
-    TelegramPairResult, TelegramPairing, TelegramState, TelegramStatus,
+    TelegramPairResult, TelegramPairing, TelegramState, TelegramStatus, TokenChangeError,
 };
 
 const TOKEN: &str = "secret-token-0123456789";
@@ -71,6 +71,8 @@ struct Fake {
     telegram: Mutex<Option<TelegramStatus>>,
     telegram_calls: Mutex<Vec<Value>>,
     telegram_refusal: Mutex<Option<String>>,
+    /// Set: a token change fails (TS: its promise rejects) with it.
+    token_failure: Mutex<Option<String>>,
 }
 
 impl Fake {
@@ -267,7 +269,10 @@ impl ApiHandlers for Fake {
     fn telegram_status(&self) -> TelegramStatus {
         self.telegram()
     }
-    async fn telegram_set_token(&self, token: Option<String>) -> Result<(), String> {
+    async fn telegram_set_token(&self, token: Option<String>) -> Result<(), TokenChangeError> {
+        if let Some(failure) = self.token_failure.lock().unwrap().clone() {
+            return Err(TokenChangeError::Failed(failure));
+        }
         self.telegram_call(json!(["token", token]), |s| {
             s.token_set = token.is_some();
             s.state = if token.is_some() {
@@ -276,6 +281,7 @@ impl ApiHandlers for Fake {
                 TelegramState::NoToken
             };
         })
+        .map_err(TokenChangeError::Refused)
     }
     async fn telegram_set_chat(&self, chat_id: Option<i64>) -> Result<(), String> {
         self.telegram_call(json!(["chat", chat_id]), |s| {
@@ -1937,6 +1943,19 @@ async fn answers_the_apps_telegram_refusal_with_400_and_its_message() {
     assert_eq!(
         (pair.status, pair.json),
         (400, json!({"error": "Telegram refused that token."}))
+    );
+}
+
+#[tokio::test]
+async fn answers_a_failed_token_change_with_500_and_its_text() {
+    let f = fixture().await;
+    *f.fake().token_failure.lock().unwrap() = Some("the keyring broke".into());
+    let r = f
+        .post("/v1/telegram/token", json!({"token": "123:abc"}))
+        .await;
+    assert_eq!(
+        (r.status, r.json),
+        (500, json!({"error": "the keyring broke"}))
     );
 }
 

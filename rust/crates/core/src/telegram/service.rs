@@ -32,7 +32,8 @@ use super::panic_message;
 use super::state::BotStateFile;
 use super::token_store::{LoadedToken, READ_TIMEOUT, TokenStore};
 use super::types::{
-    PAIRING_MS, TelegramPairResult, TelegramPairing, TelegramState, TelegramStatus, chat_id_problem,
+    PAIRING_MS, TelegramPairResult, TelegramPairing, TelegramState, TelegramStatus,
+    TokenChangeError, chat_id_problem,
 };
 use crate::consts::QUITTING;
 use crate::instagram::json::js_trim;
@@ -161,6 +162,9 @@ struct State {
     pairing: Option<Pairing>,
     /// When the last pairing succeeded.
     paired_at: Option<i64>,
+    /// The paired chat's settings change while the app saves it, numbered: until the save returns, the service
+    /// counts it as made (TS assigns the settings at once), so the bot isn't stopped and the chat isn't ignored.
+    pending: Option<(u64, TelegramChange)>,
     /// Numbers the bots and the pairings.
     generations: u64,
 }
@@ -242,6 +246,7 @@ impl TelegramService {
                 bot_name: None,
                 pairing: None,
                 paired_at: None,
+                pending: None,
                 generations: 0,
             }),
             publishing: Mutex::new(()),
@@ -263,7 +268,7 @@ impl TelegramService {
         s.read_token().await;
         s.state().loaded = true;
         // not apply(): the token was just read, a second try now would only wait on the keyring again
-        s.serial(|s| async move { s.reconcile().await }).await;
+        let _ = s.serial(|s| async move { s.reconcile().await }).await;
     }
 
     /// After a settings change: starts, stops or keeps the bot. A token that couldn't be read is read again first
@@ -276,16 +281,25 @@ impl TelegramService {
         self.shared.status()
     }
 
-    /// Saves the token (trimmed; None removes it) and runs the bot on it: the old one goes first.
-    pub async fn set_token(&self, token: Option<&str>) -> Result<(), String> {
+    /// Saves the token (trimmed; None removes it) and runs the bot on it: the old one goes first. A change that
+    /// failed (it panicked) is [`TokenChangeError::Failed`] with its text, as TS's rejected promise.
+    pub async fn set_token(&self, token: Option<&str>) -> Result<(), TokenChangeError> {
         let value = token.map(|t| js_trim(t).to_string());
         if value.as_deref().is_some_and(|v| !is_bot_token(v)) {
-            return Err(BAD_TOKEN.to_string());
+            return Err(TokenChangeError::Refused(BAD_TOKEN.to_string()));
         }
-        self.shared
+        let given = value.clone();
+        match self
+            .shared
             .serial(|s| async move { s.set_token(value).await })
             .await
-            .unwrap_or_else(|| Err("TurboDL couldn't save the token.".to_string()))
+        {
+            Ok(saved) => saved.map_err(TokenChangeError::Refused),
+            Err(why) => Err(TokenChangeError::Failed(match &given {
+                Some(token) => scrub(&why, token),
+                None => why,
+            })),
+        }
     }
 
     /// Binds the chat (None: unbinds it); a chat bound by hand ends the pairing.
@@ -328,13 +342,17 @@ impl TelegramService {
         }
         // a pairing wants the bot to run: a token that couldn't be read gets another try
         if s.state().unreadable {
-            s.serial(|s| async move { s.retry_token(true).await }).await;
+            let _ = s.serial(|s| async move { s.retry_token(true).await }).await;
         }
         if s.is_closed() {
             return refused(QUITTING);
         }
         let pairing = {
             let mut state = s.state();
+            // a quit that began since the check above: no pairing after it (`stop` marks itself closed first)
+            if s.is_closed() {
+                return refused(QUITTING);
+            }
             if state.unreadable {
                 return refused(UNREADABLE);
             }
@@ -403,7 +421,7 @@ impl TelegramService {
         let stop = s
             .handle
             .clone()
-            .spawn(async move { s.serial(|s| async move { s.stop_bot().await }).await });
+            .spawn(async move { s.serial(|s| async move { s.stop_bot().await }).await.ok() });
         let _ = stop.await;
     }
 }
@@ -427,9 +445,9 @@ impl Shared {
         self.state().bot.as_ref().map(|running| running.bot.clone())
     }
 
-    /// Runs `work` after every change before it, on a task of its own once its turn came; None when it panicked
-    /// (logged).
-    async fn serial<T, F, Fut>(self: &Arc<Self>, work: F) -> Option<T>
+    /// Runs `work` after every change before it, on a task of its own once its turn came; the panic's text when it
+    /// panicked (logged).
+    async fn serial<T, F, Fut>(self: &Arc<Self>, work: F) -> Result<T, String>
     where
         F: FnOnce(Arc<Shared>) -> Fut,
         Fut: Future<Output = T> + Send + 'static,
@@ -442,7 +460,7 @@ impl Shared {
             work.await
         });
         match task.await {
-            Ok(done) => Some(done),
+            Ok(done) => Ok(done),
             Err(err) => {
                 let why = if err.is_panic() {
                     panic_message(&*err.into_panic())
@@ -450,17 +468,18 @@ impl Shared {
                     err.to_string()
                 };
                 self.log(&format!("lifecycle change failed: {why}"));
-                None
+                Err(why)
             }
         }
     }
 
     async fn apply(self: &Arc<Self>) {
-        self.serial(|s| async move {
-            s.retry_token(false).await;
-            s.reconcile().await;
-        })
-        .await;
+        let _ = self
+            .serial(|s| async move {
+                s.retry_token(false).await;
+                s.reconcile().await;
+            })
+            .await;
     }
 
     /// In the serial section: the token saved, then the bot on it.
@@ -504,8 +523,20 @@ impl Shared {
         Ok(())
     }
 
-    fn status(&self) -> TelegramStatus {
+    /// The app's settings, with the paired chat's change while it is being saved. The pending change is read first
+    /// (a save that lands in between then shows in the app's settings), and the app's settings never under the state
+    /// lock.
+    fn settings(&self) -> TelegramSettings {
+        let pending = self.state().pending.map(|(_, change)| change);
         let settings = self.host.settings();
+        match pending {
+            Some(change) => change.applied_to(settings),
+            None => settings,
+        }
+    }
+
+    fn status(&self) -> TelegramStatus {
+        let settings = self.settings();
         let now = self.clock.now();
         let state = self.state();
         let pairing = active(&state, now).cloned();
@@ -544,7 +575,7 @@ impl Shared {
 
     /// The bot should run: it is on, or a pairing waits for its code.
     fn wanted(&self) -> bool {
-        let enabled = self.host.settings().enabled;
+        let enabled = self.settings().enabled;
         enabled || self.active_pairing().is_some()
     }
 
@@ -575,24 +606,35 @@ impl Shared {
     /// The chat that sent the code is bound and the bot stays on; the code is used up. Called on the bot's loop: the
     /// settings are saved on a task of their own.
     fn paired(&self, chat_id: u64) {
-        {
-            let mut state = self.state();
-            state.paired_at = Some(self.clock.now());
-            end_pairing(&mut state);
-        }
         let Some(me) = self.me.upgrade() else {
             return;
         };
+        let change = TelegramChange {
+            enabled: Some(true),
+            chat_id: Some(Some(chat_id)),
+        };
+        let number = {
+            let mut state = self.state();
+            state.paired_at = Some(self.clock.now());
+            end_pairing(&mut state);
+            state.generations += 1;
+            state.pending = Some((state.generations, change));
+            state.generations
+        };
         self.handle.spawn(async move {
-            let change = TelegramChange {
-                enabled: Some(true),
-                chat_id: Some(Some(chat_id)),
-            };
-            // the app takes the change at once; the bot keeps running for the chat it now answers
-            match me.host.save_settings(change).await {
-                Ok(()) => me.apply().await,
-                Err(err) => me.log(&format!("could not save the paired chat: {err}")),
+            // the change counts at once; the bot keeps running for the chat it now answers
+            let saved = me.host.save_settings(change).await;
+            {
+                let mut state = me.state();
+                if state.pending.is_some_and(|(n, _)| n == number) {
+                    state.pending = None;
+                }
             }
+            if let Err(err) = saved {
+                me.log(&format!("could not save the paired chat: {err}"));
+            }
+            // saved or not, the bot as the settings now want it
+            me.apply().await;
         });
     }
 
@@ -787,7 +829,7 @@ struct BotSide {
 impl BotHost for BotSide {
     fn chat_id(&self) -> Option<u64> {
         // cheap: the bot reads it under its own locks
-        self.service.upgrade()?.host.settings().chat_id
+        self.service.upgrade()?.settings().chat_id
     }
 
     fn pairing(&self) -> Option<TelegramPairing> {

@@ -9,8 +9,10 @@
 //! quit (its download comes back queued), so the case of a link the quit does end (yt-dlp reading a page) is
 //! `crates/testkit/tests/app_telegram.rs`, where the fake yt-dlp is.
 
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use reqwest::{Method, StatusCode};
@@ -19,6 +21,7 @@ use turbodl_app::core::{
     AppCore, AppPaths, CoreEvent, Events, NoOpener, StartOptions, TelegramOptions,
 };
 use turbodl_app::instagram::platform::MemoryCrypt;
+use turbodl_core::instagram::session::Crypt;
 use turbodl_core::settings::TelegramSettings;
 use turbodl_core::telegram::types::{TelegramPairResult, TelegramState, TelegramStatus};
 use turbodl_testkit::fake_telegram::{FAKE_BOT_NAME, FakeTelegram, SentMessage};
@@ -46,6 +49,18 @@ impl App {
         settings: Value,
         telegram: Option<&FakeTelegram>,
     ) -> Self {
+        let telegram = telegram.map(|fake| TelegramOptions {
+            crypt: Arc::new(MemoryCrypt),
+            api_base: fake.url().to_string(),
+        });
+        Self::start_with(root, settings, telegram).await
+    }
+
+    async fn start_with(
+        root: tempfile::TempDir,
+        settings: Value,
+        telegram: Option<TelegramOptions>,
+    ) -> Self {
         let data = root.path().join("user");
         std::fs::create_dir_all(&data).unwrap();
         let mut file = json!({ "baseDir": root.path().join("dl").to_string_lossy() });
@@ -65,10 +80,7 @@ impl App {
                 save_debounce: Duration::from_millis(10),
                 documents_dir: Some(root.path().join("Documents")),
                 extension_dir: Some(root.path().join("extension-src")),
-                telegram: telegram.map(|fake| TelegramOptions {
-                    crypt: Arc::new(MemoryCrypt),
-                    api_base: fake.url().to_string(),
-                }),
+                telegram,
                 ..StartOptions::default()
             },
         )
@@ -412,4 +424,71 @@ async fn the_quit_stops_the_bot_first_so_its_link_and_list_stay_open_for_the_res
     );
     fake.close().await;
     server.close().await;
+}
+
+/// The system's encryption, whose reads hang until the test lets them go (a keyring that never answers).
+struct HungRead {
+    reading: AtomicBool,
+    release: Mutex<mpsc::Receiver<()>>,
+    let_go: Mutex<mpsc::Sender<()>>,
+}
+
+impl HungRead {
+    fn new() -> Arc<Self> {
+        let (let_go, release) = mpsc::channel();
+        Arc::new(Self {
+            reading: AtomicBool::new(false),
+            release: Mutex::new(release),
+            let_go: Mutex::new(let_go),
+        })
+    }
+}
+
+impl Crypt for HungRead {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn encrypt(&self, plain: &[u8]) -> io::Result<Vec<u8>> {
+        Ok(plain.to_vec())
+    }
+
+    fn decrypt(&self, sealed: &[u8]) -> io::Result<Vec<u8>> {
+        self.reading.store(true, Ordering::SeqCst);
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30));
+        Ok(sealed.to_vec())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_start_never_waits_on_a_token_read_that_hangs() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("user");
+    std::fs::create_dir_all(&data).unwrap();
+    // a sealed token is saved: reading it asks the keyring, which never answers
+    std::fs::write(data.join("telegram-token.bin"), TOKEN).unwrap();
+    let crypt = HungRead::new();
+    let started = Instant::now();
+    let app = App::start_with(
+        root,
+        json!({ "telegram": { "enabled": true, "chatId": OWNER } }),
+        Some(TelegramOptions {
+            crypt: crypt.clone(),
+            // nothing answers there: the bot never gets that far in this test
+            ..TelegramOptions::default()
+        }),
+    )
+    .await;
+    let took = started.elapsed();
+    // the token read did start, and hangs
+    until("reading the token", || crypt.reading.load(Ordering::SeqCst)).await;
+    assert!(took < Duration::from_secs(2), "the start took {took:?}");
+    assert_eq!(app.status().state, TelegramState::Connecting);
+    assert!(app.core.snapshot().settings.telegram.enabled);
+    let _ = crypt.let_go.lock().unwrap().send(());
+    app.core.shutdown().await.unwrap();
 }

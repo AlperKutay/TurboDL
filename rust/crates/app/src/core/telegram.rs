@@ -26,7 +26,7 @@ use turbodl_core::telegram::bot::{BotApp, BotDefaults};
 use turbodl_core::telegram::service::{
     ServiceHost, ServiceOptions, TelegramChange, TelegramService,
 };
-use turbodl_core::telegram::types::{TelegramPairResult, TelegramStatus};
+use turbodl_core::telegram::types::{TelegramPairResult, TelegramStatus, TokenChangeError};
 
 use super::{AppCore, CoreEvent, QUITTING, lock, quitting_job};
 use crate::instagram::platform::MemoryCrypt;
@@ -210,7 +210,7 @@ impl AppCore {
     }
 
     /// Saves the bot token (None removes it) and runs the bot on it (TS `telegramSetToken`).
-    pub async fn telegram_set_token(&self, token: Option<String>) -> Result<(), String> {
+    pub async fn telegram_set_token(&self, token: Option<String>) -> Result<(), TokenChangeError> {
         self.telegram.set_token(token.as_deref()).await
     }
 

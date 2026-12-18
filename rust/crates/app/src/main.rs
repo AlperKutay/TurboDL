@@ -352,8 +352,6 @@ fn write_cli_command(data_dir: &std::path::Path) {
     }
 }
 
-/// A run with a data folder of its own (`TURBODL_USER_DATA` naming another folder than the preview's): tests and dev
-/// runs. The variable naming the preview's own folder (an API client started the app with it) is the normal app.
 /// A local stand-in for Telegram's Bot API, for the black-box tests (TS `TURBODL_TELEGRAM_API`).
 const TELEGRAM_TEST_API_ENV: &str = "TURBODL_TELEGRAM_API";
 
@@ -375,6 +373,8 @@ fn telegram_options(test_run: bool, test_api: Option<String>) -> Option<Telegram
         })
 }
 
+/// A run with a data folder of its own (`TURBODL_USER_DATA` naming another folder than the preview's): tests and dev
+/// runs. The variable naming the preview's own folder (an API client started the app with it) is the normal app.
 fn test_run() -> bool {
     turbodl_core::user_data::other_user_data(
         std::env::var_os(turbodl_core::user_data::USER_DATA_ENV),
