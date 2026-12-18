@@ -2,69 +2,37 @@
 //! temp files and test keys; `main` gives the real ones):
 //!
 //! - Is an Electron copy running on the folder? Chromium's process singleton: on Windows it holds `<data>\lockfile`
-//!   open without letting others write it (and removes it on close); on macOS and Linux `<data>/SingletonLock` is a
-//!   symlink to `<host>-<pid>`. Only looked at, never written or signalled.
+//!   open without letting others write it (and removes it on close); on macOS and Linux the running process listens
+//!   on the socket `<data>/SingletonSocket` links to. Only looked at or connected to, never written.
 //! - Electron's launch-at-login entry on Windows: an `HKCU\…\Run` value whose name is Electron's own, so it is found
 //!   by what it starts (an exe named `TurboDL.exe` outside this app's folder), with its `StartupApproved\Run` twin.
 
-use std::io;
 use std::path::{Path, PathBuf};
 
 /// The exe Electron's Run value starts.
 const ELECTRON_EXE: &str = "TurboDL.exe";
 
-/// Windows: Chromium's lock file in `data_dir` is open in a running copy (opening it to write is refused). A file a
-/// killed copy left behind opens and counts as free. Opened, never written.
+/// Windows: Chromium's lock file in `data_dir` is open in a running copy (opening it to write is refused with a
+/// sharing violation). A file a killed copy left behind opens and counts as free, and so does one refused for another
+/// reason (a scanner still holding a closed lock file, an attribute, an ACL): only a sharing violation is a copy that
+/// runs. Opened, never written.
 #[cfg(windows)]
 pub fn lockfile_held(data_dir: &Path) -> bool {
-    /// `ERROR_ACCESS_DENIED`: a lock file opened to be removed on close.
-    const ACCESS_DENIED: i32 = 5;
     /// `ERROR_SHARING_VIOLATION`: open in a copy that lets nobody else write it.
     const SHARING_VIOLATION: i32 = 32;
-    match std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .write(true)
         .open(data_dir.join("lockfile"))
-    {
-        Ok(_) => false,
-        Err(err) => matches!(err.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION)),
-    }
+        .is_err_and(|err| err.raw_os_error() == Some(SHARING_VIOLATION))
 }
 
-/// macOS and Linux: `data_dir`'s `SingletonLock` names `host` and a process `alive` says runs.
-pub fn singleton_lock_held(data_dir: &Path, host: &str, alive: impl Fn(i32) -> bool) -> bool {
-    let Ok(target) = std::fs::read_link(data_dir.join("SingletonLock")) else {
-        return false;
-    };
-    let target = target.to_string_lossy();
-    let Some((lock_host, pid)) = target.rsplit_once('-') else {
-        return false;
-    };
-    lock_host == host && pid.parse::<i32>().is_ok_and(alive)
-}
-
-/// A process with this id runs (signal 0: nothing is sent). Only positive ids: 0 and negative ones name process
-/// groups.
+/// macOS and Linux: a Chromium copy answers on `data_dir`'s `SingletonSocket` (a link to the socket its running
+/// process listens on). A copy killed earlier leaves the link and its lock behind, but nothing answers; and the lock's
+/// host name and pid say nothing sure (a host renamed by the network, a pid handed to another process since).
+/// Connecting only: nothing is sent, and the copy drops the connection when no message comes.
 #[cfg(unix)]
-pub fn pid_alive(pid: i32) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: kill with signal 0 only checks that the process exists and may be signalled
-    let sent = unsafe { libc::kill(pid, 0) };
-    sent == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-/// This machine's name, as Chromium writes it in `SingletonLock`.
-#[cfg(unix)]
-pub fn host_name() -> Option<String> {
-    let mut buf = [0u8; 256];
-    // SAFETY: the buffer is valid for its length; the name is cut at its first NUL below
-    let got = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-    if got != 0 {
-        return None;
-    }
-    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
-    Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+pub fn singleton_socket_answers(data_dir: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(data_dir.join("SingletonSocket")).is_ok()
 }
 
 /// The program a Run value's command line starts: the quoted first part, or up to `.exe`, or the first word.
@@ -123,7 +91,9 @@ pub fn remove_electron_run_values(
     run_key: &str,
     approved_key: &str,
     own_dir: &Path,
-) -> io::Result<Vec<String>> {
+) -> std::io::Result<Vec<String>> {
+    use std::io;
+
     use winreg::RegKey;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE};
 

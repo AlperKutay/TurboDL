@@ -21,8 +21,7 @@ impl ElectronSystem for SystemElectron {
 
     #[cfg(unix)]
     fn holds(&self, data_dir: &Path) -> bool {
-        electron::host_name()
-            .is_some_and(|host| electron::singleton_lock_held(data_dir, &host, electron::pid_alive))
+        electron::singleton_socket_answers(data_dir)
     }
 
     /// Windows: the Run value that starts Electron's exe, by its data. macOS: the Electron app's login item can't be

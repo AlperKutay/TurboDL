@@ -29,6 +29,8 @@ struct FakeElectron {
     running: AtomicBool,
     asked: Mutex<Vec<PathBuf>>,
     removals: AtomicUsize,
+    /// How many of the next removals fail.
+    failing_removals: AtomicUsize,
 }
 
 impl ElectronSystem for FakeElectron {
@@ -39,6 +41,13 @@ impl ElectronSystem for FakeElectron {
 
     fn remove_login_items(&self) -> io::Result<Vec<String>> {
         self.removals.fetch_add(1, Ordering::SeqCst);
+        let fail = self
+            .failing_removals
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if fail {
+            return Err(io::Error::other("the Run key is locked"));
+        }
         Ok(vec!["com.turbodl.app".to_string()])
     }
 }
@@ -369,6 +378,110 @@ async fn without_a_migration_the_electron_folder_is_not_adopted() {
     assert!(!after.keys().any(|n| n.starts_with(BACKUP_DIR)));
 }
 
+/// A step that fails keeps the marker away: the next start runs the takeover again, and finishes it. The backup is
+/// made once, before the Rust app writes anything, so Electron's copy stays Electron's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_that_failed_is_run_again_until_the_takeover_is_complete() {
+    let p = Profile::new();
+    let before = tree(&p.data());
+    let electron = Arc::new(FakeElectron::default());
+    electron.failing_removals.store(1, Ordering::SeqCst);
+    let core = p.start(Some(electron.clone())).await.unwrap();
+    assert_eq!(
+        core.snapshot().instagram.session_note.as_deref(),
+        Some(BOTH_NOTE)
+    );
+    core.shutdown().await.unwrap();
+    drop(core);
+    let first = tree(&p.data());
+    assert!(!first.contains_key(MARKER_FILE));
+    for name in BACKED_UP {
+        assert_eq!(
+            first[&format!("{BACKUP_DIR}/{name}")],
+            before[name],
+            "{name}"
+        );
+    }
+    // said where a console-less app can be read
+    let log = String::from_utf8(first["crash.log"].clone()).unwrap();
+    assert!(
+        log.contains("removing its login item failed: the Run key is locked"),
+        "{log}"
+    );
+    // the Rust app wrote its own state.json meanwhile
+    assert_ne!(first["state.json"], before["state.json"]);
+
+    let core = p.start(Some(electron.clone())).await.unwrap();
+    core.shutdown().await.unwrap();
+    drop(core);
+    let second = tree(&p.data());
+    assert!(second.contains_key(MARKER_FILE));
+    assert_eq!(electron.removals.load(Ordering::SeqCst), 2);
+    for name in BACKED_UP {
+        assert_eq!(
+            second[&format!("{BACKUP_DIR}/{name}")],
+            before[name],
+            "{name}"
+        );
+    }
+    let log = String::from_utf8(second["crash.log"].clone()).unwrap();
+    assert!(
+        log.contains("Removed the Electron app's login item com.turbodl.app."),
+        "{log}"
+    );
+}
+
+/// No copy of Electron's stores, no start: nothing of the folder is written before the backup is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_that_fails_stops_the_start_before_anything_is_written() {
+    let p = Profile::new();
+    let before = tree(&p.data());
+    let Some(held) = unreadable(&p.data().join("telegram-state.json")) else {
+        return; // root reads everything: nothing to test here
+    };
+    let electron = Arc::new(FakeElectron::default());
+    let Err(err) = p.start(Some(electron.clone())).await else {
+        panic!("started without a backup");
+    };
+    assert!(matches!(err, StartError::Takeover(_)), "{err}");
+    assert!(err.to_string().contains("telegram-state.json"), "{err}");
+    drop(held);
+    restore(&p.data().join("telegram-state.json"));
+    let mut after = tree(&p.data());
+    assert!(after.remove("turbodl.lock").is_some());
+    after.remove("crash.log");
+    assert_eq!(after, before);
+    assert_eq!(electron.removals.load(Ordering::SeqCst), 0);
+    // readable again: the next start takes the folder over
+    let core = p.start(Some(electron.clone())).await.unwrap();
+    core.shutdown().await.unwrap();
+    assert!(p.data().join(MARKER_FILE).is_file());
+}
+
+/// Makes `file` unreadable while the returned guard lives; None when it can't be (Unix root).
+#[cfg(windows)]
+fn unreadable(file: &Path) -> Option<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // shared with nobody: another open fails with a sharing violation
+    fs::File::options().read(true).share_mode(0).open(file).ok()
+}
+
+#[cfg(windows)]
+fn restore(_file: &Path) {}
+
+#[cfg(unix)]
+fn unreadable(file: &Path) -> Option<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(file, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::read(file).is_err().then_some(())
+}
+
+#[cfg(unix)]
+fn restore(file: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
 // the real checks, on temp files and test keys only
 
 #[test]
@@ -490,6 +603,30 @@ mod windows {
         assert!(!lockfile_held(dir.path()));
     }
 
+    /// Refused for another reason than a sharing violation (here a read-only file; a scanner holding a closed lock
+    /// file or an ACL alike): no copy runs.
+    #[test]
+    fn a_lockfile_refused_for_another_reason_holds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let lockfile = dir.path().join("lockfile");
+        fs::write(&lockfile, b"").unwrap();
+        let mut permissions = fs::metadata(&lockfile).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&lockfile, permissions.clone()).unwrap();
+        assert_eq!(
+            OpenOptions::new()
+                .write(true)
+                .open(&lockfile)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(5)
+        );
+        assert!(!lockfile_held(dir.path()));
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&lockfile, permissions).unwrap();
+    }
+
     /// `HKCU\Software\TurboDL-rust-test-<uuid>`, deleted when dropped (a failing test too).
     struct TempKey(String);
 
@@ -561,41 +698,43 @@ mod windows {
 #[cfg(unix)]
 mod unix {
     use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
 
-    use super::*;
-    use turbodl_app::migrate::electron::{pid_alive, singleton_lock_held};
+    use turbodl_app::migrate::electron::singleton_socket_answers;
 
+    /// A running Chromium: `SingletonSocket` in the profile links to the socket its process listens on.
     #[test]
-    fn a_singleton_lock_of_a_live_process_on_this_host_marks_a_running_copy() {
+    fn a_singleton_socket_that_answers_marks_a_running_copy() {
         let dir = tempfile::tempdir().unwrap();
-        let alive = |pid: i32| pid == 4242;
-        assert!(!singleton_lock_held(dir.path(), "box", alive));
-        symlink("box-4242", dir.path().join("SingletonLock")).unwrap();
-        assert!(singleton_lock_held(dir.path(), "box", alive));
-        // another machine's lock (a shared home folder), or a process that is gone
-        assert!(!singleton_lock_held(dir.path(), "other", alive));
-        fs::remove_file(dir.path().join("SingletonLock")).unwrap();
-        symlink("box-4243", dir.path().join("SingletonLock")).unwrap();
-        assert!(!singleton_lock_held(dir.path(), "box", alive));
-        // a host name with dashes
-        fs::remove_file(dir.path().join("SingletonLock")).unwrap();
-        symlink("my-box-4242", dir.path().join("SingletonLock")).unwrap();
-        assert!(singleton_lock_held(dir.path(), "my-box", alive));
-        // not a lock Chromium writes
-        fs::remove_file(dir.path().join("SingletonLock")).unwrap();
-        symlink("garbage", dir.path().join("SingletonLock")).unwrap();
-        assert!(!singleton_lock_held(dir.path(), "box", |_| true));
+        let sockets = tempfile::tempdir().unwrap();
+        assert!(!singleton_socket_answers(dir.path()));
+        let socket = sockets.path().join("SingletonSocket");
+        let listener = UnixListener::bind(&socket).unwrap();
+        symlink(&socket, dir.path().join("SingletonSocket")).unwrap();
+        // the lock as Chromium writes it, whatever the host it names
+        symlink("another-host-1", dir.path().join("SingletonLock")).unwrap();
+        assert!(singleton_socket_answers(dir.path()));
+        // the copy is gone: its socket file stays, nothing listens
+        drop(listener);
+        assert!(!singleton_socket_answers(dir.path()));
     }
 
+    /// A copy killed earlier leaves its lock naming a pid that may be anybody's by now: only a socket that answers
+    /// counts.
     #[test]
-    fn this_process_is_alive_and_no_process_or_group_is_ever_signalled() {
-        assert!(pid_alive(std::process::id() as i32));
-        // 0 and negative numbers name process groups: never asked about
-        assert!(!pid_alive(0));
-        assert!(!pid_alive(-1));
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let pid = child.id() as i32;
-        child.wait().unwrap();
-        assert!(!pid_alive(pid));
+    fn a_stale_lock_naming_a_live_process_holds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+        symlink(
+            format!("{}-{}", host.trim(), std::process::id()),
+            dir.path().join("SingletonLock"),
+        )
+        .unwrap();
+        symlink(
+            "/nonexistent/SingletonSocket",
+            dir.path().join("SingletonSocket"),
+        )
+        .unwrap();
+        assert!(!singleton_socket_answers(dir.path()));
     }
 }

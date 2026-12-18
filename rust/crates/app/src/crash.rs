@@ -1,5 +1,6 @@
 //! The crash log: a panic in a release Windows build has no console, so its message and location
-//! are appended to `<data dir>/crash.log`.
+//! are appended to `<data dir>/crash.log`. What else must be readable without a console (a
+//! takeover of the Electron app's data that failed) goes there too ([`append_line`]).
 
 use std::io::Write;
 use std::path::Path;
@@ -26,6 +27,16 @@ pub fn append(data_dir: &Path, location: &str, message: &str) -> std::io::Result
         .append(true)
         .open(data_dir.join(FILE_NAME))?;
     file.write_all(format_entry(&time, location, message).as_bytes())
+}
+
+/// Appends `message` with a time stamp to `<data_dir>/crash.log`; best effort, as [`append`].
+pub fn append_line(data_dir: &Path, message: &str) -> std::io::Result<()> {
+    let time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data_dir.join(FILE_NAME))?;
+    file.write_all(format!("[{time}] {message}\n\n").as_bytes())
 }
 
 /// The panic's message, whichever type it carries.

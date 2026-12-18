@@ -331,6 +331,8 @@ pub enum StartError {
     State(io::Error),
     /// An Electron TurboDL runs on the data folder.
     ElectronRunning,
+    /// The Electron app's stores couldn't be kept before taking its folder over (what failed); nothing was changed.
+    Takeover(String),
 }
 
 impl fmt::Display for StartError {
@@ -342,6 +344,11 @@ impl fmt::Display for StartError {
             }
             StartError::State(err) => write!(f, "State file problem: {err}"),
             StartError::ElectronRunning => f.write_str(migrate::STILL_RUNNING),
+            StartError::Takeover(err) => write!(
+                f,
+                "TurboDL couldn't keep a copy of the old TurboDL's files ({err}). Nothing was changed: close what \
+                 uses them and start TurboDL again."
+            ),
         }
     }
 }
@@ -608,7 +615,10 @@ impl AppCore {
                 system.as_ref(),
                 chrono::Utc::now().timestamp_millis(),
             )
-            .map_err(|_| StartError::ElectronRunning)?,
+            .map_err(|refusal| match refusal {
+                migrate::Refusal::ElectronRunning => StartError::ElectronRunning,
+                migrate::Refusal::Backup(err) => StartError::Takeover(err),
+            })?,
             None => None,
         };
         let settings_file = SettingsFile::new(

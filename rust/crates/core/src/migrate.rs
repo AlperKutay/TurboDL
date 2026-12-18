@@ -4,8 +4,8 @@
 //!
 //! - [`electron_data`]: Chromium's files at the top of the folder (Electron's `userData` is a Chromium profile) and no
 //!   [`MARKER_FILE`] yet.
-//! - [`back_up`]: the stores Electron last wrote, copied into [`BACKUP_DIR`] (small files), so going back to the
-//!   Electron app has them as it left them.
+//! - [`back_up`]: the stores Electron last wrote, copied into [`BACKUP_DIR`] (small files) once, before the Rust app
+//!   writes anything, so going back to the Electron app has them as it left them.
 //! - [`move_secrets_aside`]: the Instagram session and the bot token sealed by Electron's safeStorage (Chromium's
 //!   `v10`/`v11` blobs) can't be read here; they keep their bytes under another name (`*.electron.bin`), so a later
 //!   Rust save never overwrites them and going back to the Electron app can use them again.
@@ -13,12 +13,13 @@
 //!   (the Rust app writes its own manifests and `bin/turbodl` at every installed start).
 //! - [`write_marker`]: done; later starts skip all of this.
 //!
-//! Every step can run again after a run that stopped half-way: nothing already copied or moved aside is replaced.
+//! Every step can run again after a run that stopped half-way: nothing already backed up or moved aside is replaced.
 //! The steps that reach outside the folder (whether an Electron copy runs on it, its login item) are the app's.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use serde_json::json;
 
@@ -51,32 +52,57 @@ pub const LAUNCHERS: [&str; 5] = [
     "bin/turbodl.cjs",
 ];
 
-/// The folder holds an Electron TurboDL's data not adopted yet.
+/// The folder holds an Electron TurboDL's data not adopted yet: Chromium's files and no [`MARKER_FILE`], or a
+/// `Local State` written after the marker's time (Chromium rewrites it on every run: the Electron app ran on the folder
+/// since, after a way back to it).
 pub fn electron_data(dir: &Path) -> bool {
-    !dir.join(MARKER_FILE).exists() && CHROMIUM_FILES.iter().any(|name| dir.join(name).exists())
+    if !CHROMIUM_FILES.iter().any(|name| dir.join(name).exists()) {
+        return false;
+    }
+    let marker = dir.join(MARKER_FILE);
+    if !marker.exists() {
+        return true;
+    }
+    let at = fs::read_to_string(&marker)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|marker| marker.get("at").and_then(serde_json::Value::as_i64));
+    let written = fs::metadata(dir.join("Local State"))
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .and_then(|since| i64::try_from(since.as_millis()).ok());
+    matches!((at, written), (Some(at), Some(written)) if written > at)
 }
 
-/// Copies each of [`BACKED_UP`] that is there into [`BACKUP_DIR`], unless a copy is there already.
+/// Keeps Electron's stores ([`BACKED_UP`], those that are there) in [`BACKUP_DIR`], once: the folder is made in full
+/// under a temp name, then renamed, so it only ever holds what the Electron app left (a store the Rust app writes
+/// later never gets in). Nothing happens when it is there already. Every file is tried; when any fails, nothing is
+/// kept and the error names each failure (the caller stops before anything writes, and the next start tries again).
 pub fn back_up(dir: &Path) -> io::Result<()> {
     let backup = dir.join(BACKUP_DIR);
-    fs::create_dir_all(&backup)?;
-    for name in BACKED_UP {
-        let from = dir.join(name);
-        let to = backup.join(name);
-        if from.is_file() && !to.exists() {
-            copy_new(&from, &to)?;
-        }
+    if backup.exists() {
+        return Ok(());
     }
-    Ok(())
-}
-
-/// Copies through a temp file, so a copy cut short never stands as the backup.
-fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
-    let mut temp = to.as_os_str().to_owned();
-    temp.push(".tmp");
-    let temp = PathBuf::from(temp);
-    fs::copy(from, &temp)?;
-    fs::rename(&temp, to)
+    let temp = dir.join(format!("{BACKUP_DIR}.tmp"));
+    if temp.exists() {
+        fs::remove_dir_all(&temp)?;
+    }
+    fs::create_dir_all(&temp)?;
+    let failures: Vec<String> = BACKED_UP
+        .iter()
+        .filter(|name| dir.join(name).is_file())
+        .filter_map(|name| {
+            fs::copy(dir.join(name), temp.join(name))
+                .err()
+                .map(|err| format!("{name}: {err}"))
+        })
+        .collect();
+    if !failures.is_empty() {
+        let _ = fs::remove_dir_all(&temp);
+        return Err(io::Error::other(failures.join("; ")));
+    }
+    fs::rename(&temp, &backup)
 }
 
 /// Electron's safeStorage output: Chromium's version prefix, then the sealed bytes. The Rust app's files start with

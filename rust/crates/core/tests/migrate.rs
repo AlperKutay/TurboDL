@@ -36,6 +36,32 @@ fn electrons_data_is_a_chromium_file_at_the_top_without_the_marker() {
     assert!(!electron_data(dir.path()));
 }
 
+/// Chromium rewrites `Local State` on every run: one newer than the marker is an Electron app run since (a way back
+/// to 0.13.0 and up again), and the folder is taken over again.
+#[test]
+fn an_electron_run_since_the_marker_is_taken_over_again() {
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "Local State", b"{}");
+    let at: i64 = 1_797_400_000_000;
+    write_marker(dir.path(), "0.14.0", at).unwrap();
+    let touch = |ms: i64| {
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms as u64);
+        fs::File::options()
+            .write(true)
+            .open(dir.path().join("Local State"))
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    };
+    touch(at - 60_000);
+    assert!(!electron_data(dir.path()));
+    touch(at + 60_000);
+    assert!(electron_data(dir.path()));
+    // a marker without its time counts as adopted
+    put(dir.path(), MARKER_FILE, b"{}");
+    assert!(!electron_data(dir.path()));
+}
+
 #[test]
 fn the_backup_copies_what_electron_last_wrote_and_never_over_an_earlier_copy() {
     let dir = tempfile::tempdir().unwrap();
@@ -68,6 +94,69 @@ fn the_backup_copies_what_electron_last_wrote_and_never_over_an_earlier_copy() {
         fs::read_to_string(backup.join("settings.json")).unwrap(),
         "electron settings.json"
     );
+}
+
+#[test]
+fn a_store_the_rust_app_wrote_after_the_backup_is_never_taken_for_electrons() {
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "state.json", b"electron");
+    back_up(dir.path()).unwrap();
+    // Electron had no profile list; the Rust app made one, then a later run backs up again
+    put(dir.path(), "instagram-profile-list.json", b"rust");
+    back_up(dir.path()).unwrap();
+    assert!(
+        !dir.path()
+            .join(BACKUP_DIR)
+            .join("instagram-profile-list.json")
+            .exists()
+    );
+}
+
+#[test]
+fn a_backup_that_fails_leaves_no_backup_and_says_which_files() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in BACKED_UP {
+        put(dir.path(), name, b"electron");
+    }
+    let Some(_held) = unreadable(&dir.path().join("state.json")) else {
+        return; // root reads everything: nothing to test here
+    };
+    let err = back_up(dir.path()).unwrap_err();
+    assert!(err.to_string().contains("state.json"), "{err}");
+    assert!(!dir.path().join(BACKUP_DIR).exists());
+    let left: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(BACKUP_DIR))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn a_backup_cut_short_before_is_made_again_in_full() {
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "state.json", b"electron");
+    put(dir.path(), "electron-backup.tmp/settings.json", b"half");
+    back_up(dir.path()).unwrap();
+    let backup = dir.path().join(BACKUP_DIR);
+    assert_eq!(fs::read(backup.join("state.json")).unwrap(), b"electron");
+    assert!(!backup.join("settings.json").exists());
+    assert!(!dir.path().join("electron-backup.tmp").exists());
+}
+
+/// Makes `file` unreadable while the returned guard lives; None when it can't be (Unix root).
+#[cfg(windows)]
+fn unreadable(file: &Path) -> Option<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // shared with nobody: another open fails with a sharing violation
+    fs::File::options().read(true).share_mode(0).open(file).ok()
+}
+
+#[cfg(unix)]
+fn unreadable(file: &Path) -> Option<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(file, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::read(file).is_err().then_some(())
 }
 
 #[test]
