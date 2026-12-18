@@ -5052,6 +5052,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tray-icon",
+ "turbodl-cli",
  "turbodl-core",
  "turbodl-testkit",
  "url",
@@ -5060,6 +5061,19 @@ dependencies = [
  "winreg",
  "winresource",
  "zbus 5.19.0",
+]
+
+[[package]]
+name = "turbodl-cli"
+version = "0.12.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "turbodl-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -469,7 +469,7 @@ pub fn iso_time(seconds: Option<i64>) -> Option<String> {
 }
 
 /// As [`iso_time`], for a time in ms.
-pub(crate) fn iso_time_ms(ms: i64) -> Option<String> {
+pub fn iso_time_ms(ms: i64) -> Option<String> {
     if ms.abs() > MAX_JS_TIME {
         return None;
     }
