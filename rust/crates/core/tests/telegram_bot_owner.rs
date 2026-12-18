@@ -796,3 +796,93 @@ async fn a_link_whose_download_is_queued_in_the_app_counts_as_started() {
         .await;
     rig.finish().await;
 }
+
+/// Holds the bot where a job's entry goes into the state file until released (std sync: it parks a runtime thread).
+struct Parked {
+    parked: std::sync::atomic::AtomicBool,
+    released: std::sync::atomic::AtomicBool,
+}
+
+impl Parked {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            parked: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn hold(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.parked.swap(true, SeqCst) {
+            return;
+        }
+        while !self.released.load(SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    async fn until_parked(&self) {
+        for _ in 0..1000 {
+            if self.parked.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("never parked");
+    }
+
+    fn release(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A link whose message just came back, its entry not yet in the state file, while the job's news is heard.
+async fn news_while_the_entry_opens(end: bool) -> Rig {
+    let rig = Rig::new().await;
+    let app = FakeApp::new();
+    let bot = rig.start(&app).await;
+    let parked = Parked::new();
+    bot.on_job_opened({
+        let parked = parked.clone();
+        move |_| parked.hold()
+    });
+    rig.fake.text(OWNER, "https://example.com/a.zip");
+    parked.until_parked().await;
+    let record = app.record("job1");
+    record.start();
+    record.progress(progress(0, Some(1)));
+    if end {
+        // Telegram holds the first edit back: the summary can't go, so the entry must say the job ended
+        let slow_down = json!({
+            "ok": false, "error_code": 429, "description": "Too Many Requests: retry after 30",
+            "parameters": {"retry_after": 30}
+        });
+        rig.fake.fail_next("editMessageText", 429, Some(slow_down));
+        record.file(Path::new("C:/dl/a.zip"), None);
+        record.end(JobOutcome::done());
+    }
+    // the events task has its chance to hear them now
+    settle().await;
+    parked.release();
+    rig
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_jobs_start_heard_as_its_entry_opens_is_not_lost() {
+    let rig = news_while_the_entry_opens(false).await;
+    rig.until_state(|s| s["jobs"][0]["started"] == json!(true))
+        .await;
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_jobs_end_heard_as_its_entry_opens_is_not_lost() {
+    let rig = news_while_the_entry_opens(true).await;
+    // on disk as ended and started, before its summary went: a restart won't call it unfinished
+    rig.until_state(|s| {
+        s["jobs"][0]["ended"] == json!(true) && s["jobs"][0]["started"] == json!(true)
+    })
+    .await;
+    rig.finish().await;
+}

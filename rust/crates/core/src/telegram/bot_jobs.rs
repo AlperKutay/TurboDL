@@ -3,8 +3,9 @@
 //!
 //! A job's events come from the app's threads; its listener only forwards them to the bot's events task
 //! ([`super::bot`]), which hands them to [`JobFollower::hear`]. The follower's state sits behind a lock that is never
-//! held across an await or while the state file is written; what needs a message's id (its first send, the summary
-//! before the entry leaves the state file) waits for it in a task of its own.
+//! held across an await or while the state file is flushed (a job's entry goes into the state under it, so a start or
+//! end heard right after finds the entry); what needs a message's id (its first send, the summary before the entry
+//! leaves the state file) waits for it in a task of its own.
 //!
 //! A job counts as started (so a restart tells the owner not to send it again) once it saved a file, made progress,
 //! or knows how many items it has (`progress.total`: a link's download is then in the app's list and resumes there;
@@ -264,32 +265,32 @@ impl JobFollower {
         if bot.is_stopped() {
             return;
         }
-        let (opened, concluded) = {
+        let concluded = {
             let mut followed = self.lock();
             let Some(f) = followed.get_mut(id) else {
                 return;
             };
             f.message = message_id.map_or(Message::Unsent, Message::Sent);
-            let opened = message_id.map(|message_id| OpenJob {
-                job_id: id.to_string(),
-                chat_id: f.chat_id,
-                message_id,
-                kind: kind_name(f.kind),
-                label: f.label.clone(),
-                ended: false,
-                started: f.started,
-            });
+            if let Some(message_id) = message_id {
+                // in the state before the lock goes: a start or end heard from here on finds the entry to mark
+                bot.job_opened(OpenJob {
+                    job_id: id.to_string(),
+                    chat_id: f.chat_id,
+                    message_id,
+                    kind: kind_name(f.kind),
+                    label: f.label.clone(),
+                    ended: false,
+                    started: f.started,
+                });
+            }
             if f.ended {
-                (opened, followed.shift_remove(id))
+                followed.shift_remove(id)
             } else {
                 // a prompt turning into the job's message changes at once
                 show(bot, f, true);
-                (opened, None)
+                None
             }
         };
-        if let Some(opened) = opened {
-            bot.job_opened(opened);
-        }
         if let Some(f) = concluded {
             conclude(bot, f);
         }

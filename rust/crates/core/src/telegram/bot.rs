@@ -186,6 +186,9 @@ struct Status {
     backoff_ms: u64,
 }
 
+/// Called with a job's id as its entry goes into the state file.
+type OpenedHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// What reaches the bot's events task from the app's threads.
 enum BotEvent {
     Job(JobEvent),
@@ -215,6 +218,8 @@ pub(super) struct Inner {
     /// Held while the list message is re-attached, replaced or follows a change, so these never interleave (a change
     /// can't flip `active` before recovery reads it, or edit a message that was just retired).
     list_section: Mutex<()>,
+    /// Called as a job's entry goes into the state (a test's seam).
+    opened_hook: Mutex<Option<OpenedHook>>,
     state: Mutex<BotStateFile>,
     status: Mutex<Status>,
     pub(super) jobs: JobFollower,
@@ -293,6 +298,7 @@ impl TelegramBot {
                 resumed: AtomicBool::new(false),
                 list_last: Mutex::new(None),
                 list_section: Mutex::new(()),
+                opened_hook: Mutex::new(None),
                 state: Mutex::new(state),
                 status: Mutex::new(Status {
                     current: TelegramState::Off,
@@ -351,6 +357,12 @@ impl TelegramBot {
 }
 
 impl TelegramBot {
+    /// Calls `hook` with a job's id as its entry goes into the state file (a test's seam: it may hold the bot there).
+    #[doc(hidden)]
+    pub fn on_job_opened(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        *lock(&self.inner.opened_hook) = Some(Arc::new(hook));
+    }
+
     /// The profile list changed (the app's list hook; any thread): the list message the bot follows shows it, and
     /// the state file keeps whether it goes on by itself, for the notice after a restart. A closed list's message
     /// says so and is forgotten. Ignored once the bot stopped (the app's quit stops the list after the bot) and
@@ -461,6 +473,10 @@ impl Inner {
 
     /// A job has its message: it goes into the state file.
     pub(super) fn job_opened(&self, job: OpenJob) {
+        let hook = lock(&self.opened_hook).clone();
+        if let Some(hook) = hook {
+            hook(&job.job_id);
+        }
         self.state().jobs.push(job);
         self.save_state();
     }
