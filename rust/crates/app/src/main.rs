@@ -10,7 +10,8 @@
 //! `turbodl` command in `<data dir>/bin` and Settings' PATH install, launch at login, the real
 //! power runner) is only for an installed app: a release build, not a test run
 //! ([`installed_run`]). Debug builds keep to `TurboDL-dev` (D11) and their own keyring service and
-//! notification identity.
+//! notification identity; every run but the installed app (debug builds and test runs) first
+//! downloads into `<Downloads>/TurboDL-dev` with the clipboard unwatched (`StartOptions::isolated`).
 //!
 //! The scheduler's after-all sleep and shutdown run through [`SystemPowerRunner`], which only
 //! this file can build: tests (and the library they link) can't reach it. Debug builds,
@@ -34,10 +35,10 @@ use std::time::Duration;
 
 use eframe::egui;
 use turbodl_app::autostart::{self, Autostart, LaunchAtLogin};
-use turbodl_app::cli_install::{self, SystemCli};
+use turbodl_app::cli_install;
 use turbodl_app::core::{AppCore, AppPaths, StartError, StartOptions, TelegramOptions};
 use turbodl_app::instance::{self, ShowServer};
-use turbodl_app::lifecycle::{Termination, parse_args};
+use turbodl_app::lifecycle::{self, Termination, parse_args};
 use turbodl_app::native_host::{
     self,
     registration::{Hkcu, RegisterOptions, register_native_host},
@@ -46,6 +47,9 @@ use turbodl_app::power::{Platform, PowerAction, PowerCommand, PowerRunner, power
 use turbodl_app::ui::{self, WindowCommand, WindowRemote, tray::Tray};
 use turbodl_app::{clipboard, notify};
 use turbodl_core::launch::{client_launch, system_env};
+
+/// The command line install's real system: only this binary can build it.
+mod system_cli;
 
 /// Says why the app stops: on stderr, and in a message box when `alert` (not `--headless`).
 fn report(alert: bool, message: &str) {
@@ -114,7 +118,8 @@ fn main() {
             &system_env(),
             args.headless,
         )),
-        cli_install: installed_run().then(|| SystemCli::deps(&paths.data_dir, true)),
+        cli_install: installed_run().then(|| system_cli::deps(&paths.data_dir)),
+        isolated: !installed_run(),
         telegram: telegram_options(test_run(), std::env::var(TELEGRAM_TEST_API_ENV).ok()),
         ..StartOptions::default()
     };
@@ -372,11 +377,9 @@ fn test_run() -> bool {
     )
 }
 
-/// The installed app: a release build that is not a test run. Only it registers the native host,
-/// copies the command, writes the login item and runs the real power commands (TS: packaged,
-/// without `TURBODL_USER_DATA`).
+/// The installed app: a release build that is not a test run ([`lifecycle::installed_run`]).
 fn installed_run() -> bool {
-    !cfg!(debug_assertions) && !test_run()
+    lifecycle::installed_run(cfg!(debug_assertions), test_run())
 }
 
 /// Launch at login under TurboDL's name, for an installed app only: test runs

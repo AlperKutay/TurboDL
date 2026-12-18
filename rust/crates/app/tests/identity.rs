@@ -5,16 +5,15 @@
 use std::path::{Path, PathBuf};
 
 /// Matched ignoring case.
-const LEFTOVERS: [&str; 9] = [
+const LEFTOVERS: [&str; 8] = [
     "turbodl-rust",
     "rustpreview",
     "rust preview",
     "rust-preview",
     "preview_note",
-    "until cutover",
-    "before cutover",
     "until the switch",
     "after the switch",
+    "cutover",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

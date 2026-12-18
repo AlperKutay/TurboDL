@@ -911,21 +911,27 @@ fn answers_available_in_the_installed_app() {
 
 // ---- the system's deps ----
 
-/// The system's deps are supported exactly when the caller says so (`main`: an installed app, not a debug build or a
-/// test run). Only their fields are read here: a call on supported system deps would reach the real PATH.
+/// This machine's deps (what `main` gives an installed app, there with the real system, which only the binary can
+/// build): supported, this OS, the data folder, `$HOME` and `$PATH`, and every call through the given system.
 #[test]
-fn the_systems_deps_are_supported_when_asked() {
+fn this_machines_deps_are_supported_and_call_the_given_system() {
     let dir = tempfile::tempdir().unwrap();
-    let d = cli_install::SystemCli::deps(dir.path(), true);
+    let fake = Arc::new(Fake::default());
+    let d = CliDeps::of_this_machine(dir.path(), fake.clone());
     assert!(d.supported);
+    assert_eq!(d.platform, Platform::current());
     assert_eq!(d.user_data_dir, dir.path().to_string_lossy());
-    let d = cli_install::SystemCli::deps(dir.path(), false);
-    assert!(!d.supported);
-    // unsupported deps never reach the system
-    assert_eq!(cli_status(&d), CliStatus::default());
+    assert_eq!(d.path_env, std::env::var("PATH").unwrap_or_default());
     assert_eq!(
-        install_cli(&d),
-        Err("Available in the installed app.".to_string())
+        d.home_dir,
+        dirs::home_dir()
+            .map(|home| home.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    );
+    assert_eq!(install_cli(&d), Ok(()));
+    assert!(
+        !fake.events().is_empty() || !fake.links().is_empty() || !fake.admin().is_empty(),
+        "the install went to the fake"
     );
 }
 

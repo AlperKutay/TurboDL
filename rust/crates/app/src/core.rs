@@ -185,6 +185,23 @@ impl AppPaths {
     }
 }
 
+/// The settings a first start (no settings.json) takes: the Electron app's, or for an isolated run
+/// ([`StartOptions::isolated`]) its own download folder and no clipboard watching.
+fn first_start_settings(downloads_dir: &Path, isolated: bool) -> Settings {
+    let defaults = Settings::defaults(downloads_dir);
+    if !isolated {
+        return defaults;
+    }
+    Settings {
+        base_dir: downloads_dir
+            .join(turbodl_core::user_data::DEV_DATA_DIR_NAME)
+            .to_string_lossy()
+            .into_owned(),
+        watch_clipboard: false,
+        ..defaults
+    }
+}
+
 /// Opens files and folders in the system's apps (injectable so tests open nothing).
 pub trait Opener: Send + Sync {
     /// Opens a file or folder with its default app.
@@ -232,6 +249,12 @@ pub struct StartOptions {
     /// Turns launch at login on and off when the setting changes; `None` touches nothing (the
     /// default, so tests and `TURBODL_USER_DATA` runs never change the system's login items).
     pub launch_at_login: Option<Arc<dyn LaunchAtLogin>>,
+    /// Not the installed app (a debug build or a test run; `main` sets it from
+    /// [`crate::lifecycle::installed_run`]): a first start downloads into `<Downloads>/TurboDL-dev`
+    /// and doesn't watch the clipboard, so it never shares the installed app's download folder
+    /// (two apps' `<name>.turbodl` files) or answers its copied links. `false` (the default): the
+    /// Electron app's defaults.
+    pub isolated: bool,
     /// Test seam (TS `ytdlpCommand`): runs a stand-in instead of the downloaded yt-dlp.
     pub ytdlp_command: Option<YtdlpCommand>,
     /// The ffmpeg that joins tracks; `None`: the one next to the executable, if any.
@@ -274,6 +297,7 @@ impl Default for StartOptions {
             save_debounce: Duration::from_millis(250),
             quit_wait: Duration::from_secs(5),
             launch_at_login: None,
+            isolated: false,
             ytdlp_command: None,
             ffmpeg_path: None,
             power: Arc::new(RecordingPowerRunner::default()),
@@ -569,7 +593,7 @@ impl AppCore {
         let instance_lock = lock_data_dir(&paths.data_dir)?;
         let settings_file = SettingsFile::new(
             &paths.data_dir,
-            Settings::defaults(&paths.downloads_dir),
+            first_start_settings(&paths.downloads_dir, options.isolated),
             options.save_debounce,
         );
         let settings: SharedSettings = Arc::new(Mutex::new(settings_file.load()));

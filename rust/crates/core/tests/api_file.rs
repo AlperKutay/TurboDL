@@ -495,8 +495,22 @@ fn the_folder_is_turbodl_and_debug_builds_have_their_own() {
 /// The config dir, as Electron's `userData` (`%APPDATA%`, `~/Library/Application Support`, and on Linux
 /// `$XDG_CONFIG_HOME` or `~/.config`, which the Python client and the GE75 bot's mount expect).
 #[test]
-fn the_folder_lives_in_the_config_dir() {
-    assert_eq!(default_data_root(), dirs::config_dir());
+fn the_folder_lives_where_electron_keeps_its_user_data() {
+    let root = default_data_root().expect("a config dir");
+    #[cfg(windows)]
+    assert_eq!(root, PathBuf::from(std::env::var_os("APPDATA").unwrap()));
+    #[cfg(unix)]
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    #[cfg(target_os = "macos")]
+    assert_eq!(root, home.join("Library").join("Application Support"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // GE75's bot mounts ~/.config/TurboDL; an absolute $XDG_CONFIG_HOME wins, a relative one is ignored
+        let xdg = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute());
+        assert_eq!(root, xdg.unwrap_or_else(|| home.join(".config")));
+    }
 }
 
 #[test]

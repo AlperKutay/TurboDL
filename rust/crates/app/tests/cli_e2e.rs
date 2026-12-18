@@ -7,8 +7,8 @@
 //!   command starts through `api.json`'s `launch` (`turbodl-app --headless`, map D5) never binds 47123. That app is
 //!   stopped by the process id in its `turbodl.pid`, once that id is alive, isn't the first app's, and its API
 //!   answers with the folder's token.
-//! - "shows the Command line section in Settings" is `tests/settings_form.rs` (the gated note) and the
-//!   `<data dir>/bin` check below (nothing copied before cutover).
+//! - "shows the Command line section in Settings" is `tests/settings_form.rs` and `tests/window_flows.rs` (the note),
+//!   and the `<data dir>/bin` check below (a test run copies nothing).
 //! - The Python cases run `python -I -X utf8` (no `PYTHONPATH`, no site packages, no script folder on the path): the
 //!   client's folder is handed to the script, which puts it on `sys.path`. They are skipped, with a note on stderr,
 //!   when no Python 3.9+ is found (`scripts/python-lookup.cjs`' rules).

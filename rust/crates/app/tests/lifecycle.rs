@@ -1,7 +1,7 @@
 //! How `turbodl-app` reads its arguments (a toast's activation start is a background start) and listens for the
 //! signals that end it. The signals themselves reach a spawned app in `tests/headless.rs`.
 
-use turbodl_app::lifecycle::{Args, Termination, parse_args};
+use turbodl_app::lifecycle::{Args, Termination, installed_run, parse_args};
 
 fn parse(args: &[&str]) -> Result<Args, String> {
     parse_args(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
@@ -70,4 +70,15 @@ fn a_toasts_activation_start_is_a_background_start() {
 async fn listens_for_the_ending_signals() {
     let termination = Termination::listen();
     assert!(termination.is_ok(), "{:?}", termination.err());
+}
+
+/// The one gate before anything outside the data folder (native host registration, the command's copy and PATH
+/// install, the login item, the real power commands, the Electron app's first-start defaults): only a release build
+/// that is not a test run (`TURBODL_USER_DATA` naming a folder of its own) is the installed app.
+#[test]
+fn only_a_release_build_that_is_no_test_run_is_the_installed_app() {
+    assert!(installed_run(false, false));
+    assert!(!installed_run(true, false));
+    assert!(!installed_run(false, true));
+    assert!(!installed_run(true, true));
 }

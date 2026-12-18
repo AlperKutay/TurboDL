@@ -21,7 +21,12 @@ struct App {
 
 impl App {
     fn start(data: &Path, port: u16) -> App {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_turbodl-app"))
+        App::start_by(Command::new(env!("CARGO_BIN_EXE_turbodl-app")), data, port)
+    }
+
+    /// `command` (the app, or a program that runs it) with the app's arguments.
+    fn start_by(mut command: Command, data: &Path, port: u16) -> App {
+        let mut child = command
             .args(["--headless", "--port", &port.to_string()])
             .env("TURBODL_USER_DATA", data)
             .stdout(Stdio::piped())
@@ -281,6 +286,98 @@ async fn sigterm_and_sighup_quit_on_the_quit_path() {
         );
         server.close().await;
     }
+}
+
+/// `nohup turbodl-app --headless &`: a hangup the app was started ignoring stays ignored (only SIGTERM ends it).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hangup_ignored_at_start_stays_ignored() {
+    let base = tempfile::tempdir().unwrap();
+    let data = data_dir_with_settings(base.path(), "");
+    let mut command = Command::new("nohup");
+    command
+        .arg(env!("CARGO_BIN_EXE_turbodl-app"))
+        .stdin(Stdio::null());
+    let mut app = App::start_by(command, data.path(), 0);
+    assert!(app.port.is_some(), "{}", app.stderr_text());
+    // nohup runs the app in its own process
+    let pid = app.child.id().to_string();
+    let kill = |signal: &str| {
+        let sent = Command::new("kill")
+            .args(["-s", signal, &pid])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+    };
+    kill("HUP");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        app.child.try_wait().unwrap().is_none(),
+        "SIGHUP ended an app started under nohup"
+    );
+    kill("TERM");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let exit = loop {
+        if let Some(exit) = app.child.try_wait().unwrap() {
+            break exit;
+        }
+        assert!(Instant::now() < deadline, "SIGTERM: still running");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(exit.code(), Some(0), "{}", app.stderr_text());
+}
+
+/// A test run (`TURBODL_USER_DATA` naming a folder of its own) reaches nothing outside its data folder: no browser
+/// manifests (`native-host/`), no copied command (`bin/`), no login item. On Unix the login item and the browsers'
+/// folders live under `$HOME`/`$XDG_CONFIG_HOME`, so a temp home catches a slip there, with launch at login on; on
+/// Windows they would be the real registry, so there it stays off and the gate itself is pinned in
+/// `tests/lifecycle.rs`. CI's `cargo test --release` runs this against the release binary too.
+#[test]
+fn a_test_run_reaches_nothing_outside_its_data_folder() {
+    let base = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let extra = if cfg!(unix) {
+        r#", "launchAtLogin": true"#
+    } else {
+        ""
+    };
+    let data = data_dir_with_settings(base.path(), extra);
+    #[allow(unused_mut)]
+    let mut command = Command::new(env!("CARGO_BIN_EXE_turbodl-app"));
+    #[cfg(unix)]
+    command
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"));
+    // every start-up step (login item, native host, command copy) runs before the listening line
+    let app = App::start_by(command, data.path(), 0);
+    assert!(app.port.is_some(), "{}", app.stderr_text());
+    for name in ["native-host", "bin"] {
+        assert!(!data.path().join(name).exists(), "{name} written");
+    }
+    let mut found = Vec::new();
+    let mut dirs = vec![home.path().to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && [
+                    "turbodl.desktop",
+                    "com.turbodl.app.plist",
+                    "com.turbodl.host.json",
+                ]
+                .contains(&name)
+            {
+                found.push(path);
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "written outside the data folder: {found:?}"
+    );
+    drop(app);
 }
 
 #[tokio::test(flavor = "multi_thread")]

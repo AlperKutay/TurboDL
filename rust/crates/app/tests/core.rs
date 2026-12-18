@@ -988,6 +988,51 @@ async fn a_first_start_takes_the_electron_apps_defaults() {
     core.shutdown().await.unwrap();
 }
 
+/// A run that isn't the installed app (a debug build or a test run: `main` sets `isolated`) never
+/// shares the installed app's download folder or answers its copied links: a first start
+/// downloads into `<Downloads>/TurboDL-dev` and leaves the clipboard alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_isolated_first_start_keeps_off_the_installed_apps_folder_and_clipboard() {
+    let root = tempfile::tempdir().unwrap();
+    let downloads = root.path().join("Downloads");
+    let core = AppCore::start(
+        AppPaths {
+            data_dir: root.path().join("user"),
+            downloads_dir: downloads.clone(),
+        },
+        StartOptions {
+            port: Some(0),
+            isolated: true,
+            opener: Arc::new(NoOpener),
+            documents_dir: Some(root.path().join("Documents")),
+            extension_dir: Some(root.path().join("extension-src")),
+            ..StartOptions::default()
+        },
+    )
+    .await
+    .unwrap_or_else(|err| panic!("start: {err}"));
+    let settings = core.snapshot().settings;
+    assert_eq!(
+        settings.base_dir,
+        downloads.join("TurboDL-dev").to_string_lossy()
+    );
+    assert!(!settings.watch_clipboard);
+    // everything else is the Electron app's
+    assert_eq!(
+        Settings {
+            base_dir: Settings::defaults(&downloads).base_dir,
+            watch_clipboard: true,
+            ..settings
+        },
+        Settings::defaults(&downloads)
+    );
+    assert!(
+        !StartOptions::default().isolated,
+        "the library default is Electron's"
+    );
+    core.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn one_core_per_data_folder() {
     let f = start(json!({})).await;
