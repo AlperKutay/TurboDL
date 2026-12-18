@@ -178,8 +178,8 @@ struct Host {
     /// Set: saving works as the app's settings change, which holds `updating` and applies the service inside.
     service: OnceLock<Weak<TelegramService>>,
     updating: tokio::sync::Mutex<()>,
-    /// Set: reading the settings panics (a broken app).
-    broken: AtomicBool,
+    /// Set: reading the settings panics with this (a broken app).
+    broken: Mutex<Option<String>>,
     me: Weak<Host>,
 }
 
@@ -194,7 +194,7 @@ impl Host {
             logs: Mutex::default(),
             service: OnceLock::new(),
             updating: tokio::sync::Mutex::new(()),
-            broken: AtomicBool::new(false),
+            broken: Mutex::new(None),
             me: me.clone(),
         })
     }
@@ -232,7 +232,10 @@ impl Host {
 
 impl ServiceHost for Host {
     fn settings(&self) -> TelegramSettings {
-        assert!(!self.broken.load(Ordering::SeqCst), "the settings broke");
+        let broken = self.broken.lock().unwrap().clone();
+        if let Some(why) = broken {
+            panic!("{why}");
+        }
         self.now()
     }
 
@@ -774,19 +777,25 @@ async fn a_token_is_trimmed_before_it_is_checked_and_saved() {
 #[tokio::test]
 async fn a_token_change_that_fails_is_a_failure_not_a_refusal() {
     let rig = Rig::new().await;
+    rig.save_token(TOKEN_A, Arc::new(Plain));
     let service = rig.service();
     service.start().await;
-    rig.host.broken.store(true, Ordering::SeqCst);
-    let failed = service.set_token(Some(TOKEN_A)).await;
-    rig.host.broken.store(false, Ordering::SeqCst);
+    until("ok", || service.status().state == TelegramState::Ok).await;
+    // a failure whose text names the token that ran and the new one: neither is shown
+    *rig.host.broken.lock().unwrap() = Some(format!("the settings broke at {TOKEN_A} {TOKEN_B}"));
+    let failed = service.set_token(Some(TOKEN_B)).await;
+    *rig.host.broken.lock().unwrap() = None;
     assert_eq!(
         failed,
-        Err(TokenChangeError::Failed("the settings broke".to_string()))
+        Err(TokenChangeError::Failed(
+            "the settings broke at <token> <token>".to_string()
+        ))
     );
     assert!(
         rig.host
             .logs()
-            .contains(&"lifecycle change failed: the settings broke".to_string()),
+            .iter()
+            .any(|line| line.starts_with("lifecycle change failed: the settings broke")),
         "{:?}",
         rig.host.logs()
     );

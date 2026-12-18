@@ -288,17 +288,21 @@ impl TelegramService {
         if value.as_deref().is_some_and(|v| !is_bot_token(v)) {
             return Err(TokenChangeError::Refused(BAD_TOKEN.to_string()));
         }
-        let given = value.clone();
+        // the failure's text goes to the API and the command line: without the new token, the saved one or the
+        // running bot's, before or after
+        let mut tokens: Vec<String> = value.iter().cloned().collect();
+        tokens.extend(self.shared.tokens_in_use());
         match self
             .shared
             .serial(|s| async move { s.set_token(value).await })
             .await
         {
             Ok(saved) => saved.map_err(TokenChangeError::Refused),
-            Err(why) => Err(TokenChangeError::Failed(match &given {
-                Some(token) => scrub(&why, token),
-                None => why,
-            })),
+            Err(why) => {
+                tokens.extend(self.shared.tokens_in_use());
+                let why = tokens.iter().fold(why, |why, token| scrub(&why, token));
+                Err(TokenChangeError::Failed(why))
+            }
         }
     }
 
@@ -439,6 +443,18 @@ impl Shared {
 
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    /// The saved token and the running bot's.
+    fn tokens_in_use(&self) -> Vec<String> {
+        let state = self.state();
+        [
+            state.token.clone(),
+            state.bot.as_ref().map(|running| running.token.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     fn bot(&self) -> Option<Arc<TelegramBot>> {
