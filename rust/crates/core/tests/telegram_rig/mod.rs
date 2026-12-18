@@ -423,8 +423,13 @@ impl Rig {
         self.store.lock().unwrap().clone()
     }
 
-    /// A bot on the fake, not started.
+    /// A bot on the fake, not started; its first start inside this app run.
     pub fn bot(&self, app: &Arc<FakeApp>) -> Arc<TelegramBot> {
+        self.bot_after(app, false)
+    }
+
+    /// A bot on the fake, not started; `after_app_start`: the bot's first start since the app started.
+    pub fn bot_after(&self, app: &Arc<FakeApp>, after_app_start: bool) -> Arc<TelegramBot> {
         let bot = Arc::new(TelegramBot::new(BotOptions {
             api: Arc::new(
                 BotApi::new(FAKE_TOKEN, self.fake.url())
@@ -434,6 +439,7 @@ impl Rig {
             host: self.host.clone(),
             owner: None,
             store: self.store(),
+            after_app_start,
             clock: self.clock.clone(),
         }));
         self.bots.lock().unwrap().push(bot.clone());
@@ -442,8 +448,13 @@ impl Rig {
 
     /// Starts a bot and waits for its next poll: whatever it recovered is queued by then.
     pub async fn start(&self, app: &Arc<FakeApp>) -> Arc<TelegramBot> {
+        self.start_after(app, false).await
+    }
+
+    /// As [`Self::start`], for a bot that may be the first since the app started.
+    pub async fn start_after(&self, app: &Arc<FakeApp>, after_app_start: bool) -> Arc<TelegramBot> {
         let before = self.polls();
-        let bot = self.bot(app);
+        let bot = self.bot_after(app, after_app_start);
         bot.start();
         self.until(|f| polls(&f.calls()) > before).await;
         bot
@@ -586,6 +597,15 @@ pub fn keyboard(rows: &[&[(&str, &str)]]) -> Option<Value> {
             })
             .collect(),
     ))
+}
+
+/// The edits asked of one message, from the `from`th call on.
+pub fn edits_of(fake: &FakeTelegram, message_id: i64, from: usize) -> Vec<Value> {
+    fake.calls()[from..]
+        .iter()
+        .filter(|c| c.method == "editMessageText" && c.body["message_id"] == json!(message_id))
+        .map(|c| c.body.clone())
+        .collect()
 }
 
 pub async fn settle() {

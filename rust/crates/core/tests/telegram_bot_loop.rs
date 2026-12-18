@@ -291,6 +291,7 @@ impl Rig {
                 probe: self.host.probe.clone(),
             })),
             store,
+            after_app_start: false,
             clock: self.clock.clone(),
         })
     }
