@@ -25,3 +25,31 @@ pub fn user_data_dir_from(var: Option<OsString>, data_dir: Option<PathBuf>) -> P
             .join(DATA_DIR_NAME),
     }
 }
+
+/// Whether `$TURBODL_USER_DATA` (`var`) names another folder than the default `<data dir>/TurboDL-rust`: a run with a
+/// data folder of its own (tests, dev runs). Naming the default folder itself (a client that put the preview's folder
+/// in the variable, then started the app with it) is the normal app. Folders that exist are compared as the system
+/// resolves them; otherwise as written (ignoring case on Windows, and a trailing separator).
+pub fn other_user_data(var: Option<OsString>, data_dir: Option<PathBuf>) -> bool {
+    let Some(var) = var.filter(|var| !var.is_empty()) else {
+        return false;
+    };
+    !same_folder(&PathBuf::from(var), &user_data_dir_from(None, data_dir))
+}
+
+fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return a == b;
+    }
+    let written = |p: &std::path::Path| {
+        let text = p.to_string_lossy().into_owned();
+        if cfg!(windows) {
+            text.replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_lowercase()
+        } else {
+            text.trim_end_matches('/').to_string()
+        }
+    };
+    written(a) == written(b)
+}

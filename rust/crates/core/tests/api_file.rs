@@ -16,7 +16,7 @@ use turbodl_core::api::{
     write_api_file_with,
 };
 use turbodl_core::launch::{Platform, client_launch, launch_spec};
-use turbodl_core::user_data::user_data_dir_from;
+use turbodl_core::user_data::{other_user_data, user_data_dir_from};
 
 fn launch() -> ApiLaunch {
     ApiLaunch {
@@ -500,4 +500,40 @@ fn the_data_folder_is_turbodl_user_data_else_the_previews_own() {
         user_data_dir_from(None, None),
         std::env::temp_dir().join("TurboDL-rust")
     );
+}
+
+/// A client started the app with `TURBODL_USER_DATA` naming the preview's own folder (as the README once suggested):
+/// that is the normal app, not a test run with its own folder.
+#[test]
+fn only_a_turbodl_user_data_naming_another_folder_is_another_data_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("data");
+    std::fs::create_dir_all(base.join("TurboDL-rust")).unwrap();
+    let other = |var: Option<&std::ffi::OsStr>| {
+        other_user_data(var.map(OsString::from), Some(base.clone()))
+    };
+    assert!(!other(None));
+    assert!(!other(Some("".as_ref())));
+    assert!(!other(Some(base.join("TurboDL-rust").as_os_str())));
+    // the same folder spelt otherwise
+    assert!(!other(Some(
+        base.join(".").join("TurboDL-rust").as_os_str()
+    )));
+    let mut slash = base.join("TurboDL-rust").into_os_string();
+    slash.push(std::path::MAIN_SEPARATOR_STR);
+    assert!(!other(Some(&slash)));
+    assert!(other(Some(root.path().join("t").as_os_str())));
+    assert!(other(Some(base.as_os_str())));
+    // not there yet: compared as written
+    assert!(!other_user_data(
+        Some(OsString::from(base.join("gone").join("TurboDL-rust"))),
+        Some(base.join("gone"))
+    ));
+    assert!(other_user_data(
+        Some(OsString::from(base.join("gone").join("x"))),
+        Some(base.join("gone"))
+    ));
+    // Windows paths ignore case
+    #[cfg(windows)]
+    assert!(!other(Some(base.join("turbodl-RUST").as_os_str())));
 }

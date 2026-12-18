@@ -351,9 +351,13 @@ fn write_cli_command(data_dir: &std::path::Path) {
     }
 }
 
-/// A run with its own data folder (`TURBODL_USER_DATA`): tests and dev runs.
+/// A run with a data folder of its own (`TURBODL_USER_DATA` naming another folder than the preview's): tests and dev
+/// runs. The variable naming the preview's own folder (an API client started the app with it) is the normal app.
 fn test_run() -> bool {
-    std::env::var_os("TURBODL_USER_DATA").is_some_and(|dir| !dir.is_empty())
+    turbodl_core::user_data::other_user_data(
+        std::env::var_os(turbodl_core::user_data::USER_DATA_ENV),
+        dirs::data_dir(),
+    )
 }
 
 /// Launch at login under the preview's name; none for test runs (`TURBODL_USER_DATA`), which must
