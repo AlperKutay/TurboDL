@@ -95,12 +95,12 @@ fn drops_the_rest() {
         None
     );
     let edited = Update {
-        edited_message: Some(msg(42, "hi")),
+        edited_message: Some(serde_json::to_value(msg(42, "hi")).unwrap()),
         ..update()
     };
     assert_eq!(owner_update(&edited, Some(42)), None);
     let post = Update {
-        channel_post: Some(msg(42, "hi")),
+        channel_post: Some(serde_json::to_value(msg(42, "hi")).unwrap()),
         ..update()
     };
     assert_eq!(owner_update(&post, Some(42)), None);
@@ -370,4 +370,37 @@ fn reads_updates_tolerantly() {
     }))
     .unwrap();
     assert_eq!(u.message.unwrap().chat.id, -1_001_234_567_890);
+    // an odd edited message or channel post beside a press never makes the press unreadable
+    let u: Update = serde_json::from_value(json!({
+        "update_id": 10,
+        "edited_message": {"message_id": "not a number"},
+        "channel_post": 5,
+        "callback_query": {"id": "q", "from": {"id": 42}, "data": "sa",
+            "message": {"message_id": 3, "chat": {"id": 42, "type": "private"}}},
+    }))
+    .unwrap();
+    assert!(matches!(
+        owner_update(&u, Some(42)),
+        Some(OwnerUpdate::Press { .. })
+    ));
+}
+
+#[test]
+fn an_update_without_the_fields_the_bot_needs_does_not_read() {
+    // the bot loop moves its offset past these (they never reach the gate)
+    for bad in [
+        json!({"message": {"message_id": 1, "chat": {"id": 1}}}),
+        json!({"update_id": 1, "message": {"chat": {"id": 1}}}),
+        json!({"update_id": 1, "message": {"message_id": 1}}),
+        json!({"update_id": 1, "message": {"message_id": 1, "chat": {"type": "private"}}}),
+        json!({"update_id": 1, "callback_query": {"from": {"id": 1}}}),
+        json!({"update_id": 1, "callback_query": {"id": "q"}}),
+        json!({"update_id": 1, "message": {"message_id": 1, "chat": {"id": 1}, "document": {"file_name": "a.txt"}}}),
+        json!({"update_id": 1.5}),
+    ] {
+        assert!(
+            serde_json::from_value::<Update>(bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
 }

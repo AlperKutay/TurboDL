@@ -2,9 +2,15 @@
 //! `TelegramPairResult`, `chatIdProblem`), in camelCase with unset fields left out, and the parts of the Telegram Bot
 //! API objects the bot reads (TS `telegram/types.ts`), in Telegram's snake_case. The token is never in any of these.
 //!
-//! The Bot API objects are read tolerantly: unknown fields are ignored and a chat's type is plain text, so a field or
-//! a chat type Telegram adds later never makes an update unreadable. An update that still doesn't read is skipped by
-//! the bot, past its `update_id`.
+//! The Bot API objects are read tolerantly: unknown fields are ignored, a chat's type is plain text, and the kinds of
+//! update the bot never acts on (`edited_message`, `channel_post`) are kept as raw JSON, so a field, a chat type or
+//! an odd sibling Telegram sends never makes an update unreadable.
+//!
+//! Deliberately required, because Telegram always sends them and the bot can do nothing safe without them:
+//! `Update.update_id`; a message's `message_id` and `chat` (with the chat's `id`); a callback query's `id` and `from`
+//! (with the user's `id`); a document's `file_id`. Everything else is optional. An update missing a required field
+//! doesn't read as an [`Update`]: the bot loop parses each update on its own (the client hands them over as JSON)
+//! and moves its offset past one that doesn't read, so it is ignored and never holds up the others.
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -205,10 +211,12 @@ pub struct Update {
     pub message: Option<TgMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callback_query: Option<TgCallbackQuery>,
+    /// Never acted on: kept as it came, so its shape can't make the update unreadable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edited_message: Option<TgMessage>,
+    pub edited_message: Option<Value>,
+    /// Never acted on, as `edited_message`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channel_post: Option<TgMessage>,
+    pub channel_post: Option<Value>,
 }
 
 /// One button under a message. `callback_data` is at most 64 bytes (UTF-8).

@@ -312,7 +312,9 @@ async fn counts_the_polls_open_at_once_and_a_client_that_leaves_ends_its_poll() 
     );
     assert_eq!(fake.max_open_polls(), 2);
     assert_eq!(fake.open_polls(), 0);
-    // a poll whose client goes away is no longer open, long before its hold would end
+    // a poll whose client goes away is no longer open, long before its hold would end: the hold ends a second after
+    // the fake got the poll, which is after `started`, so a poll still open until then fails the check below
+    let started = Instant::now();
     let leaving = tokio::spawn({
         let url = format!("{}/bot{FAKE_TOKEN}/getUpdates", fake.url());
         async move {
@@ -325,11 +327,14 @@ async fn counts_the_polls_open_at_once_and_a_client_that_leaves_ends_its_poll() 
     });
     fake.wait_for(|f| f.open_polls() == 1, Duration::from_secs(1))
         .await;
-    let gone = Instant::now();
     leaving.abort();
-    fake.wait_for(|f| f.open_polls() == 0, Duration::from_millis(600))
+    fake.wait_for(|f| f.open_polls() == 0, Duration::from_secs(2))
         .await;
-    assert!(gone.elapsed() < Duration::from_millis(600));
+    let ended = started.elapsed();
+    assert!(
+        ended < Duration::from_millis(800),
+        "the poll ended only with its hold ({ended:?})"
+    );
     fake.close().await;
 }
 

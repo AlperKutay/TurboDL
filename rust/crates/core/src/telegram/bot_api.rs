@@ -2,7 +2,8 @@
 //! JSON body; files are `GET <base>/file/bot<token>/<path>`. Plain text only (no `parse_mode`).
 //!
 //! The token is in every URL, so it must never reach an error text, a log or a `Debug` print: reqwest's errors are
-//! taken without their URL, every text is scrubbed, and [`BotApi`] prints no token.
+//! taken without their URL, every text is scrubbed, redirects are not followed (so no Referer carries the token to
+//! another host), and [`BotApi`] prints no token.
 //!
 //! The base has no default: the app passes [`TELEGRAM_API`] itself, and tests pass the fake's, so no test can reach
 //! the real Telegram by leaving it out.
@@ -14,6 +15,7 @@ use std::time::Duration;
 
 use reqwest::Client;
 use reqwest::header::CONTENT_TYPE;
+use reqwest::redirect::Policy;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -199,8 +201,12 @@ impl fmt::Debug for BotApi {
 impl BotApi {
     /// The API at `base` (trailing slashes dropped), e.g. [`TELEGRAM_API`].
     pub fn new(token: &str, base: &str) -> Self {
+        // A redirect is never followed: the token is in the path, and reqwest would hand the old URL to the new host
+        // as the Referer. Telegram doesn't redirect its API; a redirect is answered as its status (`HTTP 302`).
         let client = Client::builder()
             .no_proxy()
+            .redirect(Policy::none())
+            .referer(false)
             .connect_timeout(CONNECT_TIMEOUT)
             .build()
             .expect("HTTP client configuration is valid");
@@ -417,19 +423,18 @@ impl BotApi {
         let err = err.without_url();
         TelegramError {
             unsent,
-            ..TelegramError::new(
-                TelegramErrorKind::Network,
-                scrub(&format!("Network error: {}", chain_text(&err)), &self.token),
-            )
+            ..TelegramError::new(TelegramErrorKind::Network, self.network_text(&err))
         }
+    }
+
+    /// A network error's text: the error and its causes, scrubbed of the token.
+    fn network_text(&self, err: &(dyn StdError + 'static)) -> String {
+        scrub(&format!("Network error: {}", chain_text(err)), &self.token)
     }
 
     /// An answer that came but can't be read.
     fn unreadable(&self, err: &serde_json::Error) -> TelegramError {
-        TelegramError::new(
-            TelegramErrorKind::Network,
-            scrub(&format!("Network error: {err}"), &self.token),
-        )
+        TelegramError::new(TelegramErrorKind::Network, self.network_text(err))
     }
 
     /// The error an HTTP status and Telegram's answer mean.
@@ -507,11 +512,12 @@ mod tests {
     fn a_network_errors_causes_are_told_and_scrubbed() {
         // TS "errors never contain the token": a cause that names the URL keeps its words but not the token
         let token = "99:secret-token";
+        let api = BotApi::new(token, "http://127.0.0.1:1");
         let err = chain(&[
             "fetch failed",
             &format!("connect ECONNREFUSED http://127.0.0.1:1/bot{token}/getMe"),
         ]);
-        let text = scrub(&format!("Network error: {}", chain_text(&err)), token);
+        let text = api.network_text(&err);
         assert_eq!(
             text,
             "Network error: fetch failed: connect ECONNREFUSED http://127.0.0.1:1/bot<token>/getMe"

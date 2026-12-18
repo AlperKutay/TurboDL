@@ -29,6 +29,27 @@ fn clean(err: &TelegramError, token: &str) -> TelegramError {
     err.clone()
 }
 
+/// Every error the tests meet goes through this: neither its `Display` nor its `Debug` holds the fake token.
+trait Checked {
+    fn checked(self) -> Self;
+}
+
+impl Checked for TelegramError {
+    fn checked(self) -> Self {
+        clean(&self, FAKE_TOKEN)
+    }
+}
+
+impl Checked for CallError {
+    fn checked(self) -> Self {
+        if let CallError::Telegram(err) = &self {
+            clean(err, FAKE_TOKEN);
+        }
+        assert!(!format!("{self} {self:?}").contains(FAKE_TOKEN), "{self:?}");
+        self
+    }
+}
+
 fn telegram(err: CallError) -> TelegramError {
     match err {
         CallError::Telegram(err) => err,
@@ -56,14 +77,15 @@ async fn hung_server() -> (String, tokio::task::JoinHandle<()>) {
 }
 
 /// A server that answers every request with these raw bytes, then closes the connection.
-async fn raw_server(answer: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
+async fn raw_server(answer: impl Into<Vec<u8>>) -> (String, tokio::task::JoinHandle<()>) {
+    let answer: Vec<u8> = answer.into();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             let mut buf = vec![0u8; 64 * 1024];
             let _ = socket.read(&mut buf).await;
-            let _ = socket.write_all(answer).await;
+            let _ = socket.write_all(&answer).await;
             let _ = socket.shutdown().await;
         }
     });
@@ -142,7 +164,10 @@ async fn edit_message_text_with_none_removes_the_buttons() {
 async fn status_401_is_unauthorized() {
     let fake = FakeTelegram::start().await;
     let bad = BotApi::new("0:wrong", fake.url());
-    let err = clean(&telegram(bad.get_me(None).await.unwrap_err()), "0:wrong");
+    let err = clean(
+        &telegram(bad.get_me(None).await.unwrap_err().checked()),
+        "0:wrong",
+    );
     assert_eq!(err.kind, TelegramErrorKind::Unauthorized);
     assert_eq!(err.message, "Unauthorized");
     fake.close().await;
@@ -155,7 +180,8 @@ async fn status_409_is_conflict() {
     let err = telegram(
         api.get_updates(0, 0, &CancellationToken::new())
             .await
-            .unwrap_err(),
+            .unwrap_err()
+            .checked(),
     );
     assert_eq!(err.kind, TelegramErrorKind::Conflict);
     assert_eq!(
@@ -173,12 +199,20 @@ async fn status_429_carries_retry_after() {
         429,
         Some(json!({"ok": false, "error_code": 429, "description": "Too Many Requests", "parameters": {"retry_after": 7}})),
     );
-    let err = api.send_message(1, "x", None, None).await.unwrap_err();
+    let err = api
+        .send_message(1, "x", None, None)
+        .await
+        .unwrap_err()
+        .checked();
     assert_eq!(err.kind, TelegramErrorKind::RateLimited);
     assert_eq!(err.retry_after, Some(7));
     // without the parameter, none
     fake.fail_next("sendMessage", 429, None);
-    let err = api.send_message(1, "x", None, None).await.unwrap_err();
+    let err = api
+        .send_message(1, "x", None, None)
+        .await
+        .unwrap_err()
+        .checked();
     assert_eq!(err.retry_after, None);
     fake.close().await;
 }
@@ -190,19 +224,25 @@ async fn not_modified_and_not_found_are_told_apart() {
     let err = api
         .edit_message_text(1, id, "same", None)
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .checked();
     assert_eq!(err.kind, TelegramErrorKind::NotModified);
     let err = api
         .edit_message_text(1, id + 999, "x", None)
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .checked();
     assert_eq!(err.kind, TelegramErrorKind::NotFound);
     fake.fail_next(
         "editMessageText",
         400,
         Some(json!({"ok": false, "description": "Bad Request: message can't be edited"})),
     );
-    let err = api.edit_message_text(1, id, "y", None).await.unwrap_err();
+    let err = api
+        .edit_message_text(1, id, "y", None)
+        .await
+        .unwrap_err()
+        .checked();
     assert_eq!(err.kind, TelegramErrorKind::NotFound);
     fake.close().await;
 }
@@ -215,18 +255,26 @@ async fn other_400_is_bad_request_and_5xx_is_server() {
         400,
         Some(json!({"ok": false, "description": "Bad Request: chat not found"})),
     );
-    let err = api.send_message(1, "x", None, None).await.unwrap_err();
+    let err = api
+        .send_message(1, "x", None, None)
+        .await
+        .unwrap_err()
+        .checked();
     assert_eq!(err.kind, TelegramErrorKind::BadRequest);
     assert_eq!(err.message, "Bad Request: chat not found");
     fake.fail_next("sendMessage", 502, None);
     assert_eq!(
-        api.send_message(1, "x", None, None).await.unwrap_err().kind,
+        api.send_message(1, "x", None, None)
+            .await
+            .unwrap_err()
+            .checked()
+            .kind,
         TelegramErrorKind::Server
     );
     // a 404 is not found; a 200 whose answer is not ok is a bad request
     fake.fail_next("getMe", 404, None);
     assert_eq!(
-        telegram(api.get_me(None).await.unwrap_err()).kind,
+        telegram(api.get_me(None).await.unwrap_err().checked()).kind,
         TelegramErrorKind::NotFound
     );
     fake.fail_next(
@@ -235,7 +283,7 @@ async fn other_400_is_bad_request_and_5xx_is_server() {
         Some(json!({"ok": false, "description": "odd"})),
     );
     assert_eq!(
-        telegram(api.get_me(None).await.unwrap_err()).kind,
+        telegram(api.get_me(None).await.unwrap_err().checked()).kind,
         TelegramErrorKind::BadRequest
     );
     fake.close().await;
@@ -247,7 +295,10 @@ async fn a_refused_connection_is_network() {
         FAKE_TOKEN,
         &format!("http://127.0.0.1:{}", closed_port().await),
     );
-    let err = clean(&telegram(api.get_me(None).await.unwrap_err()), FAKE_TOKEN);
+    let err = clean(
+        &telegram(api.get_me(None).await.unwrap_err().checked()),
+        FAKE_TOKEN,
+    );
     assert_eq!(err.kind, TelegramErrorKind::Network);
     assert!(err.unsent);
     assert!(
@@ -256,7 +307,11 @@ async fn a_refused_connection_is_network() {
         err.message
     );
     // a send that never left is unsent too
-    let err = api.send_message(1, "x", None, None).await.unwrap_err();
+    let err = api
+        .send_message(1, "x", None, None)
+        .await
+        .unwrap_err()
+        .checked();
     assert!(err.unsent);
 }
 
@@ -268,17 +323,19 @@ async fn errors_never_contain_the_token() {
         BotApi::new(token, fake.url())
             .get_me(None)
             .await
-            .unwrap_err(),
+            .unwrap_err()
+            .checked(),
     );
     clean(&unauthorized, token);
     let refused = BotApi::new(token, &format!("http://127.0.0.1:{}", closed_port().await));
-    let network = telegram(refused.get_me(None).await.unwrap_err());
+    let network = telegram(refused.get_me(None).await.unwrap_err().checked());
     assert_eq!(network.kind, TelegramErrorKind::Network);
     clean(&network, token);
     let call = refused
         .answer_callback_query("q", None, None)
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .checked();
     assert!(!format!("{call} {call:?}").contains(token));
     fake.close().await;
 }
@@ -303,7 +360,11 @@ async fn download_document_returns_the_content_and_refuses_a_file_over_max_bytes
         api.download_document(&doc.file_id, 1000).await.unwrap(),
         b"https://example.com/a"
     );
-    let err = api.download_document(&doc.file_id, 5).await.unwrap_err();
+    let err = api
+        .download_document(&doc.file_id, 5)
+        .await
+        .unwrap_err()
+        .checked();
     assert_eq!(err.kind, TelegramErrorKind::TooLarge);
     assert_eq!(err.message, "The file is larger than 5 bytes");
     // a file Telegram won't hand over
@@ -312,6 +373,7 @@ async fn download_document_returns_the_content_and_refuses_a_file_over_max_bytes
         api.download_document(&doc.file_id, 1000)
             .await
             .unwrap_err()
+            .checked()
             .kind,
         TelegramErrorKind::BadRequest
     );
@@ -339,7 +401,7 @@ async fn download_document_checks_the_length_and_the_bytes_as_they_come() {
     // getFile gave no size: the Content-Length tells
     let server = file_server(FileSpec::new(vec![b'a'; 100]), "big.txt").await;
     let api = BotApi::new(FAKE_TOKEN, &server.url(""));
-    let err = api.download_document("f", 10).await.unwrap_err();
+    let err = api.download_document("f", 10).await.unwrap_err().checked();
     assert_eq!(err.kind, TelegramErrorKind::TooLarge);
     assert_eq!(api.download_document("f", 100).await.unwrap().len(), 100);
     server.close().await;
@@ -350,13 +412,13 @@ async fn download_document_checks_the_length_and_the_bytes_as_they_come() {
     };
     let server = file_server(chunked, "big.txt").await;
     let api = BotApi::new(FAKE_TOKEN, &server.url(""));
-    let err = api.download_document("f", 10).await.unwrap_err();
+    let err = api.download_document("f", 10).await.unwrap_err().checked();
     assert_eq!(err.kind, TelegramErrorKind::TooLarge);
     server.close().await;
     // no path at all
     let server = file_server(FileSpec::new(vec![]), "").await;
     let api = BotApi::new(FAKE_TOKEN, &server.url(""));
-    let err = api.download_document("f", 10).await.unwrap_err();
+    let err = api.download_document("f", 10).await.unwrap_err().checked();
     assert_eq!(err.kind, TelegramErrorKind::NotFound);
     assert_eq!(err.message, "Telegram returned no file path");
     server.close().await;
@@ -394,7 +456,7 @@ async fn an_aborted_get_updates_rejects_without_a_network_error() {
     });
     let started = std::time::Instant::now();
     assert_eq!(
-        api.get_updates(0, 50, &cancel).await.unwrap_err(),
+        api.get_updates(0, 50, &cancel).await.unwrap_err().checked(),
         CallError::Aborted
     );
     assert!(started.elapsed() < Duration::from_millis(800));
@@ -409,7 +471,10 @@ async fn an_error_from_a_400_never_contains_the_token() {
         400,
         Some(json!({"ok": false, "error_code": 400, "description": format!("Bad Request: {FAKE_TOKEN} is bad")})),
     );
-    let err = clean(&telegram(api.get_me(None).await.unwrap_err()), FAKE_TOKEN);
+    let err = clean(
+        &telegram(api.get_me(None).await.unwrap_err().checked()),
+        FAKE_TOKEN,
+    );
     assert_eq!(err.kind, TelegramErrorKind::BadRequest);
     assert_eq!(err.message, "Bad Request: <token> is bad");
     fake.close().await;
@@ -424,7 +489,10 @@ async fn a_good_status_with_an_unreadable_body_is_a_network_error() {
         content_type: None,
     });
     let api = BotApi::new(FAKE_TOKEN, &server.url(""));
-    let err = clean(&telegram(api.get_me(None).await.unwrap_err()), FAKE_TOKEN);
+    let err = clean(
+        &telegram(api.get_me(None).await.unwrap_err().checked()),
+        FAKE_TOKEN,
+    );
     assert_eq!(err.kind, TelegramErrorKind::Network);
     assert!(!err.unsent);
     server.close().await;
@@ -437,7 +505,8 @@ async fn a_good_status_with_an_unreadable_body_is_a_network_error() {
     let err = telegram(
         api.get_updates(0, 0, &CancellationToken::new())
             .await
-            .unwrap_err(),
+            .unwrap_err()
+            .checked(),
     );
     let err = clean(&err, FAKE_TOKEN);
     assert_eq!(err.kind, TelegramErrorKind::Network);
@@ -449,7 +518,8 @@ async fn a_good_status_with_an_unreadable_body_is_a_network_error() {
     let err = BotApi::new(FAKE_TOKEN, &url)
         .send_message(1, "x", None, None)
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .checked();
     assert_eq!(
         (err.kind, err.message.as_str()),
         (TelegramErrorKind::Server, "HTTP 502")
@@ -462,7 +532,8 @@ async fn a_good_status_with_an_unreadable_body_is_a_network_error() {
     let err = BotApi::new(FAKE_TOKEN, &url)
         .send_message(1, "x", None, None)
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .checked();
     assert_eq!(err.kind, TelegramErrorKind::Network);
     task.abort();
 }
@@ -472,18 +543,27 @@ async fn a_call_nobody_answers_ends_as_a_network_error_after_the_timeout() {
     let (url, task) = hung_server().await;
     let slow = BotApi::new(FAKE_TOKEN, &url)
         .with_timeouts(Duration::from_millis(50), Duration::from_millis(50));
-    let err = slow.send_message(1, "x", None, None).await.unwrap_err();
+    let err = slow
+        .send_message(1, "x", None, None)
+        .await
+        .unwrap_err()
+        .checked();
     assert_eq!(err.kind, TelegramErrorKind::Network);
     assert_eq!(err.message, "Network error: no answer within 0 s");
     assert!(!err.unsent);
     let err = telegram(
         slow.get_updates(0, 0, &CancellationToken::new())
             .await
-            .unwrap_err(),
+            .unwrap_err()
+            .checked(),
     );
     assert_eq!(err.kind, TelegramErrorKind::Network);
     assert_eq!(
-        slow.download_document("f", 10).await.unwrap_err().kind,
+        slow.download_document("f", 10)
+            .await
+            .unwrap_err()
+            .checked()
+            .kind,
         TelegramErrorKind::Network
     );
     task.abort();
@@ -505,13 +585,17 @@ async fn an_abort_ends_get_me_set_my_commands_and_answer_callback_query_as_a_pla
             1 => hung.set_my_commands(&[], Some(&cancel)).await,
             _ => hung.answer_callback_query("x", None, Some(&cancel)).await,
         };
-        assert_eq!(err, Err(CallError::Aborted), "call {which}");
+        assert_eq!(
+            err.map_err(Checked::checked),
+            Err(CallError::Aborted),
+            "call {which}"
+        );
     }
     // cancelled before it starts: an abort at once
     let cancel = CancellationToken::new();
     cancel.cancel();
     assert_eq!(
-        hung.get_me(Some(&cancel)).await.unwrap_err(),
+        hung.get_me(Some(&cancel)).await.unwrap_err().checked(),
         CallError::Aborted
     );
     task.abort();
@@ -530,14 +614,19 @@ async fn the_callers_abort_still_wins_over_the_timeout_wiring() {
     let err = BotApi::new(FAKE_TOKEN, &url)
         .get_updates(0, 50, &cancel)
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .checked();
     assert_eq!(err, CallError::Aborted);
     // with the abort and the time-out both due, the caller hears the abort
     let quick = BotApi::new(FAKE_TOKEN, &url).with_timeouts(Duration::ZERO, Duration::ZERO);
     let cancel = CancellationToken::new();
     cancel.cancel();
     assert_eq!(
-        quick.get_updates(0, 0, &cancel).await.unwrap_err(),
+        quick
+            .get_updates(0, 0, &cancel)
+            .await
+            .unwrap_err()
+            .checked(),
         CallError::Aborted
     );
     task.abort();
@@ -601,15 +690,14 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-#[test]
-fn only_the_api_client_names_the_real_telegram() {
-    let real = concat!("api.", "telegram", ".org");
+/// The files under `rust/crates` whose text matches `pattern`, as `crate/…` paths.
+fn files_matching(pattern: &regex::Regex) -> Vec<String> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = Vec::new();
     rust_files(crates, &mut files);
-    let naming: Vec<String> = files
+    let mut naming: Vec<String> = files
         .iter()
-        .filter(|f| std::fs::read_to_string(f).unwrap().contains(real))
+        .filter(|f| pattern.is_match(&std::fs::read_to_string(f).unwrap()))
         .map(|f| {
             f.strip_prefix(crates)
                 .unwrap()
@@ -617,5 +705,134 @@ fn only_the_api_client_names_the_real_telegram() {
                 .replace('\\', "/")
         })
         .collect();
-    assert_eq!(naming, ["core/src/telegram/bot_api.rs"]);
+    naming.sort();
+    naming
+}
+
+/// Where the real Telegram may be named: the client, which only defines it. The app's start (Task 8) joins this list
+/// when it passes the const to the bot; no test, example or other module ever may.
+const MAY_NAME_THE_REAL_TELEGRAM: [&str; 1] = ["core/src/telegram/bot_api.rs"];
+
+#[test]
+fn only_the_api_client_names_the_real_telegram() {
+    // the host
+    let host = regex::Regex::new(concat!("api", r"\.", "telegram", r"\.", "org")).unwrap();
+    assert_eq!(files_matching(&host), MAY_NAME_THE_REAL_TELEGRAM);
+    // and the const that holds it (a whole word: `TURBODL_TELEGRAM_API`, the test hook's variable, is another name)
+    let constant = regex::Regex::new(&format!(r"\b{}\b", concat!("TELEGRAM", "_API"))).unwrap();
+    assert_eq!(files_matching(&constant), MAY_NAME_THE_REAL_TELEGRAM);
+}
+
+#[tokio::test]
+async fn a_redirect_is_not_followed_so_the_token_never_reaches_another_server() {
+    // the other server logs whatever reaches it
+    let elsewhere = TestServer::start().await;
+    let target = elsewhere.url("/x");
+    let answer = format!("HTTP/1.1 302 Found\r\nlocation: {target}\r\ncontent-length: 0\r\n\r\n");
+    let (url, task) = raw_server(answer.into_bytes()).await;
+    let api = BotApi::new(FAKE_TOKEN, &url);
+    let err = clean(
+        &api.send_message(1, "x", None, None)
+            .await
+            .unwrap_err()
+            .checked(),
+        FAKE_TOKEN,
+    );
+    assert_eq!(
+        (err.kind, err.message.as_str()),
+        (TelegramErrorKind::BadRequest, "HTTP 302")
+    );
+    let err = clean(
+        &telegram(api.get_me(None).await.unwrap_err().checked()),
+        FAKE_TOKEN,
+    );
+    assert_eq!(err.message, "HTTP 302");
+    task.abort();
+    // the file's address redirects too
+    let server = TestServer::start().await;
+    server.set_handler(&format!("/bot{FAKE_TOKEN}/getFile"), |_| HandlerAnswer {
+        status: None,
+        data: json!({"ok": true, "result": {"file_id": "f", "file_path": "a.txt"}})
+            .to_string()
+            .into_bytes(),
+        content_type: Some("application/json".into()),
+    });
+    server.set_file(
+        &format!("/file/bot{FAKE_TOKEN}/a.txt"),
+        FileSpec {
+            redirect_to: Some(target.clone()),
+            ..FileSpec::new(b"nasa".to_vec())
+        },
+    );
+    let err = BotApi::new(FAKE_TOKEN, &server.url(""))
+        .download_document("f", 100)
+        .await
+        .unwrap_err()
+        .checked();
+    let err = clean(&err, FAKE_TOKEN);
+    assert_eq!(
+        (err.kind, err.message.as_str()),
+        (TelegramErrorKind::BadRequest, "HTTP 302")
+    );
+    // nothing went there, so no Referer carried the token anywhere
+    let reached = elsewhere.requests();
+    assert!(
+        reached
+            .iter()
+            .all(|r| r.header("referer").is_none_or(|v| !v.contains(FAKE_TOKEN))),
+        "the token went to another server"
+    );
+    assert_eq!(reached.len(), 0, "a redirect was followed");
+    server.close().await;
+    elsewhere.close().await;
+}
+
+#[tokio::test]
+async fn the_file_itself_is_under_the_timeout_and_its_status_is_told() {
+    // getFile answers at once; the file never comes within the request timeout
+    let stalled = FileSpec {
+        delay: Some(Duration::from_secs(5)),
+        ..FileSpec::new(b"nasa".to_vec())
+    };
+    let server = file_server(stalled, "big.txt").await;
+    let api = BotApi::new(FAKE_TOKEN, &server.url(""))
+        .with_timeouts(Duration::from_millis(300), Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let err = api.download_document("f", 100).await.unwrap_err().checked();
+    assert_eq!(
+        (err.kind, err.message.as_str(), err.unsent),
+        (
+            TelegramErrorKind::Network,
+            "Network error: no answer within 0 s",
+            false
+        )
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    // the getFile call went through: it was the file that timed out
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|r| r.path == format!("/file/bot{FAKE_TOKEN}/big.txt"))
+    );
+    server.close().await;
+    // a file Telegram won't serve: its status
+    for (status, kind) in [
+        (404, TelegramErrorKind::NotFound),
+        (500, TelegramErrorKind::Server),
+        (403, TelegramErrorKind::BadRequest),
+    ] {
+        let missing = FileSpec {
+            status: Some(status),
+            ..FileSpec::new(Vec::new())
+        };
+        let server = file_server(missing, "big.txt").await;
+        let err = BotApi::new(FAKE_TOKEN, &server.url(""))
+            .download_document("f", 100)
+            .await
+            .unwrap_err()
+            .checked();
+        assert_eq!((err.kind, err.message), (kind, format!("HTTP {status}")));
+        server.close().await;
+    }
 }
