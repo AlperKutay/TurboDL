@@ -901,6 +901,20 @@ fn answers_available_in_the_installed_app() {
 
 // ---- the gate (D3) ----
 
+/// The system's install can't be had while the gate is off: its deps say "not supported", so no install, remove or
+/// status call reaches the registry or a bin folder, whoever builds them.
+#[test]
+fn the_systems_install_is_not_supported_until_the_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = cli_install::SystemCli::deps(dir.path(), true);
+    assert!(!d.supported);
+    assert_eq!(cli_status(&d), CliStatus::default());
+    assert_eq!(
+        install_cli(&d),
+        Err("Available in the installed app.".to_string())
+    );
+}
+
 #[test]
 fn stays_off_until_the_switch_from_the_electron_app() {
     const { assert!(!cli_install::INSTALL_CLI_COMMAND) };

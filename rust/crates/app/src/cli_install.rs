@@ -526,22 +526,24 @@ pub fn run(file: &Path, args: &[&str], timeout: Duration) -> Result<String, CliE
     }
 }
 
-/// The real registry, `WM_SETTINGCHANGE`, osascript and file system (TS `realCliDeps`). Only `main` builds it, and
-/// only when [`INSTALL_CLI_COMMAND`] is on in an installed app.
-pub struct SystemCli;
+/// The real registry, `WM_SETTINGCHANGE`, osascript and file system (TS `realCliDeps`). Only [`SystemCli::deps`]
+/// makes one, and its deps say "not supported" while [`INSTALL_CLI_COMMAND`] is off: nothing reaches the system
+/// before cutover, whoever builds them.
+pub struct SystemCli(());
 
 impl SystemCli {
-    /// The deps for this machine: the data folder, `$HOME`, `$PATH`, `supported` as given.
+    /// The deps for this machine: the data folder, `$HOME`, `$PATH`; supported when `supported` says so (an
+    /// installed app) and [`INSTALL_CLI_COMMAND`] is on.
     pub fn deps(user_data_dir: &Path, supported: bool) -> CliDeps {
         CliDeps {
             platform: Platform::current(),
             user_data_dir: user_data_dir.to_string_lossy().into_owned(),
-            supported,
+            supported: supported && INSTALL_CLI_COMMAND,
             home_dir: dirs::home_dir()
                 .map(|home| home.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             path_env: std::env::var("PATH").unwrap_or_default(),
-            system: Arc::new(SystemCli),
+            system: Arc::new(SystemCli(())),
         }
     }
 }
