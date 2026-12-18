@@ -151,10 +151,11 @@ fn main() {
         }
         Err(err) => fail(alert, &err.to_string(), 1),
     };
-    // only the copy holding the data folder gets here; there before the "listening" line
-    if args.headless
-        && let Err(err) = instance::write_pid_file(&data_dir)
-    {
+    // only the copy holding the data folder gets here; there before the "listening" line. A headless run's replaces
+    // one a killed copy left; any other run clears it, so the file only ever names a headless copy
+    if !args.headless {
+        instance::remove_pid_file(&data_dir);
+    } else if let Err(err) = instance::write_pid_file(&data_dir) {
         eprintln!("Could not write {}: {err}", instance::PID_FILE);
     }
     // the only copy runs now: whatever an earlier, killed one left of its Instagram browsers goes (off the UI

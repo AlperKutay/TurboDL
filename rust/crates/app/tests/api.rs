@@ -14,16 +14,36 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
+use futures_util::FutureExt;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use turbodl_app::core::{AppCore, AppPaths, CoreEvent, Events, NoOpener, StartOptions};
 use turbodl_app::instagram::demo::DemoPlatform;
+use turbodl_app::instagram::pictures::PictureFetch;
 use turbodl_app::instagram::platform::{InstagramPlatform, NoInstagram};
-use turbodl_core::api::{ApiLaunch, api_features};
+use turbodl_app::instagram_browser::RunningBrowsers;
+use turbodl_core::api::ApiLaunch;
 use turbodl_core::categories::categorize;
+use turbodl_core::instagram::agent::Agent;
+use turbodl_core::instagram::backup::MediaFetch;
+use turbodl_core::instagram::driver::{NO_BROWSER, SignInWindow};
+use turbodl_core::instagram::finder::FindOutcome;
+use turbodl_core::instagram::links::InstagramLink;
+use turbodl_core::instagram::pacer::PaceClock;
+use turbodl_core::instagram::profile_pages::{ProfilePages, ProfileSource};
+use turbodl_core::instagram::saved_client::HttpGet;
+use turbodl_core::instagram::saved_service::{CollectionsSource, SignOutHook};
+use turbodl_core::instagram::session::Crypt;
+use turbodl_core::instagram::tagged_feed::TaggedSource;
+use turbodl_core::jobs::job_record::JobClock;
 use turbodl_core::jobs::posts_job::POSTS_UNSUPPORTED;
+use turbodl_core::model::BrowserCookie;
 use turbodl_testkit::{FileSpec, TestServer};
 
 const NOT_INSTAGRAM: &str =
@@ -192,6 +212,204 @@ fn is_token(token: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// The demo, with its sign-in window and its sign-out held until a test lets them go, or with no browser at all
+/// (the window and the post finder answer `NO_BROWSER`).
+#[derive(Clone)]
+struct Stand {
+    demo: Arc<DemoPlatform>,
+    sign_in: Arc<Held>,
+    sign_out: Arc<Held>,
+    no_browser: bool,
+}
+
+/// A step that waits while it is held: how many came in, and how many got through.
+#[derive(Default)]
+struct Held {
+    shut: watch::Sender<bool>,
+    entered: AtomicUsize,
+    done: AtomicUsize,
+}
+
+impl Held {
+    fn hold(&self) {
+        self.shut.send_replace(true);
+    }
+
+    fn release(&self) {
+        self.shut.send_replace(false);
+    }
+
+    async fn pass(&self) {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        let mut shut = self.shut.subscribe();
+        let _ = shut.wait_for(|shut| !*shut).await;
+    }
+
+    fn entered(&self) -> usize {
+        self.entered.load(Ordering::SeqCst)
+    }
+
+    fn done(&self) -> usize {
+        self.done.load(Ordering::SeqCst)
+    }
+}
+
+impl Stand {
+    fn new(signed_out: bool) -> Self {
+        Self {
+            demo: Arc::new(DemoPlatform::new("http://127.0.0.1:9", signed_out)),
+            sign_in: Arc::default(),
+            sign_out: Arc::default(),
+            no_browser: false,
+        }
+    }
+}
+
+struct StandWindow(Stand);
+
+#[async_trait]
+impl SignInWindow for StandWindow {
+    async fn sign_in(
+        &self,
+        at: Option<&str>,
+        cookies: &[BrowserCookie],
+    ) -> Result<Option<Vec<BrowserCookie>>, String> {
+        if self.0.no_browser {
+            return Err(NO_BROWSER.into());
+        }
+        self.0.sign_in.pass().await;
+        let signed = self.0.demo.sign_in_window().sign_in(at, cookies).await;
+        self.0.sign_in.done.fetch_add(1, Ordering::SeqCst);
+        signed
+    }
+}
+
+/// The demo's pages, with a finder that has no browser to read a post with.
+struct NoBrowserPages(Arc<dyn ProfilePages>);
+
+#[async_trait]
+impl ProfilePages for NoBrowserPages {
+    fn open(&self, username: &str, cookies: Vec<BrowserCookie>) -> Arc<dyn ProfileSource> {
+        self.0.open(username, cookies)
+    }
+
+    fn open_tagged(&self, username: &str, cookies: Vec<BrowserCookie>) -> Arc<dyn TaggedSource> {
+        self.0.open_tagged(username, cookies)
+    }
+
+    async fn find(
+        &self,
+        _link: &InstagramLink,
+        _cookies: Vec<BrowserCookie>,
+        _cancel: Option<&CancellationToken>,
+    ) -> FindOutcome {
+        FindOutcome::Failed(NO_BROWSER.into())
+    }
+}
+
+impl InstagramPlatform for Stand {
+    fn pages(&self) -> Arc<dyn ProfilePages> {
+        if self.no_browser {
+            Arc::new(NoBrowserPages(self.demo.pages()))
+        } else {
+            self.demo.pages()
+        }
+    }
+
+    fn sign_in_window(&self) -> Arc<dyn SignInWindow> {
+        Arc::new(StandWindow(self.clone()))
+    }
+
+    fn crypt(&self) -> Arc<dyn Crypt> {
+        self.demo.crypt()
+    }
+
+    fn agent(&self) -> Agent {
+        self.demo.agent()
+    }
+
+    fn get(&self) -> Box<dyn HttpGet> {
+        self.demo.get()
+    }
+
+    fn collections(&self) -> Arc<dyn CollectionsSource> {
+        self.demo.collections()
+    }
+
+    fn fetch(&self) -> Arc<dyn MediaFetch> {
+        self.demo.fetch()
+    }
+
+    fn pictures(&self) -> Arc<dyn PictureFetch> {
+        self.demo.pictures()
+    }
+
+    fn clock(&self) -> Arc<dyn PaceClock> {
+        self.demo.clock()
+    }
+
+    fn wall_clock(&self) -> JobClock {
+        self.demo.wall_clock()
+    }
+
+    fn sign_out(&self) -> SignOutHook {
+        let (inner, held) = (self.demo.sign_out(), self.sign_out.clone());
+        Arc::new(move || {
+            let (inner, held) = (inner.clone(), held.clone());
+            async move {
+                held.pass().await;
+                inner().await;
+                held.done.fetch_add(1, Ordering::SeqCst);
+            }
+            .boxed()
+        })
+    }
+
+    fn start_session(&self) -> Option<Vec<BrowserCookie>> {
+        self.demo.start_session()
+    }
+
+    fn running_browsers(&self) -> RunningBrowsers {
+        self.demo.running_browsers()
+    }
+}
+
+/// A POST that may be cut off: the transport's error then.
+async fn try_post(port: u16, token: String, path: &'static str) -> Result<StatusCode, String> {
+    client()
+        .post(format!("http://127.0.0.1:{port}{path}"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .map(|res| res.status())
+        .map_err(|err| err.to_string())
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never: {what}");
+}
+
+/// Waits for an Instagram event with this sign-in state.
+async fn told(app: &mut App, signed_in: bool) -> bool {
+    for _ in 0..500 {
+        if app
+            .drain()
+            .iter()
+            .any(|e| matches!(e, CoreEvent::Instagram(state) if state.signed_in == signed_in))
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
 // ---- api.json ----
 
 #[tokio::test(flavor = "multi_thread")]
@@ -220,7 +438,8 @@ async fn writes_api_json_when_the_bridge_listens_and_its_token_opens_the_api() {
             "version": "0.0.1",
             "api": 1,
             "instagram": { "signedIn": false },
-            "features": api_features(false),
+            // D6: no "telegram" until the bot is ported
+            "features": ["posts", "profileOptions", "lists", "tagged"],
         })
     );
     // without the token, or with another one, nothing
@@ -299,15 +518,30 @@ async fn rewrites_api_json_with_the_new_port_after_a_port_change_keeping_the_tok
     let token = app.token();
     assert_eq!(app.api_file()["port"], first);
     let next = free_port();
+    // written before the window hears of the bind: a window reading the file the moment the event comes finds the
+    // new port
+    let mut events = app.core.subscribe();
+    let data = app.data();
+    let seen = tokio::spawn(async move {
+        loop {
+            match events.recv().await {
+                Some(CoreEvent::Bridge(status)) if status.ok && status.port == next => {
+                    return api_file(&data)["port"].clone();
+                }
+                Some(_) => {}
+                None => return Value::Null,
+            }
+        }
+    });
     app.core
         .update_settings(json!({ "bridgePort": next }))
         .await;
-    // written before the window hears of the bind
-    assert!(
-        app.drain()
-            .iter()
-            .any(|e| matches!(e, CoreEvent::Bridge(status) if status.ok && status.port == next))
-    );
+    let seen = tokio::time::timeout(Duration::from_secs(5), seen)
+        .await
+        .expect("the event came")
+        .unwrap();
+    assert_eq!(seen, next);
+    app.drain();
     let file = app.api_file();
     assert_eq!(file["port"], next);
     assert_eq!(file["token"], token.as_str());
@@ -701,6 +935,113 @@ async fn signs_in_through_the_apps_window_and_out_through_the_apps_sign_out() {
     );
     let (_, info) = app.call(Method::GET, "/v1/info", None).await;
     assert_eq!(info["instagram"], json!({ "signedIn": false }));
+    app.quit().await;
+}
+
+/// A logout whose connection the bridge drops (a port change closes it, as a quit or a client's hang-up would) still
+/// runs to its end, as the window's sign-out does: the session forgotten, the pages let go, the windows told. Only
+/// the answer is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logout_cut_off_by_a_port_change_still_signs_out_and_tells_the_windows() {
+    let stand = Stand::new(false);
+    stand.sign_out.hold();
+    let mut app = Start {
+        platform: Arc::new(stand.clone()),
+        ..Start::new()
+    }
+    .run()
+    .await;
+    assert!(app.core.snapshot().instagram.signed_in);
+    let call = tokio::spawn(try_post(app.port(), app.token(), "/v1/instagram/logout"));
+    until("the sign-out reaches the pages", || {
+        stand.sign_out.entered() == 1
+    })
+    .await;
+    app.core
+        .update_settings(json!({ "bridgePort": free_port() }))
+        .await;
+    assert!(
+        call.await.unwrap().is_err(),
+        "the old bridge cut the call off"
+    );
+    app.drain();
+    stand.sign_out.release();
+    until("the platform's sign-out is done", || {
+        stand.sign_out.done() == 1
+    })
+    .await;
+    until("signed out", || !app.core.snapshot().instagram.signed_in).await;
+    assert!(told(&mut app, false).await, "the windows hear of it");
+    app.quit().await;
+}
+
+/// The same for a login whose sign-in window is still open when the bridge drops the call: once the user signs in,
+/// the session is taken and the windows are told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_cut_off_by_a_port_change_still_takes_the_session_once_signed_in() {
+    let stand = Stand::new(true);
+    stand.sign_in.hold();
+    let mut app = Start {
+        platform: Arc::new(stand.clone()),
+        ..Start::new()
+    }
+    .run()
+    .await;
+    let call = tokio::spawn(try_post(app.port(), app.token(), "/v1/instagram/login"));
+    until("the window is open", || stand.sign_in.entered() == 1).await;
+    app.core
+        .update_settings(json!({ "bridgePort": free_port() }))
+        .await;
+    assert!(
+        call.await.unwrap().is_err(),
+        "the old bridge cut the call off"
+    );
+    app.drain();
+    stand.sign_in.release();
+    until("signed in", || app.core.snapshot().instagram.signed_in).await;
+    assert_eq!(stand.sign_in.done(), 1);
+    assert!(told(&mut app, true).await, "the windows hear of it");
+    app.quit().await;
+}
+
+/// Without Chrome or Edge, the reason reaches the client: a login answers 500 with it, a job ends with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn says_no_browser_is_installed_over_the_api() {
+    let app = Start {
+        platform: Arc::new(Stand {
+            no_browser: true,
+            ..Stand::new(false)
+        }),
+        ..Start::new()
+    }
+    .run()
+    .await;
+    let (status, body) = app.call(Method::POST, "/v1/instagram/login", None).await;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": NO_BROWSER })
+        )
+    );
+    let (_, body) = app
+        .call(
+            Method::POST,
+            "/v1/jobs",
+            Some(json!({ "url": "https://www.instagram.com/p/ABC123/" })),
+        )
+        .await;
+    let id = body["job"]["id"].as_str().unwrap();
+    let end = events_of(&app, id).await.pop().unwrap();
+    assert_eq!(
+        (
+            &end["job"]["state"],
+            &end["job"]["reason"],
+            &end["job"]["error"]
+        ),
+        (&json!("failed"), &json!("error"), &json!(NO_BROWSER)),
+        "{end}"
+    );
     app.quit().await;
 }
 

@@ -43,7 +43,7 @@ use turbodl_core::media::tools::ToolManager;
 use turbodl_core::media::ytdlp_process::{MediaInfoOptions, YtdlpCommand, fetch_media_info};
 
 use super::instagram::read;
-use super::{AppCore, PROBE_TIMEOUT, QUITTING, lock};
+use super::{AppCore, PROBE_TIMEOUT, lock};
 use crate::controller::{category_dir, is_instagram_page};
 use crate::settings_io::SharedSettings;
 
@@ -126,8 +126,9 @@ pub(crate) fn web_job_deps(parts: WebParts) -> WebJobDeps {
     }
 }
 
-/// `yt-dlp -J` for a page, the tools made ready first; called off by the job's cancel or by the quit (which it
-/// answers as [`QUITTING`]). A failure to get the tools is its message, as yt-dlp's would be.
+/// `yt-dlp -J` for a page, the tools made ready first; called off by the job's cancel or by the quit (`Aborted`
+/// either way: the web job tells them apart and ends a quit's as stopped). A failure to get the tools is its
+/// message, as yt-dlp's would be.
 async fn media_info(
     tools: &ToolManager,
     command: Option<YtdlpCommand>,
@@ -160,12 +161,7 @@ async fn media_info(
     }
     .await;
     watch.abort();
-    match info {
-        Err(EngineError::Aborted) if quitting.is_cancelled() && !cancel.is_cancelled() => {
-            Err(EngineError::Other(QUITTING.to_string()))
-        }
-        info => info,
-    }
+    info
 }
 
 impl AppCore {

@@ -3,7 +3,9 @@
 //! download is added.
 //!
 //! Unlike the TS, the probe and yt-dlp hear the job's cancel: a job cancelled while it reads stops reading at once.
-//! It ends the same way (cancelled), only sooner. The TS `manager.add` can throw; the Rust one can't, so a folder
+//! It ends the same way (cancelled), only sooner. yt-dlp also hears the app's quit (a deliberate deviation: TS lets
+//! it finish, or dies with the app): `media_info` then answers `Aborted`, and the job ends cancelled, reason
+//! `stopped`, "TurboDL is quitting." (stopped by the app, not by its client). The TS `manager.add` can throw; the Rust one can't, so a folder
 //! that can't be made fails the download, and the job with the download's error.
 
 use std::sync::Arc;
@@ -18,6 +20,7 @@ use super::gate::Gate;
 use super::job_record::{JobOutcome, JobRecord};
 use super::model::{JobKind, JobReason};
 use crate::categories::categorize;
+use crate::consts::QUITTING;
 use crate::engine::http::EngineError;
 use crate::engine::probe::ProbeResult;
 use crate::filename::{decode_uri_component, sanitize_filename, split_ext};
@@ -37,7 +40,8 @@ pub type WebProbe = Arc<
         + Send
         + Sync,
 >;
-/// yt-dlp's `-J` for a page (tools made ready first); fails with yt-dlp's message.
+/// yt-dlp's `-J` for a page (tools made ready first); fails with yt-dlp's message, or `Aborted` when the job's
+/// cancel or the app's quit called it off.
 pub type WebMediaInfo = Arc<
     dyn Fn(String, CancellationToken) -> BoxFuture<'static, Result<Value, EngineError>>
         + Send
@@ -208,6 +212,11 @@ async fn prepare(job: &JobRecord, deps: &WebJobDeps) -> Option<NewDownload> {
             Ok(page) => page,
             Err(err) => {
                 if cancelled() {
+                    return None;
+                }
+                // not the job's cancel: the app's quit
+                if matches!(err, EngineError::Aborted) {
+                    job.end(JobOutcome::stopped(QUITTING));
                     return None;
                 }
                 let reason = err.to_string();

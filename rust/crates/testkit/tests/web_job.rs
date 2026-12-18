@@ -885,3 +885,31 @@ async fn a_job_cancelled_while_yt_dlp_reads_its_page_ends_cancelled_and_its_plac
     assert_eq!(finish(next.ended()).await.state, JobState::Done);
     r.close().await;
 }
+
+/// yt-dlp's read called off by the app (its quit), not by the job's client: the job ends stopped by the app, with
+/// the app's text, not as a page TurboDL can't read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ends_stopped_by_the_app_when_the_app_calls_yt_dlp_off() {
+    let r = rig().await;
+    r.page_info();
+    let deps = WebJobDeps {
+        media_info: Arc::new(|_url, _cancel| {
+            async { Err(turbodl_core::engine::http::EngineError::Aborted) }.boxed()
+        }),
+        ..r.deps()
+    };
+    let job = new_job(request(r.server.url("/yt/page"), None, None), "j1");
+    finish(run_web_job(job.clone(), deps)).await;
+    let last = ended(&job).await;
+    assert_eq!(
+        (last.state, last.reason, last.error.as_deref(), last.kind),
+        (
+            JobState::Cancelled,
+            Some(JobReason::Stopped),
+            Some("TurboDL is quitting."),
+            JobKind::Media
+        )
+    );
+    assert!(r.manager.list().is_empty());
+    r.close().await;
+}

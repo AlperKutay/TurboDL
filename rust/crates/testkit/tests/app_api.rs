@@ -52,6 +52,8 @@ impl Fixture {
                 opener: Arc::new(NoOpener),
                 save_debounce: Duration::from_millis(50),
                 ytdlp_command: Some(command),
+                documents_dir: Some(root.path().join("Documents")),
+                extension_dir: Some(root.path().join("extension-src")),
                 ..StartOptions::default()
             },
         )
@@ -176,8 +178,8 @@ async fn fails_unsupported_with_yt_dlps_message_for_a_page_it_cant_read() {
     server.close().await;
 }
 
-/// yt-dlp still reading a page when the app quits is called off with it (the TS waited for it): the job ends
-/// saying so, long before yt-dlp would have.
+/// yt-dlp still reading a page when the app quits is called off with it (a deliberate deviation: the TS waited for
+/// it): the job ends stopped by the app, saying so, long before yt-dlp would have.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_read_by_yt_dlp_is_called_off_by_the_quit() {
     let server = TestServer::start().await;
@@ -190,14 +192,14 @@ async fn a_page_read_by_yt_dlp_is_called_off_by_the_quit() {
     until("its end", || {
         f.core
             .job(&id)
-            .is_some_and(|job| job.state == JobState::Failed)
+            .is_some_and(|job| job.state == JobState::Cancelled)
     })
     .await;
     assert!(started.elapsed() < Duration::from_secs(10));
     let job = f.core.job(&id).unwrap();
     assert_eq!(
         (job.reason, job.error.as_deref()),
-        (Some(JobReason::Unsupported), Some("TurboDL is quitting."))
+        (Some(JobReason::Stopped), Some("TurboDL is quitting."))
     );
     server.close().await;
 }

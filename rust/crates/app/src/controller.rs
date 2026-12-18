@@ -141,7 +141,25 @@ impl BridgeHandlers for BridgeAdapter {
     }
 }
 
-/// A job asked for once the app is gone: ended at once, kept nowhere.
+impl BridgeAdapter {
+    /// Runs an API command as the window's commands run (`AppCore::spawn`: the core's tracked commands, which the
+    /// quit waits for) and waits for its answer. The connection's future that waits can be dropped (the client hangs
+    /// up, the bridge closes on a port change or the quit): only the answer is lost, the command runs to its end, as
+    /// a TS promise does. `None` when the app is gone or its quit began before the command could start.
+    async fn command<T, F, Fut>(&self, command: F) -> Option<T>
+    where
+        F: FnOnce(Arc<AppCore>) -> Fut,
+        Fut: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        // the core isn't held while the answer is awaited
+        let reply = self.core.upgrade()?.spawn(command);
+        reply.recv().await
+    }
+}
+
+/// A job asked for once the app is gone: ended at once, kept nowhere. The client gets it with 201, but a later
+/// `GET /v1/jobs/<id>` answers 404: only reachable in the instant between the core's drop and the bridge's close.
 fn quitting_job(request: JobRequest) -> Job {
     let jobs = Jobs::new(JobsOptions::new(Arc::new(|job: JobRecord| {
         async move { job.end(JobOutcome::failed(JobReason::Error, QUITTING)) }.boxed()
@@ -203,13 +221,15 @@ impl ApiHandlers for BridgeAdapter {
     }
 
     async fn instagram_login(&self) -> Result<InstagramLoginResult, String> {
-        let core = self.core.upgrade().ok_or(QUITTING)?;
-        core.instagram_login().await
+        self.command(|core| async move { core.instagram_login().await })
+            .await
+            .unwrap_or_else(|| Err(QUITTING.to_string()))
     }
 
     async fn instagram_logout(&self) -> Result<(), String> {
-        let core = self.core.upgrade().ok_or(QUITTING)?;
-        core.instagram_sign_out().await
+        self.command(|core| async move { core.instagram_sign_out().await })
+            .await
+            .unwrap_or_else(|| Err(QUITTING.to_string()))
     }
 
     fn list(&self) -> Option<ProfileListView> {
@@ -217,24 +237,26 @@ impl ApiHandlers for BridgeAdapter {
     }
 
     async fn start_list(&self, request: ParsedListRequest) -> Result<(), String> {
-        let core = self.core.upgrade().ok_or(QUITTING)?;
-        core.begin_profile_list(request).await
+        self.command(|core| async move { core.begin_profile_list(request).await })
+            .await
+            .unwrap_or_else(|| Err(QUITTING.to_string()))
     }
 
     async fn stop_list(&self) {
-        if let Some(core) = self.core.upgrade() {
-            core.stop_profile_list().await;
-        }
+        self.command(|core| async move { core.stop_profile_list().await })
+            .await;
     }
 
     async fn continue_list(&self) -> Result<(), String> {
-        let core = self.core.upgrade().ok_or(QUITTING)?;
-        core.continue_profile_list().await
+        self.command(|core| async move { core.continue_profile_list().await })
+            .await
+            .unwrap_or_else(|| Err(QUITTING.to_string()))
     }
 
     async fn close_list(&self) -> Result<(), String> {
-        let core = self.core.upgrade().ok_or(QUITTING)?;
-        core.close_profile_list().await
+        self.command(|core| async move { core.close_profile_list().await })
+            .await
+            .unwrap_or_else(|| Err(QUITTING.to_string()))
     }
 }
 

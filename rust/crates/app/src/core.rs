@@ -142,7 +142,7 @@ pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const EVENT_CAPACITY: usize = 1024;
 const INVALID_URL: &str = "Enter a valid http(s) address.";
 /// TS `telegram/service.ts`: what a closed service answers.
-pub(crate) const QUITTING: &str = "TurboDL is quitting.";
+pub(crate) const QUITTING: &str = turbodl_core::consts::QUITTING;
 const NO_LONGER_EXISTS: &str = "This download no longer exists.";
 const CANNOT_REFRESH: &str = "This download's link cannot be changed right now.";
 const REQUEST_GONE: &str = "This request no longer exists.";
@@ -420,6 +420,12 @@ impl<T> Reply<T> {
     /// Blocks until the answer comes. Not for the UI thread, nor inside the runtime.
     pub fn wait(self) -> Option<T> {
         self.rx.blocking_recv().ok()
+    }
+
+    /// The answer, awaited (inside the runtime: the API's handlers); `None` when the command never ran (the quit
+    /// began first). Dropping this future loses only the answer: the command runs on.
+    pub async fn recv(self) -> Option<T> {
+        self.rx.await.ok()
     }
 }
 

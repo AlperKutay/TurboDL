@@ -272,11 +272,18 @@ fn a_second_copy_on_the_same_data_folder_exits() {
 }
 
 /// D5: `api.json` tells clients to start a headless copy headless (never with its `--port`), and a headless run
-/// writes its process id, outside `api.json`, so whoever started it can stop it; a second copy that exits leaves both.
+/// writes its process id (over a stale one), outside `api.json`, so whoever started it can stop it; a second copy that
+/// exits leaves both.
 #[test]
 fn a_headless_run_asks_clients_to_start_it_headless_and_says_its_process_id() {
     let base = tempfile::tempdir().unwrap();
     let data = data_dir_with_settings(base.path(), "");
+    // a killed copy's left behind: replaced
+    std::fs::write(
+        data.path().join(turbodl_app::instance::PID_FILE),
+        "4294967295",
+    )
+    .unwrap();
     let first = App::start(data.path(), 0);
     let port = first.port.expect("the app prints its port");
     let api: serde_json::Value =
