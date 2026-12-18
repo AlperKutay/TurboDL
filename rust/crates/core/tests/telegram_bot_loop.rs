@@ -3,6 +3,7 @@
 //! recorded and end at once, or hold until the bot stops. The owner's updates go to a stub that answers `/help`,
 //! echoes other texts and answers presses, so the gate is what keeps strangers out.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -39,6 +40,30 @@ const OWNER: i64 = 7;
 const CODE: &str = "123456";
 const WAIT: Duration = Duration::from_secs(5);
 
+/// Reads the offset in a state file the moment an update is acted on (paired, or handed to the owner handling).
+#[derive(Default)]
+struct Probe {
+    file: Mutex<Option<PathBuf>>,
+    seen: Mutex<Vec<Option<i64>>>,
+}
+
+impl Probe {
+    fn look(&self) {
+        let Some(file) = self.file.lock().unwrap().clone() else {
+            return;
+        };
+        let offset = std::fs::read_to_string(file)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|state| state["offset"].as_i64());
+        self.seen.lock().unwrap().push(offset);
+    }
+
+    fn seen(&self) -> Vec<Option<i64>> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
 /// The service's side: the bound chat, the pairing, and what the bot reports.
 #[derive(Default)]
 struct Host {
@@ -47,6 +72,7 @@ struct Host {
     paired: Mutex<Vec<u64>>,
     statuses: Mutex<Vec<(TelegramState, BotReport)>>,
     logs: Mutex<Vec<String>>,
+    probe: Arc<Probe>,
 }
 
 impl Host {
@@ -73,6 +99,7 @@ impl BotHost for Host {
     }
 
     fn paired(&self, chat_id: u64) {
+        self.probe.look();
         self.paired.lock().unwrap().push(chat_id);
     }
 
@@ -153,18 +180,24 @@ impl BotApp for NoApp {
     }
 }
 
-/// Answers `/help` with the help, echoes other texts, and answers presses: whatever passes the gate gets a reply.
+/// Answers `/help` with the help, fails `/fail` with a text that holds the token, echoes other texts, and answers
+/// presses: whatever passes the gate gets a reply.
 struct EchoOwner {
     handled: Arc<Mutex<Vec<OwnerUpdate>>>,
+    probe: Arc<Probe>,
 }
 
 #[async_trait]
 impl OwnerHandler for EchoOwner {
     async fn handle(&mut self, update: OwnerUpdate, bot: &BotLink) -> Result<(), HandleError> {
+        self.probe.look();
         self.handled.lock().unwrap().push(update.clone());
         match update {
             OwnerUpdate::Message(message) => {
                 let text = message.text.unwrap_or_default();
+                if text == "/fail" {
+                    return Err(format!("could not reach /bot{FAKE_TOKEN}/getFile").into());
+                }
                 let reply = if text == "/help" {
                     HELP.to_string()
                 } else {
@@ -230,6 +263,7 @@ impl Rig {
             host: self.host.clone(),
             owner: Box::new(EchoOwner {
                 handled: self.handled.clone(),
+                probe: self.host.probe.clone(),
             }),
             store,
             clock: self.clock.clone(),
@@ -635,12 +669,57 @@ async fn the_offset_is_on_disk_before_an_owner_update_is_handled() {
     let file = rig.dir.path().join("slow-state.json");
     // a debounce that never fires in the test: only an explicit flush writes the file
     let slow = Arc::new(JsonStore::new(&file, Duration::from_secs(60)));
+    *rig.host.probe.file.lock().unwrap() = Some(file.clone());
     rig.bot_with(rig.api(), slow).start();
     rig.until(|f| !polls(&f.calls()).is_empty()).await;
     rig.fake.text(OWNER, "/help");
     rig.until(|f| f.sent(Some(OWNER)).len() == 1).await;
-    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-    assert_eq!(saved["offset"], json!(102));
+    // read by the owner handling as it got the update
+    assert_eq!(rig.host.probe.seen(), [Some(102)]);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn the_offset_is_on_disk_before_a_chat_is_paired() {
+    let rig = Rig::new().await;
+    *rig.host.chat_id.lock().unwrap() = None;
+    *rig.host.pairing.lock().unwrap() = Some(TelegramPairing {
+        code: CODE.to_string(),
+        expires_at: now_ms() + 60_000,
+    });
+    let file = rig.dir.path().join("slow-state.json");
+    let slow = Arc::new(JsonStore::new(&file, Duration::from_secs(60)));
+    *rig.host.probe.file.lock().unwrap() = Some(file.clone());
+    rig.bot_with(rig.api(), slow).start();
+    rig.until(|f| !polls(&f.calls()).is_empty()).await;
+    rig.fake.text(OWNER, &format!("/start {CODE}"));
+    rig.until(|f| f.sent(Some(OWNER)).len() == 1).await;
+    assert_eq!(rig.host.probe.seen(), [Some(102)]);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_failed_owner_update_is_logged_without_the_token() {
+    let rig = Rig::new().await;
+    rig.bot().start();
+    rig.until(|f| !polls(&f.calls()).is_empty()).await;
+    rig.fake.text(OWNER, "/fail");
+    let host = rig.host.clone();
+    rig.until(|_| {
+        host.logs()
+            .iter()
+            .any(|l| l.starts_with("update 101 failed"))
+    })
+    .await;
+    let logs = rig.host.logs();
+    assert!(
+        logs.contains(&"update 101 failed: could not reach /bot<token>/getFile".to_string()),
+        "{logs:?}"
+    );
+    assert!(logs.iter().all(|l| !l.contains(FAKE_TOKEN)), "{logs:?}");
+    // the loop goes on
+    rig.fake.text(OWNER, "/help");
+    rig.until(|f| f.sent(Some(OWNER)).len() == 1).await;
     rig.finish().await;
 }
 

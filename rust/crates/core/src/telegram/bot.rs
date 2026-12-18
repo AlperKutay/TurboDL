@@ -278,6 +278,8 @@ impl TelegramBot {
         if !inner.stopped.swap(true, Ordering::SeqCst) {
             inner.outbox.close();
             inner.cancel.cancel();
+            // on disk already, should the caller stop waiting for the loop
+            inner.persist_now();
         }
         if inner.started.load(Ordering::SeqCst) {
             inner.finished.cancelled().await;
