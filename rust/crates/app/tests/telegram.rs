@@ -2,7 +2,8 @@
 //! snapshot and the events carry the status, pairing from the app binds the chat in the settings and the token stays
 //! out of everything the app shows or writes, a saved token runs the bot at start, the API's routes reach the bot,
 //! and the quit stops the bot first, so the jobs and the list the quit ends stay open in its state file and the chat
-//! gets no "Stopped" for them.
+//! gets no "Stopped" for them. Started again on the same folder, the app's bot tells the chat that the link goes on
+//! in the app and that the list stopped, with Continue and Close.
 //!
 //! TS "quitting stops the bot before the list" spies on the two stops; here the order is checked by what it leaves:
 //! the list stays active in `telegram-state.json`, with nothing sent. A link already downloading is not ended by the
@@ -23,6 +24,7 @@ use turbodl_app::core::{
 use turbodl_app::instagram::platform::MemoryCrypt;
 use turbodl_core::instagram::session::Crypt;
 use turbodl_core::settings::TelegramSettings;
+use turbodl_core::telegram::texts::RESTARTED_LINK;
 use turbodl_core::telegram::types::{TelegramPairResult, TelegramState, TelegramStatus};
 use turbodl_testkit::fake_telegram::{FAKE_BOT_NAME, FakeTelegram, SentMessage};
 use turbodl_testkit::{FileSpec, TestServer};
@@ -362,12 +364,8 @@ async fn the_quit_stops_the_bot_first_so_its_link_and_list_stay_open_for_the_res
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.path().join("user")).unwrap();
     std::fs::write(root.path().join("user").join("telegram-token"), TOKEN).unwrap();
-    let app = App::start_in(
-        root,
-        json!({ "telegram": { "enabled": true, "chatId": OWNER }, "listWait": { "min": 60, "max": 60 } }),
-        Some(&fake),
-    )
-    .await;
+    let settings = json!({ "telegram": { "enabled": true, "chatId": OWNER }, "listWait": { "min": 60, "max": 60 } });
+    let app = App::start_in(root, settings.clone(), Some(&fake)).await;
     until("ok", || app.status().state == TelegramState::Ok).await;
     // a link: its download is under way, and the bot's entry says so
     fake.text(OWNER, &server.url("/big.bin"));
@@ -422,6 +420,40 @@ async fn the_quit_stops_the_bot_first_so_its_link_and_list_stay_open_for_the_res
         "{:?}",
         sent_texts(&fake)
     );
+
+    // the app starts again on the same folder: the chat is told what the restart did to the link and the list
+    let (link_message, list_message) = (
+        state["jobs"][0]["messageId"].as_i64().unwrap(),
+        state["list"]["messageId"].as_i64().unwrap(),
+    );
+    let again = App::start_in(app.root, settings, Some(&fake)).await;
+    let notice = fake.wait_for(
+        |f| {
+            f.sent(Some(OWNER))
+                .iter()
+                .any(|m| m.text == RESTARTED_LINK && m.reply_to == Some(link_message))
+        },
+        WAIT,
+    );
+    notice.await;
+    fake.wait_for(
+        |f| {
+            f.sent(Some(OWNER)).iter().any(|m| {
+                m.text == "TurboDL restarted; the list stopped at 0/2."
+                    && m.reply_to == Some(list_message)
+            })
+        },
+        WAIT,
+    )
+    .await;
+    let reply = fake
+        .sent(Some(OWNER))
+        .into_iter()
+        .find(|m| m.reply_to == Some(list_message) && m.text.starts_with("TurboDL restarted"))
+        .unwrap();
+    button(&reply, "Continue");
+    button(&reply, "Close");
+    again.core.shutdown().await.unwrap();
     fake.close().await;
     server.close().await;
 }

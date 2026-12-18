@@ -5,7 +5,8 @@
 //!
 //! - "shows the Telegram section in Settings" is `tests/window_flows.rs` (the window against the fake Telegram).
 //! - "a saved token survives an app restart": a test run has no keyring, so the token is in `telegram-token` (the
-//!   TS checked the sealed `.bin` of its own test runs); every other file is checked to hold no token. The app is
+//!   TS checked the sealed `.bin` of its own test runs); `settings.json`, `api.json` and `telegram-state.json` are
+//!   checked to hold no token, as the TS checks them. The app is
 //!   stopped by killing it (the TS closed it): first the token file (written at once) and the settings (saved a
 //!   moment after a change) are waited for on disk.
 //!
@@ -471,18 +472,20 @@ async fn pairs_from_the_command_line_and_backs_up_a_profile_from_telegram() {
     })
     .await;
     let code = pairing.code().unwrap();
-    // the bot was off, so the code comes before the bot's name; the name and the link follow once it is connected
+    // the bot was off, so the code usually comes before the bot's name, and the name and the link follow once it is
+    // connected; a bot quick enough to know its name before the pairing answers gives both at once
     let link = format!("https://t.me/{FAKE_BOT_NAME}?start={code}");
     until("the link", Duration::from_secs(15), || {
         pairing.stdout().contains(&link)
     })
     .await;
-    assert_eq!(
-        pairing.stdout(),
-        format!(
-            "Send this to your bot in Telegram: /start {code}\nSend this to @{FAKE_BOT_NAME} in Telegram: /start {code}\n{link}\n"
-        )
+    let named = format!("Send this to @{FAKE_BOT_NAME} in Telegram: /start {code}\n{link}\n");
+    let out = pairing.stdout();
+    assert!(
+        out == named || out == format!("Send this to your bot in Telegram: /start {code}\n{named}"),
+        "{out}"
     );
+    assert_eq!(out.matches(&link).count(), 1, "{out}");
     world.fake.text(OWNER, &format!("/start {code}"));
     let (exit, stderr) = pairing.end().await;
     assert_eq!(exit, Some(0), "{stderr}");
