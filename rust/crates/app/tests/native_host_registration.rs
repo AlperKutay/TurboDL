@@ -508,8 +508,9 @@ fn replaces_the_electron_apps_manifest_in_the_browsers_folders_on_macos_and_linu
     }
 }
 
-/// What `main` gives as the host: the exe, or on Linux the AppImage file rather than its mount, which moves on every
-/// start (`autostart::app_file`; off Linux the exe itself).
+/// What `main` gives as the host in an AppImage: the AppImage file rather than its mount, which moves on every start
+/// (`autostart::app_file`; AppImages exist on Linux only).
+#[cfg(target_os = "linux")]
 #[test]
 fn an_appimage_registers_its_file_not_its_mount() {
     let root = tempfile::tempdir().unwrap();
@@ -519,11 +520,7 @@ fn an_appimage_registers_its_file_not_its_mount() {
     let appimage = "/home/a/Apps/TurboDL-0.14.0-x86_64.AppImage";
     let exe = PathBuf::from(format!("{mount}/usr/bin/turbodl-app"));
     let host = turbodl_app::autostart::app_file(&exe, Some(appimage), Some(mount));
-    let expected = if cfg!(target_os = "linux") {
-        PathBuf::from(appimage)
-    } else {
-        exe.clone()
-    };
+    let expected = PathBuf::from(appimage);
     assert_eq!(host, expected);
     let registry = RecordingRegistry::default();
     let user = root.path().join("user");

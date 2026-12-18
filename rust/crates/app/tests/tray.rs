@@ -63,7 +63,7 @@ fn a_left_click_shows_the_window_except_on_macos() {
 }
 
 #[test]
-fn the_tray_icon_is_the_electron_apps() {
+fn the_tray_icon_is_the_template_image_on_macos_and_the_color_one_elsewhere() {
     let expected: &[u8] = if cfg!(target_os = "macos") {
         // the template image for the menu bar, at the size a Retina menu bar draws it
         include_bytes!("../assets/icons/trayTemplate@2x.png")

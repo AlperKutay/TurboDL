@@ -18,6 +18,8 @@ use std::path::Path;
 
 use turbodl_core::migrate::{self, Aside};
 
+use crate::crash::report;
+
 pub mod electron;
 
 /// Why the start stops while an Electron copy holds the folder.
@@ -73,7 +75,7 @@ pub fn adopt(
     }
     // first, and the start stops when it fails: the app writes its stores from here on
     if let Err(err) = migrate::back_up(data_dir) {
-        log(
+        report(
             data_dir,
             &format!(
                 "Taking over the Electron app's data: keeping its files in electron-backup failed: {err}"
@@ -95,7 +97,7 @@ pub fn adopt(
             "removing its login item",
             system.remove_login_items().map(|removed| {
                 for name in removed {
-                    log(
+                    report(
                         data_dir,
                         &format!("Removed the Electron app's login item {name}."),
                     );
@@ -121,17 +123,11 @@ fn went(data_dir: &Path, what: &str, result: io::Result<()>) -> bool {
     match result {
         Ok(()) => true,
         Err(err) => {
-            log(
+            report(
                 data_dir,
                 &format!("Taking over the Electron app's data: {what} failed: {err}"),
             );
             false
         }
     }
-}
-
-/// On stderr and in the crash log (the installed Windows app has no console).
-fn log(data_dir: &Path, message: &str) {
-    eprintln!("{message}");
-    let _ = crate::crash::append_line(data_dir, message);
 }

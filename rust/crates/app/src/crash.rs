@@ -1,6 +1,7 @@
 //! The crash log: a panic in a release Windows build has no console, so its message and location
 //! are appended to `<data dir>/crash.log`. What else must be readable without a console (a
-//! takeover of the Electron app's data that failed) goes there too ([`append_line`]).
+//! takeover of the Electron app's data that failed, a browser or command registration that failed) goes there too
+//! ([`report`]).
 
 use std::io::Write;
 use std::path::Path;
@@ -26,6 +27,12 @@ pub fn append(data_dir: &Path, location: &str, message: &str) -> std::io::Result
 /// Appends `message` with a time stamp to `<data_dir>/crash.log`; best effort, as [`append`].
 pub fn append_line(data_dir: &Path, message: &str) -> std::io::Result<()> {
     write_entry(data_dir, &format!("[{}] {message}\n\n", now()))
+}
+
+/// A failure on stderr and in the crash log (the installed Windows app has no console); best effort.
+pub fn report(data_dir: &Path, message: &str) {
+    eprintln!("{message}");
+    let _ = append_line(data_dir, message);
 }
 
 fn now() -> String {
@@ -86,6 +93,14 @@ second
 "
         ));
         assert!(log.find("first").unwrap() < log.find("second").unwrap());
+    }
+
+    #[test]
+    fn a_reported_failure_is_kept_in_the_log() {
+        let root = tempfile::tempdir().unwrap();
+        report(root.path(), "Could not write the turbodl command: denied");
+        let log = std::fs::read_to_string(root.path().join(FILE_NAME)).unwrap();
+        assert!(log.ends_with("] Could not write the turbodl command: denied\n\n"));
     }
 
     #[test]

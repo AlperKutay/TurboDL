@@ -323,10 +323,13 @@ fn run_native_host() -> ! {
 
 /// TS `registerNativeHost` at start-up: the manifests under the data folder, pointing at this exe
 /// (an AppImage's file), registered with the installed browsers. Only behind
-/// [`installed_run`].
+/// [`installed_run`]; a failure goes to `crash.log` too (Electron's launchers are gone by now).
 fn register_with_browsers(data_dir: &std::path::Path) {
     let (Some(home), Ok(exe)) = (dirs::home_dir(), std::env::current_exe()) else {
-        eprintln!("Could not register the browser launcher: no home folder or exe path");
+        turbodl_app::crash::report(
+            data_dir,
+            "Could not register the browser launcher: no home folder or exe path",
+        );
         return;
     };
     let var = |name| std::env::var(name).ok();
@@ -343,16 +346,23 @@ fn register_with_browsers(data_dir: &std::path::Path) {
         only: None,
     };
     if let Err(err) = register_native_host(&options) {
-        eprintln!("Could not register the browser launcher: {err}");
+        turbodl_app::crash::report(
+            data_dir,
+            &format!("Could not register the browser launcher: {err}"),
+        );
     }
 }
 
-/// Copies `turbodl` from next to this exe into `<data dir>/bin`. Only behind [`installed_run`].
+/// Copies `turbodl` from next to this exe into `<data dir>/bin`. Only behind [`installed_run`]; a failure
+/// goes to `crash.log` too.
 fn write_cli_command(data_dir: &std::path::Path) {
     let source = std::env::current_exe().map(|exe| exe.with_file_name(cli_install::COMMAND_FILE));
     match source.and_then(|source| cli_install::write_cli_command(&source, data_dir)) {
         Ok(_) => {}
-        Err(err) => eprintln!("Could not write the turbodl command: {err}"),
+        Err(err) => turbodl_app::crash::report(
+            data_dir,
+            &format!("Could not write the turbodl command: {err}"),
+        ),
     }
 }
 

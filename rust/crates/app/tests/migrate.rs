@@ -340,6 +340,15 @@ async fn the_takeover_start_points_the_browsers_and_the_command_at_this_app() {
     // Electron's launcher program (Windows: a C# exe reading turbodl.cfg; macOS/Linux: a shell script)
     let command = p.data().join("bin").join(COMMAND_FILE);
     fs::write(&command, "#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec ...\n").unwrap();
+    // and the launchers a macOS or Linux Electron install keeps beside it (the fixture is a Windows profile)
+    let unix_launchers = [
+        "native-host/turbodl-host.sh",
+        "native-host/host.cjs",
+        "bin/turbodl.cjs",
+    ];
+    for launcher in unix_launchers {
+        fs::write(p.data().join(launcher), "Electron's").unwrap();
+    }
     let core = p
         .start(Some(Arc::new(FakeElectron::default())))
         .await
@@ -347,6 +356,9 @@ async fn the_takeover_start_points_the_browsers_and_the_command_at_this_app() {
     // Electron's launchers are gone, its manifests still name them
     assert!(!p.data().join("native-host/turbodl-host.bat").exists());
     assert!(!p.data().join("bin/turbodl.cfg").exists());
+    for launcher in unix_launchers {
+        assert!(!p.data().join(launcher).exists(), "{launcher}");
+    }
 
     let app_dir = p.root.path().join("Programs").join("TurboDL");
     fs::create_dir_all(&app_dir).unwrap();
