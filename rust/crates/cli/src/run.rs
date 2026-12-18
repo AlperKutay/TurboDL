@@ -120,7 +120,7 @@ async fn find_app(ctx: &Ctx, gave_up: impl Fn() -> bool) -> Option<Connection> {
                 return Some(c);
             }
         }
-        if gave_up() || ctx.clock.now() - start >= RECONNECT_MS {
+        if gave_up() || ctx.clock.now().saturating_sub(start) >= RECONNECT_MS {
             return None;
         }
         ctx.clock.sleep(POLL_MS).await;

@@ -111,7 +111,7 @@ pub async fn connect(d: ConnectDeps<'_>) -> Result<Connection, String> {
     }
     let start = d.clock.now();
     let mut port_error: Option<String> = None;
-    while d.clock.now() - start < d.timeout_ms {
+    while d.clock.now().saturating_sub(start) < d.timeout_ms {
         d.clock.sleep(POLL_MS).await;
         file = read_api_file(d.dir).unwrap_or(file);
         let Some(c) = connection(&file) else {
@@ -120,7 +120,7 @@ pub async fn connect(d: ConnectDeps<'_>) -> Result<Connection, String> {
                 .clone()
                 .filter(|e| !e.is_empty())
                 .unwrap_or_else(|| PORT_FALLBACK.into());
-            if d.clock.now() - start >= PORT_GRACE_MS {
+            if d.clock.now().saturating_sub(start) >= PORT_GRACE_MS {
                 return Err(message);
             }
             port_error = Some(message);
