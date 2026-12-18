@@ -1,0 +1,11 @@
+name: Packaging spike
+
+# Throwaway packages of the Rust app (cutover Task 6): run by hand only, never on tags; nothing is published.
+on:
+  workflow_dispatch:
+
+jobs:
+  hello:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "packaging spike"
