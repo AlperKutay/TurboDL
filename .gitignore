@@ -11,3 +11,7 @@ test-results/
 playwright-report/
 apps/desktop/build/ffmpeg-linux/
 /build/ffmpeg-linux/
+
+# the packages the scripts in rust/packaging build
+/packaging-out/
+/packaging-in/

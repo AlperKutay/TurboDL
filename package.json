@@ -3,14 +3,14 @@
   "version": "0.13.0",
   "private": true,
   "scripts": {
-    "test": "pnpm -r --workspace-concurrency=1 test",
-    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r --filter \"!@turbodl/desktop\" --workspace-concurrency=1 test",
+    "test:rust": "cargo test --manifest-path rust/Cargo.toml",
     "test:python": "node scripts/test-python.mjs",
+    "typecheck": "pnpm -r --filter \"!@turbodl/desktop\" typecheck",
     "icons": "node scripts/generate-icons.mjs",
-    "build": "pnpm --filter @turbodl/extension build && pnpm --filter @turbodl/desktop build",
-    "dev": "pnpm --filter @turbodl/extension build && pnpm --filter @turbodl/desktop dev",
-    "dist": "pnpm build && pnpm --filter @turbodl/desktop dist",
-    "e2e": "pnpm --filter @turbodl/extension e2e && pnpm --filter @turbodl/desktop e2e"
+    "build": "pnpm --filter @turbodl/extension build && cargo build --release --manifest-path rust/Cargo.toml -p turbodl-app",
+    "dev": "pnpm --filter @turbodl/extension build && cargo run --manifest-path rust/Cargo.toml -p turbodl-app --bin turbodl-app -- --port 47124",
+    "e2e": "pnpm --filter @turbodl/extension e2e"
   },
   "devDependencies": {
     "@resvg/resvg-js": "2.6.2",
