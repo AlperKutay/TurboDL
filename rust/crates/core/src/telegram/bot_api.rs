@@ -236,6 +236,11 @@ impl BotApi {
         }
     }
 
+    /// `text` with this API's token replaced, so it can be logged or shown.
+    pub fn scrub(&self, text: &str) -> String {
+        scrub(text, &self.token)
+    }
+
     /// Other cut-offs: every call but getUpdates after `request`, getUpdates `poll_grace` after its own timeout.
     pub fn with_timeouts(mut self, request: Duration, poll_grace: Duration) -> Self {
         self.request_timeout = request;

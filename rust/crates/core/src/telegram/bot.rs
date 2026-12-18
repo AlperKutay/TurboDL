@@ -1,0 +1,607 @@
+//! The bot's loop (TS `telegram/bot.ts`): long polling, recovery from errors, pairing, the bound-chat gate and the
+//! state file `<userData>/telegram-state.json`.
+//!
+//! - [`TelegramBot::start`] runs the loop in a task of its own: `getMe` once (a new bot id empties the state file;
+//!   the commands menu is registered, best effort), then `getUpdates` in a loop, each update handled in order.
+//! - Each update's `update_id` is read from its JSON, and the offset moves past it before anything else, even when
+//!   the update doesn't read as an [`Update`]: an odd update is ignored, never retried, and never holds up the
+//!   others. The offset is on disk before an update from the owner is handled, so a crash never replays a command;
+//!   ignored updates ride the store's debounce.
+//! - `/start <code>` with the live pairing code binds the chat that sent it; otherwise only the bound chat's updates
+//!   pass ([`owner_update`]) and go to the [`OwnerHandler`]. Everything else gets no reply at all.
+//! - The bot sends and edits only in the bound chat ([`BotLink`]); the pairing reply is the one exception.
+//! - Errors: a rejected token ends the loop (`tokenRejected`); a conflict retries every 30 s; a 429 waits
+//!   `retry_after`; anything else is `offline`, backing off from 5 s, doubling up to a minute.
+//! - [`TelegramBot::stop`] ends the poll and every wait at once, drops what the outbox still holds, waits for the
+//!   loop, and writes the state file.
+//!
+//! The token is scrubbed from every log line and status the bot gives.
+
+use std::error::Error as StdError;
+use std::future::{Future, ready};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use futures_util::future::{BoxFuture, Either};
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use super::bot_api::{BotApi, BotCommand, CallError, TelegramError, TelegramErrorKind};
+use super::gate::{OwnerUpdate, owner_update, pairing_start};
+use super::outbox::{Outbox, OutboxEnv, SendOpts};
+use super::state::{BotStateFile, EMPTY_STATE};
+use super::texts::{HELP, PAIRED};
+use super::types::{Keyboard, TelegramPairing, TelegramState, Update};
+use crate::api::{ApiInfo, ParsedListRequest};
+use crate::instagram::options::ProfileSaveOptions;
+use crate::instagram::profile_list::{ListWait, ProfileListView};
+use crate::jobs::job_record::{JobListener, Unsubscribe};
+use crate::jobs::model::{Job, JobRequest};
+use crate::store::JsonStore;
+
+/// How long Telegram holds a `getUpdates` when nothing comes, in seconds.
+pub const POLL_TIMEOUT_S: u64 = 50;
+const BACKOFF_START_MS: u64 = 5000;
+const BACKOFF_MAX_MS: u64 = 60_000;
+const CONFLICT_RETRY_MS: u64 = 30_000;
+const DEFAULT_RETRY_AFTER_S: u64 = 5;
+
+/// The bot's command menu.
+const COMMANDS: [(&str, &str); 4] = [
+    ("status", "What is running"),
+    ("stop", "Stop a download or the list"),
+    ("list", "Show the profile list"),
+    ("help", "What the bot understands"),
+];
+
+/// What the bot may ask of the app (TS `BotApp`): the jobs API's job and list calls, plus the settings' defaults.
+#[async_trait]
+pub trait BotApp: Send + Sync {
+    async fn info(&self) -> ApiInfo;
+    fn create_job(&self, request: JobRequest) -> Job;
+    fn job(&self, id: &str) -> Option<Job>;
+    /// The job right after the cancel; None: no such job.
+    fn cancel_job(&self, id: &str) -> Option<Job>;
+    /// The job as it is now and every event after it, with nothing missed or told twice; None: no such job.
+    fn follow(&self, id: &str, listener: JobListener) -> Option<(Job, Unsubscribe)>;
+    /// The profile list, or None when there is none.
+    fn list(&self) -> Option<ProfileListView>;
+    async fn start_list(&self, request: ParsedListRequest) -> Result<(), String>;
+    /// Done once the list has stopped.
+    async fn stop_list(&self);
+    async fn continue_list(&self) -> Result<(), String>;
+    async fn close_list(&self) -> Result<(), String>;
+    /// What a backup saves and how long a list waits, from the settings.
+    fn defaults(&self) -> BotDefaults;
+}
+
+/// The settings' defaults for what the chat starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BotDefaults {
+    pub save: ProfileSaveOptions,
+    pub wait: ListWait,
+}
+
+/// What comes with a reported state: the bot's @name once known, the problem's text (scrubbed).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BotReport {
+    pub bot: Option<String>,
+    pub error: Option<String>,
+}
+
+/// The bot's owner (the service): the bound chat, the pairing, and where the bot reports.
+pub trait BotHost: Send + Sync {
+    /// The bound chat, read anew for each update.
+    fn chat_id(&self) -> Option<u64>;
+    /// The pairing that waits, if any.
+    fn pairing(&self) -> Option<TelegramPairing>;
+    /// A chat sent the live pairing code.
+    fn paired(&self, chat_id: u64);
+    /// The bot's state changed (a repeated state other than `ok` is not told again).
+    fn status(&self, state: TelegramState, report: BotReport);
+    /// A line for the app's log, already scrubbed of the token.
+    fn log(&self, text: &str);
+}
+
+/// The bot's clock, and the waits of its loop (backoff, conflict, rate limit).
+pub trait BotClock: Send + Sync {
+    /// Epoch ms.
+    fn now(&self) -> i64;
+    /// Waits `ms`, or less when `cancel` fires.
+    fn wait(&self, ms: u64, cancel: CancellationToken) -> BoxFuture<'static, ()>;
+}
+
+/// The system clock and tokio's timer.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl BotClock for SystemClock {
+    fn now(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64)
+    }
+
+    fn wait(&self, ms: u64, cancel: CancellationToken) -> BoxFuture<'static, ()> {
+        Box::pin(cancellable_sleep(ms, cancel))
+    }
+}
+
+async fn cancellable_sleep(ms: u64, cancel: CancellationToken) {
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
+        _ = cancel.cancelled() => {}
+    }
+}
+
+/// Why handling an owner's update failed; logged as `update <id> failed: …`.
+pub type HandleError = Box<dyn StdError + Send + Sync>;
+
+/// What the bound chat's messages and presses do (TS `OwnerHandler`). The loop hands it each update in order.
+#[async_trait]
+pub trait OwnerHandler: Send {
+    async fn handle(&mut self, update: OwnerUpdate, bot: &BotLink) -> Result<(), HandleError>;
+}
+
+pub struct BotOptions {
+    pub api: Arc<BotApi>,
+    pub app: Arc<dyn BotApp>,
+    pub host: Arc<dyn BotHost>,
+    pub owner: Box<dyn OwnerHandler>,
+    /// `<userData>/telegram-state.json`, shared by every bot in turn.
+    pub store: Arc<JsonStore<BotStateFile>>,
+    pub clock: Arc<dyn BotClock>,
+}
+
+struct Status {
+    current: TelegramState,
+    bot_name: Option<String>,
+    backoff_ms: u64,
+}
+
+struct Inner {
+    api: Arc<BotApi>,
+    app: Arc<dyn BotApp>,
+    host: Arc<dyn BotHost>,
+    store: Arc<JsonStore<BotStateFile>>,
+    clock: Arc<dyn BotClock>,
+    outbox: Outbox,
+    /// Ends the poll and every wait on stop.
+    cancel: CancellationToken,
+    stopped: AtomicBool,
+    started: AtomicBool,
+    /// Fired once the loop has ended.
+    finished: CancellationToken,
+    /// What the last run left open has been taken up (once per bot).
+    resumed: AtomicBool,
+    state: Mutex<BotStateFile>,
+    status: Mutex<Status>,
+}
+
+/// One bot on one token.
+pub struct TelegramBot {
+    inner: Arc<Inner>,
+    owner: Mutex<Option<Box<dyn OwnerHandler>>>,
+}
+
+/// The outbox's waits: tokio's timer, ended at once when the bot stops; its log scrubbed of the token.
+struct Pause {
+    clock: Arc<dyn BotClock>,
+    cancel: CancellationToken,
+    host: Arc<dyn BotHost>,
+    api: Arc<BotApi>,
+}
+
+impl OutboxEnv for Pause {
+    fn now(&self) -> i64 {
+        self.clock.now()
+    }
+
+    fn wait(&self, ms: u64) -> BoxFuture<'static, Result<(), String>> {
+        let cancel = self.cancel.clone();
+        Box::pin(async move {
+            cancellable_sleep(ms, cancel).await;
+            Ok(())
+        })
+    }
+
+    fn log(&self, text: &str) {
+        self.host.log(&self.api.scrub(text));
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl TelegramBot {
+    /// A bot, not running yet; its state is read from the store now.
+    pub fn new(o: BotOptions) -> Self {
+        let cancel = CancellationToken::new();
+        let outbox = Outbox::new(
+            o.api.clone(),
+            Arc::new(Pause {
+                clock: o.clock.clone(),
+                cancel: cancel.clone(),
+                host: o.host.clone(),
+                api: o.api.clone(),
+            }),
+        );
+        let state = o.store.load(|| EMPTY_STATE);
+        Self {
+            inner: Arc::new(Inner {
+                api: o.api,
+                app: o.app,
+                host: o.host,
+                store: o.store,
+                clock: o.clock,
+                outbox,
+                cancel,
+                stopped: AtomicBool::new(false),
+                started: AtomicBool::new(false),
+                finished: CancellationToken::new(),
+                resumed: AtomicBool::new(false),
+                state: Mutex::new(state),
+                status: Mutex::new(Status {
+                    current: TelegramState::Off,
+                    bot_name: None,
+                    backoff_ms: BACKOFF_START_MS,
+                }),
+            }),
+            owner: Mutex::new(Some(o.owner)),
+        }
+    }
+
+    /// Runs the loop in the background (inside a tokio runtime); once per bot, never after stop.
+    pub fn start(&self) {
+        let inner = &self.inner;
+        if inner.is_stopped() || inner.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let finished = inner.finished.clone().drop_guard();
+        let Some(owner) = lock(&self.owner).take() else {
+            return;
+        };
+        let inner = Arc::clone(inner);
+        tokio::spawn(async move {
+            // fired however the loop ends, even if the task never runs
+            let _finished = finished;
+            inner.run(owner).await;
+        });
+    }
+
+    /// Ends the poll and every wait, drops what the outbox holds, waits for the loop, then writes the state file.
+    pub async fn stop(&self) {
+        let inner = &self.inner;
+        if !inner.stopped.swap(true, Ordering::SeqCst) {
+            inner.outbox.close();
+            inner.cancel.cancel();
+        }
+        if inner.started.load(Ordering::SeqCst) {
+            inner.finished.cancelled().await;
+        }
+        inner.persist_now();
+    }
+}
+
+impl Inner {
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    fn state(&self) -> MutexGuard<'_, BotStateFile> {
+        lock(&self.state)
+    }
+
+    fn status(&self) -> MutexGuard<'_, Status> {
+        lock(&self.status)
+    }
+
+    fn log(&self, text: &str) {
+        self.host.log(&self.api.scrub(text));
+    }
+
+    /// `chat_id` is the bound chat.
+    fn bound(&self, chat_id: i64) -> bool {
+        self.host.chat_id().and_then(|c| i64::try_from(c).ok()) == Some(chat_id)
+    }
+
+    /// Saves the state after the store's debounce.
+    fn save_state(&self) {
+        let state = self.state().clone();
+        self.store.save(state);
+    }
+
+    /// Writes the state to disk now (ignored updates keep the debounced save).
+    fn persist_now(&self) {
+        if let Err(err) = self.store.flush() {
+            self.log(&format!("could not save the bot state: {err}"));
+        }
+    }
+
+    fn report(&self, state: TelegramState, report: BotReport) {
+        if self.is_stopped() {
+            return;
+        }
+        {
+            let mut status = self.status();
+            if state == status.current && state != TelegramState::Ok {
+                return;
+            }
+            status.current = state;
+        }
+        self.host.status(state, report);
+    }
+
+    /// A call went through: the connection is fine again.
+    fn succeeded(&self) {
+        let bot = {
+            let mut status = self.status();
+            status.backoff_ms = BACKOFF_START_MS;
+            if status.current == TelegramState::Ok {
+                return;
+            }
+            status.bot_name.clone()
+        };
+        self.report(TelegramState::Ok, BotReport { bot, error: None });
+    }
+
+    async fn sleep(&self, ms: u64) {
+        self.clock.wait(ms, self.cancel.clone()).await;
+    }
+
+    async fn run(self: Arc<Self>, mut owner: Box<dyn OwnerHandler>) {
+        let link = BotLink {
+            inner: Arc::clone(&self),
+        };
+        self.report(TelegramState::Connecting, BotReport::default());
+        let mut ready = false;
+        while !self.is_stopped() {
+            let err = match self.poll(&mut ready, owner.as_mut(), &link).await {
+                Ok(()) => continue,
+                Err(CallError::Aborted) => break,
+                Err(CallError::Telegram(err)) => err,
+            };
+            if self.is_stopped() || !self.recover(&err).await {
+                break;
+            }
+        }
+    }
+
+    /// One round: the setup until it is done, then a poll and its updates.
+    async fn poll(
+        &self,
+        ready: &mut bool,
+        owner: &mut dyn OwnerHandler,
+        link: &BotLink,
+    ) -> Result<(), CallError> {
+        if !*ready {
+            if !self.setup().await? {
+                return Ok(());
+            }
+            *ready = true;
+        }
+        let offset = self.state().offset;
+        let updates = self
+            .api
+            .get_updates(offset, POLL_TIMEOUT_S, &self.cancel)
+            .await?;
+        self.succeeded();
+        for update in updates {
+            if self.is_stopped() {
+                break;
+            }
+            self.handle(update, owner, link).await;
+        }
+        Ok(())
+    }
+
+    /// `getMe`, the state file made this bot's, what the last run left open, the command menu. False when the bot
+    /// stopped meanwhile.
+    async fn setup(&self) -> Result<bool, CallError> {
+        let me = self.api.get_me(Some(&self.cancel)).await?;
+        if self.is_stopped() {
+            return Ok(false);
+        }
+        self.status().bot_name = Some(me.username).filter(|name| !name.is_empty());
+        self.succeeded();
+        let other_bot = {
+            let mut state = self.state();
+            let other = state.bot_id != Some(me.id);
+            if other {
+                *state = BotStateFile {
+                    bot_id: Some(me.id),
+                    ..EMPTY_STATE
+                };
+            }
+            other
+        };
+        if other_bot {
+            self.save_state();
+        }
+        self.resume();
+        let commands: Vec<BotCommand> = COMMANDS
+            .iter()
+            .map(|(command, description)| BotCommand {
+                command: command.to_string(),
+                description: description.to_string(),
+            })
+            .collect();
+        match self
+            .api
+            .set_my_commands(&commands, Some(&self.cancel))
+            .await
+        {
+            Ok(()) => {}
+            Err(CallError::Aborted) => return Ok(false),
+            Err(CallError::Telegram(err)) => {
+                // the commands menu is a nicety: without it the bot still works
+                if self.is_stopped() {
+                    return Ok(false);
+                }
+                self.log(&format!("could not register the commands: {err}"));
+            }
+        }
+        Ok(true)
+    }
+
+    /// Once per bot, after the state is known to be this bot's: what the last run left open is taken up, and the
+    /// state is on disk at once, so a crash right after doesn't repeat it.
+    fn resume(&self) {
+        if self.resumed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.save_state();
+        self.persist_now();
+    }
+
+    /// Reports the error and waits as long as it needs; false when the loop must end.
+    async fn recover(&self, err: &TelegramError) -> bool {
+        use TelegramErrorKind::*;
+        let error = Some(self.api.scrub(&err.message));
+        match err.kind {
+            // Telegram answers 404 for a malformed token
+            Unauthorized | NotFound => {
+                self.report(TelegramState::TokenRejected, BotReport { bot: None, error });
+                false
+            }
+            Conflict => {
+                self.report(TelegramState::Conflict, BotReport { bot: None, error });
+                self.sleep(CONFLICT_RETRY_MS).await;
+                true
+            }
+            RateLimited => {
+                let seconds = err.retry_after.unwrap_or(DEFAULT_RETRY_AFTER_S);
+                self.sleep(seconds.saturating_mul(1000)).await;
+                true
+            }
+            NotModified | TooLarge | BadRequest | Server | Network => {
+                self.report(TelegramState::Offline, BotReport { bot: None, error });
+                let ms = {
+                    let mut status = self.status();
+                    let ms = status.backoff_ms;
+                    status.backoff_ms = (ms * 2).min(BACKOFF_MAX_MS);
+                    ms
+                };
+                self.sleep(ms).await;
+                true
+            }
+        }
+    }
+
+    /// One update: the offset moves first, and is on disk before an update that gets handled.
+    async fn handle(&self, raw: Value, owner: &mut dyn OwnerHandler, link: &BotLink) {
+        if self.is_stopped() {
+            return;
+        }
+        // without its id an update can't be confirmed (Telegram always sends one)
+        let Some(id) = raw.get("update_id").and_then(Value::as_i64) else {
+            return;
+        };
+        self.state().offset = id.saturating_add(1);
+        self.save_state();
+        let update: Update = match serde_json::from_value(raw) {
+            Ok(update) => update,
+            Err(err) => {
+                // it lacks something the bot needs: ignored, and never fetched again
+                self.log(&format!("update {id} failed: {err}"));
+                return;
+            }
+        };
+        if let Some(start) = pairing_start(&update)
+            && let Some(pairing) = self.host.pairing()
+            && start.code == pairing.code
+            && self.clock.now() < pairing.expires_at
+            && let Ok(chat) = u64::try_from(start.chat_id)
+            && chat > 0
+        {
+            self.persist_now();
+            self.host.paired(chat);
+            // to the chat that paired, which isn't the bound one yet; nobody waits for it
+            drop(self.outbox.send(
+                start.chat_id,
+                format!("{PAIRED}\n\n{HELP}"),
+                SendOpts::default(),
+            ));
+            return;
+        }
+        if let Some(update) = owner_update(&update, self.host.chat_id()) {
+            self.persist_now();
+            if let Err(err) = owner.handle(update, link).await {
+                self.log(&format!("update {id} failed: {err}"));
+            }
+        }
+    }
+}
+
+/// What the owner handling may do through the bot: send and edit in the bound chat (anything for another chat is
+/// dropped), and see whether the bot has stopped.
+#[derive(Clone)]
+pub struct BotLink {
+    inner: Arc<Inner>,
+}
+
+impl BotLink {
+    /// Queues a message to the bound chat; its id once sent. Another chat gets nothing (None).
+    pub fn send(
+        &self,
+        chat_id: i64,
+        text: impl Into<String>,
+        opts: SendOpts,
+    ) -> impl Future<Output = Option<i64>> + Send + 'static {
+        if self.inner.bound(chat_id) {
+            Either::Left(self.inner.outbox.send(chat_id, text, opts))
+        } else {
+            Either::Right(ready(None))
+        }
+    }
+
+    /// Queues an edit of a message in the bound chat; one in another chat is dropped.
+    pub fn edit(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: impl Into<String>,
+        keyboard: Option<Keyboard>,
+        is_final: bool,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        if self.inner.bound(chat_id) {
+            Either::Left(
+                self.inner
+                    .outbox
+                    .edit(chat_id, message_id, text, keyboard, is_final),
+            )
+        } else {
+            Either::Right(ready(()))
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.inner.is_stopped()
+    }
+
+    /// Fired when the bot stops.
+    pub fn cancel(&self) -> &CancellationToken {
+        &self.inner.cancel
+    }
+
+    /// The bot's clock, epoch ms.
+    pub fn now(&self) -> i64 {
+        self.inner.clock.now()
+    }
+
+    /// Logs a line, scrubbed of the token.
+    pub fn log(&self, text: &str) {
+        self.inner.log(text);
+    }
+
+    pub fn api(&self) -> &BotApi {
+        &self.inner.api
+    }
+
+    pub fn app(&self) -> &dyn BotApp {
+        self.inner.app.as_ref()
+    }
+}
