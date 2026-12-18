@@ -12,9 +12,14 @@ name = "turbodl_cli"
 path = "src/lib.rs"
 
 [dependencies]
+bytes = "1"
+futures-util.workspace = true
+percent-encoding.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
-tokio = { workspace = true, features = ["rt", "macros", "time"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "signal"] }
+tokio-util.workspace = true
 turbodl-core.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -25,4 +30,5 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 libc = "0.2"
 
 [dev-dependencies]
+async-trait = "0.1"
 tempfile.workspace = true

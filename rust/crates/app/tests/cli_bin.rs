@@ -1,5 +1,6 @@
-//! The built `turbodl` binary: a console program whose output and exit code reach the shell. What needs no app is
-//! run here; the commands that talk to a running app are in the CLI crate's tests against a stub API.
+//! The built `turbodl` binary: a console program whose output and exit code reach the shell. What needs no running
+//! app is run here, always with a temporary `TURBODL_USER_DATA`; the commands that talk to an app are in the CLI
+//! crate's tests against a stub API.
 
 use std::process::{Command, Output};
 
@@ -57,6 +58,18 @@ fn says_there_is_no_telegram_bot_yet() {
     assert_eq!(
         text(&out.stderr),
         "turbodl: This TurboDL has no Telegram bot yet.\n"
+    );
+}
+
+#[test]
+fn looks_for_the_app_in_turbodl_user_data_and_says_when_it_was_never_opened() {
+    // an empty data folder: no api.json, so nothing is started
+    let out = turbodl(&["list"]);
+    assert_eq!(out.status.code(), Some(5));
+    assert_eq!(text(&out.stdout), "");
+    assert_eq!(
+        text(&out.stderr),
+        "turbodl: TurboDL hasn't been opened on this computer yet. Open it once, then try again.\n"
     );
 }
 

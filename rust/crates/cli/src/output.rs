@@ -63,7 +63,7 @@ fn js_len(s: &str) -> usize {
 }
 
 /// JS `s.slice(0, max)`, never splitting a character.
-fn js_prefix(s: &str, max: usize) -> &str {
+pub(crate) fn js_prefix(s: &str, max: usize) -> &str {
     let mut units = 0;
     for (at, c) in s.char_indices() {
         units += c.len_utf16();

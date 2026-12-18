@@ -1,9 +1,20 @@
-//! The real process around [`run`] (TS `cli/index.ts`): its arguments, folder, streams and terminal, on a
-//! single-threaded runtime. The `turbodl` binary is only a call to [`main`].
+//! The real process around [`run`] (TS `cli/index.ts`): its arguments, folder, streams, terminal and Ctrl+C, the
+//! app's data folder (`user_data_dir`, the app's own rule: the preview's `TurboDL-rust` until the switch from the
+//! Electron app), and the app started detached as the native host starts it; on a single-threaded runtime. The
+//! `turbodl` binary is only a call to [`main`].
+//!
+//! Not ported: the TS skipped an AppImage launcher's `--no-sandbox` first argument; this command is its own program,
+//! started by no AppImage launcher.
 
 use std::io::IsTerminal;
+use std::sync::Arc;
 
+use turbodl_core::launch::{Spawner, SystemSpawner, launch_env, system_env};
+use turbodl_core::user_data::user_data_dir;
+
+use crate::exit::EXIT;
 use crate::run::{Cli, run};
+use crate::seams::{Interrupts, SystemClock};
 
 /// The app's version, which `--version` prints.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -28,6 +39,19 @@ pub fn main() -> i32 {
             return 1;
         }
     };
+    let interrupts = Interrupts::default();
+    // Ctrl+C goes to whoever follows something; with nobody (still looking for the app, or a command that only
+    // asks) the command stops at once
+    runtime.spawn({
+        let interrupts = interrupts.clone();
+        async move {
+            while tokio::signal::ctrl_c().await.is_ok() {
+                if !interrupts.press() {
+                    std::process::exit(EXIT.interrupted);
+                }
+            }
+        }
+    });
     runtime.block_on(run(Cli {
         argv,
         cwd,
@@ -36,6 +60,13 @@ pub fn main() -> i32 {
         tty,
         columns: if tty { stderr_columns() } else { None },
         version: VERSION.to_string(),
+        user_data: user_data_dir(),
+        spawn: Box::new(|launch| SystemSpawner.spawn(launch, &launch_env(&system_env()))),
+        clock: Arc::new(SystemClock),
+        interrupts,
+        read_file: Box::new(|file| {
+            std::fs::read(file).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        }),
     }))
 }
 
