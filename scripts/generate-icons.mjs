@@ -37,3 +37,7 @@ render(appIcon, 32, "apps/desktop/resources/icons/tray.png");
 render(trayGlyph, 16, "apps/desktop/resources/icons/trayTemplate.png");
 render(trayGlyph, 32, "apps/desktop/resources/icons/trayTemplate@2x.png");
 for (const size of [16, 32, 48, 128]) render(appIcon, size, `apps/extension/icons/icon${size}.png`);
+// the Rust app embeds these (rust/crates/app/assets/turbodl.ico is made from icon.png by hand)
+render(appIcon, 256, "rust/crates/app/assets/icons/icon.png");
+render(appIcon, 32, "rust/crates/app/assets/icons/tray.png");
+render(trayGlyph, 32, "rust/crates/app/assets/icons/trayTemplate@2x.png");

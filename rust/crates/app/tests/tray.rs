@@ -66,9 +66,9 @@ fn a_left_click_shows_the_window_except_on_macos() {
 fn the_tray_icon_is_the_electron_apps() {
     let expected: &[u8] = if cfg!(target_os = "macos") {
         // the template image for the menu bar, at the size a Retina menu bar draws it
-        include_bytes!("../../../../apps/desktop/resources/icons/trayTemplate@2x.png")
+        include_bytes!("../assets/icons/trayTemplate@2x.png")
     } else {
-        include_bytes!("../../../../apps/desktop/resources/icons/tray.png")
+        include_bytes!("../assets/icons/tray.png")
     };
     assert_eq!(tray::ICON_PNG, expected);
     assert!(eframe::icon_data::from_png_bytes(tray::ICON_PNG).is_ok());

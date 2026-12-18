@@ -10,3 +10,4 @@ coverage/
 test-results/
 playwright-report/
 apps/desktop/build/ffmpeg-linux/
+/build/ffmpeg-linux/

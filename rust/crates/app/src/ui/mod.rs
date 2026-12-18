@@ -61,10 +61,10 @@ pub const TITLE: &str = "TurboDL";
 pub const SIZE: [f32; 2] = [1120.0, 700.0];
 pub const MIN_SIZE: [f32; 2] = [780.0, 440.0];
 
-/// The app icon (`apps/desktop/resources/icons/icon.png`), embedded.
+/// The app icon (`assets/icons/icon.png`, the Electron app's), embedded.
 pub const ICON_PNG: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../apps/desktop/resources/icons/icon.png"
+    "/assets/icons/icon.png"
 ));
 
 /// Reads the clipboard's text (`None` when there is none or it can't be read). Injected so tests

@@ -3,7 +3,7 @@
 //! that binary: the package's `turbodl.exe` (the command line) is not the app.
 //!
 //! `assets/turbodl.ico` is committed, not generated at build time: it was made once from
-//! `apps/desktop/resources/icons/icon.png` (the Electron app's icon) as one multi-size file
+//! `assets/icons/icon.png` (the Electron app's icon) as one multi-size file
 //! (16, 24, 32, 48, 64, 128, 256), so the build needs no image crates. To change the icon,
 //! regenerate that file from the PNG.
 

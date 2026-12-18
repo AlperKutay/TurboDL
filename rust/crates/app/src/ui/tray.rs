@@ -20,18 +20,18 @@ pub const TOOLTIP: &str = crate::autostart::NAME;
 /// The tray icon's id: the app's.
 pub const ID: &str = "com.turbodl.app";
 
-/// `apps/desktop/resources/icons/trayTemplate@2x.png`: a template image for the menu bar, at the
+/// `assets/icons/trayTemplate@2x.png`: a template image for the menu bar, at the
 /// size a Retina menu bar draws (`tray.ts` takes `trayTemplate.png` and Electron picks the `@2x`).
 #[cfg(target_os = "macos")]
 pub const ICON_PNG: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../apps/desktop/resources/icons/trayTemplate@2x.png"
+    "/assets/icons/trayTemplate@2x.png"
 ));
-/// `apps/desktop/resources/icons/tray.png`.
+/// `assets/icons/tray.png`.
 #[cfg(not(target_os = "macos"))]
 pub const ICON_PNG: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../apps/desktop/resources/icons/tray.png"
+    "/assets/icons/tray.png"
 ));
 
 /// A line of the tray's menu.

@@ -383,8 +383,9 @@ pub fn ffmpeg_path(exe_dir: &Path, allow_dev: bool) -> Option<PathBuf> {
 
 /// The ffmpeg next to the executable, else the dev copies found by walking up from it, up to
 /// `root` (inclusive; `None`: the filesystem root): Linux's `build/ffmpeg-linux/ffmpeg` (BtbN
-/// build, fetched by `scripts/fetch-ffmpeg-linux.mjs`), then
-/// `node_modules/ffmpeg-static/ffmpeg[.exe]`.
+/// build, fetched by the checkout's `scripts/fetch-ffmpeg.mjs`), then
+/// `node_modules/ffmpeg-static/ffmpeg[.exe]` (the checkout's root devDependency). The nearest
+/// level wins.
 pub fn ffmpeg_path_within(exe_dir: &Path, root: Option<&Path>) -> Option<PathBuf> {
     let name = ffmpeg_name();
     let bundled = exe_dir.join(name);
@@ -400,24 +401,15 @@ pub fn ffmpeg_path_within(exe_dir: &Path, root: Option<&Path>) -> Option<PathBuf
     }
     // Linux: the BtbN build wins over ffmpeg-static at any level, as in the TS.
     if cfg!(target_os = "linux") {
-        let fetched = levels.iter().flat_map(|dir| {
-            [
-                dir.join("apps/desktop/build/ffmpeg-linux/ffmpeg"),
-                dir.join("build/ffmpeg-linux/ffmpeg"),
-            ]
-        });
+        let fetched = levels
+            .iter()
+            .map(|dir| dir.join("build/ffmpeg-linux/ffmpeg"));
         if let Some(found) = fetched.into_iter().find(|c| c.is_file()) {
             return Some(found);
         }
     }
     levels
         .iter()
-        .flat_map(|dir| {
-            [
-                dir.join("apps/desktop/node_modules/ffmpeg-static")
-                    .join(name),
-                dir.join("node_modules/ffmpeg-static").join(name),
-            ]
-        })
+        .map(|dir| dir.join("node_modules/ffmpeg-static").join(name))
         .find(|c| c.is_file())
 }
