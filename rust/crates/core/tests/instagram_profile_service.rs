@@ -294,8 +294,10 @@ async fn says_why_a_backup_cant_start() {
             .await,
         refused(NO_HIGHLIGHTS, StartReason::Empty)
     );
-    // the pages opened only for those are closed again
-    assert_eq!(rig.closed().await, ["nobody", "shut.door", "no.highlights"]);
+    // the pages opened only for those are closed again (each close runs on its own, so in any order)
+    let mut closed = rig.closed().await;
+    closed.sort();
+    assert_eq!(closed, ["no.highlights", "nobody", "shut.door"]);
     assert!(rig.service.start_backup("sample.user", KINDS).await.is_ok());
     assert_eq!(rig.service.start_backup("sample.user", KINDS).await, busy());
     assert_eq!(
