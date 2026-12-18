@@ -7,16 +7,14 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
-use futures_util::FutureExt;
 use turbodl_core::api::{
     API_VERSION, ApiInfo, InstagramLoginResult, ParsedListRequest, api_features,
 };
 use turbodl_core::bridge::{ApiHandlers, BridgeHandlers};
 use turbodl_core::consts::{APP_ID, EXTENSION_ORIGIN};
 use turbodl_core::instagram::profile_list::ProfileListView;
-use turbodl_core::jobs::job_record::{JobListener, JobOutcome, JobRecord, Unsubscribe};
-use turbodl_core::jobs::model::{Job, JobReason, JobRequest};
-use turbodl_core::jobs::registry::{Jobs, JobsOptions};
+use turbodl_core::jobs::job_record::{JobListener, Unsubscribe};
+use turbodl_core::jobs::model::{Job, JobRequest};
 use turbodl_core::model::{
     BridgeConfig, Category, DownloadRequest, DownloadResponse, MediaRequest,
 };
@@ -158,15 +156,6 @@ impl BridgeAdapter {
     }
 }
 
-/// A job asked for once the app is gone: ended at once, kept nowhere. The client gets it with 201, but a later
-/// `GET /v1/jobs/<id>` answers 404: only reachable in the instant between the core's drop and the bridge's close.
-fn quitting_job(request: JobRequest) -> Job {
-    let jobs = Jobs::new(JobsOptions::new(Arc::new(|job: JobRecord| {
-        async move { job.end(JobOutcome::failed(JobReason::Error, QUITTING)) }.boxed()
-    })));
-    jobs.create(request)
-}
-
 /// TS `apiHandlers`, through `AppCore`.
 #[async_trait]
 impl ApiHandlers for BridgeAdapter {
@@ -197,7 +186,7 @@ impl ApiHandlers for BridgeAdapter {
     fn create_job(&self, request: JobRequest) -> Job {
         match self.core.upgrade() {
             Some(core) => core.create_job(request),
-            None => quitting_job(request),
+            None => crate::core::quitting_job(request),
         }
     }
 

@@ -119,6 +119,7 @@ use turbodl_core::settings::{Settings, merge_settings};
 use turbodl_core::store::JsonStore;
 
 mod api;
+pub(crate) use api::quitting_job;
 mod instagram;
 mod instagram_lists;
 mod instagram_picker;

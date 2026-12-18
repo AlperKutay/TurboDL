@@ -36,6 +36,7 @@ use turbodl_core::jobs::instagram_job::{InstagramJobDeps, run_instagram_job};
 use turbodl_core::jobs::job_record::{JobListener, JobOutcome, JobRecord, Unsubscribe};
 use turbodl_core::jobs::model::{Job, JobReason, JobRequest};
 use turbodl_core::jobs::posts_job::POSTS_UNSUPPORTED;
+use turbodl_core::jobs::registry::{Jobs, JobsOptions};
 use turbodl_core::jobs::web_job::{WebJobDeps, run_web_job};
 use turbodl_core::manager::DownloadManager;
 use turbodl_core::media::resolve::stream_options;
@@ -43,7 +44,7 @@ use turbodl_core::media::tools::ToolManager;
 use turbodl_core::media::ytdlp_process::{MediaInfoOptions, YtdlpCommand, fetch_media_info};
 
 use super::instagram::read;
-use super::{AppCore, PROBE_TIMEOUT, lock};
+use super::{AppCore, PROBE_TIMEOUT, QUITTING, lock};
 use crate::controller::{category_dir, is_instagram_page};
 use crate::settings_io::SharedSettings;
 
@@ -54,6 +55,15 @@ const NOT_INSTAGRAM: &str =
     "TurboDL opens Instagram posts, reels, stories, highlights, profiles and Saved.";
 
 /// TS `runJob`: does one job, by its link.
+/// A job asked for while the app quits or once it is gone: ended `failed`/`error` "TurboDL is quitting." at once,
+/// kept nowhere. The client gets it with 201, but a later `GET /v1/jobs/<id>` answers 404.
+pub(crate) fn quitting_job(request: JobRequest) -> Job {
+    let jobs = Jobs::new(JobsOptions::new(Arc::new(|job: JobRecord| {
+        async move { job.end(JobOutcome::failed(JobReason::Error, QUITTING)) }.boxed()
+    })));
+    jobs.create(request)
+}
+
 pub(crate) async fn run_job(job: JobRecord, instagram: InstagramJobDeps, web: WebJobDeps) {
     let url = job.request().url.clone();
     let link = parse_instagram_link(&url);
@@ -219,7 +229,12 @@ impl AppCore {
 
     /// Starts a job for the request (already checked by the API); its runner runs up to its first wait here, so this
     /// is called from runtime tasks only, under no lock of the app's.
+    /// TS `jobs.create`; once the quit began (the bridge closes last) the job ends at once instead
+    /// ([`quitting_job`]), so nothing runs against the stopping manager.
     pub fn create_job(&self, request: JobRequest) -> Job {
+        if self.quitting.is_cancelled() {
+            return quitting_job(request);
+        }
         self.instagram.jobs.create(request)
     }
 

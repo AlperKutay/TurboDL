@@ -15,7 +15,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::FutureExt;
@@ -598,6 +598,32 @@ async fn writes_port_null_with_the_banners_text_on_a_taken_port_and_the_port_onc
 }
 
 // ---- jobs (TS `runJob`) ----
+
+/// A job asked for while the app quits (the bridge closes last) ends at once and runs nothing against the stopping
+/// manager.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_asked_for_once_the_quit_began_ends_at_once_and_runs_nothing() {
+    let server = TestServer::start().await;
+    server.set_file("/files/q.zip", FileSpec::new(vec![1u8; 100]));
+    let app = start().await;
+    app.core.shutdown().await.unwrap();
+    let request =
+        turbodl_core::api::parse::parse_job_request(&json!({ "url": server.url("/files/q.zip") }))
+            .unwrap();
+    let job = app.core.create_job(request);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let ended = app.core.job(&job.id).is_none_or(|j| j.state.is_ended());
+        if ended || Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(server.requests().is_empty(), "{:?}", server.requests());
+    assert!(app.core.jobs().is_empty(), "kept nowhere");
+    server.close().await;
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn runs_a_file_link_as_one_download_into_its_categorys_folder() {
