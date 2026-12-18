@@ -1,7 +1,8 @@
 //! The first start over an Electron TurboDL's data folder (`turbodl_app::migrate`, run inside `AppCore::start` right
 //! after the data folder's lock): the folder is read in place, the sealed files go aside with one note, the Electron
 //! launchers and login item go, a marker is written, and a later start changes nothing. A start refuses while an
-//! Electron copy holds the folder.
+//! Electron copy holds the folder. The same start then points Electron's native host registration and command at
+//! this app (what `main` does after the start, against a recording registry and a fake PATH).
 //!
 //! The data is a temp copy of `core/tests/golden/electron-0.13.0` (the Electron app's own files). Whatever reaches
 //! outside the folder (is Electron running, its login item) is a fake here; the real checks are tested on temp files
@@ -17,10 +18,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
+use turbodl_app::cli_install::{
+    COMMAND_FILE, CliDeps, CliError, CliSystem, RegKind, UserPath, cli_status, write_cli_command,
+};
 use turbodl_app::core::{AppCore, AppPaths, NoOpener, StartError, StartOptions};
 use turbodl_app::migrate::electron::{electron_run_values, run_value_exe};
 use turbodl_app::migrate::{ElectronSystem, STILL_RUNNING, update_note};
+use turbodl_app::native_host::registration::{RegisterOptions, Registry, register_native_host};
 use turbodl_core::instagram::profile_list::ListState;
+use turbodl_core::launch::Platform;
 use turbodl_core::migrate::{Aside, BACKED_UP, BACKUP_DIR, MARKER_FILE};
 
 /// Stands in for the system: whether an Electron copy holds the folder, and its login item.
@@ -274,6 +280,146 @@ async fn a_first_start_adopts_the_electron_folder_in_place() {
     assert!(marker["at"].as_i64().unwrap() > 1_700_000_000_000);
     assert!(!after.contains_key("state.json.bak"));
     assert!(!p.root.path().join("Downloads").exists());
+}
+
+/// Records the native host's registry writes (never the real registry).
+#[derive(Default)]
+struct RecordingRegistry(Mutex<Vec<(String, String)>>);
+
+impl Registry for RecordingRegistry {
+    fn set_default(&self, key: &str, value: &str) -> io::Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((key.to_string(), value.to_string()));
+        Ok(())
+    }
+}
+
+/// The PATH entry and the links the Electron app made for `<data>/bin` (TS `installCli`); nothing is written.
+struct ElectronsCli {
+    data: String,
+}
+
+impl CliSystem for ElectronsCli {
+    fn read_user_path(&self) -> Result<Option<UserPath>, String> {
+        Ok(Some(UserPath {
+            kind: RegKind::ExpandSz,
+            value: format!(r"%USERPROFILE%\bin;{}\bin", self.data),
+        }))
+    }
+    fn write_user_path(&self, _path: &UserPath) -> Result<(), CliError> {
+        panic!("the status only reads")
+    }
+    fn broadcast(&self) -> Result<(), String> {
+        panic!("the status only reads")
+    }
+    fn run_admin(&self, _command: &str) -> Result<(), CliError> {
+        panic!("the status only reads")
+    }
+    fn link_target(&self, _file: &str) -> Option<String> {
+        Some(format!("{}/bin/turbodl", self.data))
+    }
+    fn exists(&self, _file: &str) -> bool {
+        true
+    }
+    fn symlink(&self, _target: &str, _file: &str) -> io::Result<()> {
+        panic!("the status only reads")
+    }
+    fn unlink(&self, _file: &str) -> io::Result<()> {
+        panic!("the status only reads")
+    }
+}
+
+/// What `main` does after the start that adopted the folder (an installed app): the command copied into
+/// `<data>/bin` over Electron's launcher, then the manifests rewritten to start this app. The browsers' keys and the
+/// PATH entry or link Electron made name the same files, so they now reach the Rust app.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_takeover_start_points_the_browsers_and_the_command_at_this_app() {
+    let p = Profile::new();
+    // Electron's launcher program (Windows: a C# exe reading turbodl.cfg; macOS/Linux: a shell script)
+    let command = p.data().join("bin").join(COMMAND_FILE);
+    fs::write(&command, "#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec ...\n").unwrap();
+    let core = p
+        .start(Some(Arc::new(FakeElectron::default())))
+        .await
+        .unwrap_or_else(|err| panic!("start: {err}"));
+    // Electron's launchers are gone, its manifests still name them
+    assert!(!p.data().join("native-host/turbodl-host.bat").exists());
+    assert!(!p.data().join("bin/turbodl.cfg").exists());
+
+    let app_dir = p.root.path().join("Programs").join("TurboDL");
+    fs::create_dir_all(&app_dir).unwrap();
+    let source = app_dir.join(COMMAND_FILE);
+    fs::write(&source, "the Rust turbodl").unwrap();
+    let written = write_cli_command(&source, &p.data()).unwrap();
+    assert_eq!(written.command, command);
+    assert_eq!(fs::read(&command).unwrap(), b"the Rust turbodl");
+    assert_eq!(
+        fs::read_dir(p.data().join("bin")).unwrap().count(),
+        1,
+        "only the command is left in bin"
+    );
+
+    let host = app_dir.join("turbodl-app.exe");
+    let registry = RecordingRegistry::default();
+    let registered = register_native_host(&RegisterOptions {
+        platform: Platform::Windows,
+        user_data_dir: &p.data(),
+        home_dir: p.root.path(),
+        host: &host,
+        xdg_config_home: None,
+        registry_base: "TurboDL-rust-test-recording",
+        registry: &registry,
+        only: Some(&["Chrome", "Firefox"]),
+    })
+    .unwrap();
+    let electron = electron_profile().join("native-host");
+    for (written, name) in [
+        (&registered.manifest_path, "com.turbodl.host.json"),
+        (
+            &registered.firefox_manifest_path,
+            "firefox/com.turbodl.host.json",
+        ),
+    ] {
+        // the file Electron's registry value names, now starting this app; nothing else in it changed
+        assert_eq!(*written, p.data().join("native-host").join(name));
+        let mut now = read_json(written);
+        assert_eq!(now["path"], host.to_string_lossy().as_ref());
+        let mut before = read_json(&electron.join(name));
+        now["path"] = Value::Null;
+        before["path"] = Value::Null;
+        assert_eq!(now, before, "{name}");
+    }
+    let values: Vec<String> = registry
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| c.1.clone())
+        .collect();
+    assert_eq!(
+        values,
+        [
+            registered.manifest_path.to_string_lossy(),
+            registered.firefox_manifest_path.to_string_lossy()
+        ]
+    );
+
+    // the PATH entry or link Electron made counts as the installed command
+    let data = p.data().to_string_lossy().into_owned();
+    for platform in [Platform::Windows, Platform::MacOs, Platform::Other] {
+        let deps = CliDeps {
+            platform,
+            user_data_dir: data.clone(),
+            supported: true,
+            home_dir: "/home/a".to_string(),
+            path_env: String::new(),
+            system: Arc::new(ElectronsCli { data: data.clone() }),
+        };
+        assert!(cli_status(&deps).installed, "{platform:?}");
+    }
+    core.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -368,6 +368,146 @@ fn an_empty_xdg_config_home_means_the_home_config_folder() {
     assert_eq!(register_native_host(&o).unwrap().registered, ["Chromium"]);
 }
 
+// ---- over an Electron registration ----
+
+/// The Electron 0.13.0 profile's `native-host` folder: both manifests naming `turbodl-host.bat`, and the `.bat`.
+fn electron_native_host() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/golden/electron-0.13.0/native-host")
+}
+
+/// A data folder holding a copy of Electron's `native-host` folder.
+fn data_with_electrons_registration(root: &Path) -> PathBuf {
+    let data = root.join("TurboDL");
+    let from = electron_native_host();
+    std::fs::create_dir_all(data.join("native-host").join("firefox")).unwrap();
+    for name in [
+        "com.turbodl.host.json",
+        "firefox/com.turbodl.host.json",
+        "turbodl-host.bat",
+    ] {
+        std::fs::copy(from.join(name), data.join("native-host").join(name)).unwrap();
+    }
+    data
+}
+
+fn json(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap()
+}
+
+#[test]
+fn the_manifests_differ_from_the_electron_apps_only_in_the_program_they_start() {
+    let electron = read(electron_native_host().join("com.turbodl.host.json"));
+    let electron_firefox = read(electron_native_host().join("firefox/com.turbodl.host.json"));
+    let launcher = r"C:\Users\owner\AppData\Roaming\TurboDL\native-host\turbodl-host.bat";
+    assert_eq!(json(&electron)["path"], launcher);
+    // Rust's writer, given Electron's program, writes Electron's file byte for byte
+    assert_eq!(manifest_json(&host_manifest(launcher)), electron);
+    assert_eq!(
+        manifest_json(&firefox_host_manifest(launcher)),
+        electron_firefox
+    );
+}
+
+#[test]
+fn replaces_an_electron_registration_on_windows_at_the_same_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let data = data_with_electrons_registration(root.path());
+    let electron_manifest = data.join("native-host").join("com.turbodl.host.json");
+    let electron_firefox = data
+        .join("native-host")
+        .join("firefox")
+        .join("com.turbodl.host.json");
+    let host = PathBuf::from(r"C:\Users\owner\AppData\Local\Programs\TurboDL\turbodl-app.exe");
+    let registry = RecordingRegistry::default();
+    let result = register_native_host(&options(
+        Platform::Windows,
+        &data,
+        root.path(),
+        &host,
+        &registry,
+    ))
+    .unwrap();
+    // the files Electron's keys name: a key that is not rewritten still finds the new manifest
+    assert_eq!(result.manifest_path, electron_manifest);
+    assert_eq!(result.firefox_manifest_path, electron_firefox);
+    assert_eq!(
+        read(&electron_manifest),
+        manifest_json(&host_manifest(&host.to_string_lossy()))
+    );
+    assert_eq!(
+        read(&electron_firefox),
+        manifest_json(&firefox_host_manifest(&host.to_string_lossy()))
+    );
+    assert_eq!(
+        result.registered,
+        ["Chrome", "Edge", "Brave", "Vivaldi", "Chromium", "Firefox"]
+    );
+    let values: Vec<String> = registry
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, value)| value.clone())
+        .collect();
+    let m = electron_manifest.to_string_lossy().to_string();
+    let f = electron_firefox.to_string_lossy().to_string();
+    assert_eq!(values, [m.clone(), m.clone(), m.clone(), m.clone(), m, f]);
+}
+
+#[test]
+fn replaces_the_electron_apps_manifest_in_the_browsers_folders_on_macos_and_linux() {
+    let electron = |data: &str| {
+        manifest_json(&host_manifest(&format!(
+            "{data}/native-host/turbodl-host.sh"
+        )))
+    };
+    let electron_firefox = |data: &str| {
+        manifest_json(&firefox_host_manifest(&format!(
+            "{data}/native-host/turbodl-host.sh"
+        )))
+    };
+    let hosts = |dir: PathBuf| dir.join(format!("{HOST_NAME}.json"));
+    for platform in [Platform::MacOs, Platform::Other] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let (chrome, firefox, host) = if platform == Platform::MacOs {
+            let support = home.join("Library").join("Application Support");
+            std::fs::create_dir_all(support.join("Firefox")).unwrap();
+            (
+                support.join("Google/Chrome/NativeMessagingHosts"),
+                support.join("Mozilla/NativeMessagingHosts"),
+                PathBuf::from("/Applications/TurboDL.app/Contents/MacOS/turbodl-app"),
+            )
+        } else {
+            (
+                home.join(".config/google-chrome/NativeMessagingHosts"),
+                home.join(".mozilla/native-messaging-hosts"),
+                PathBuf::from("/opt/TurboDL/turbodl-app"),
+            )
+        };
+        let data = "/home/a/.config/TurboDL";
+        std::fs::create_dir_all(&chrome).unwrap();
+        std::fs::create_dir_all(&firefox).unwrap();
+        std::fs::write(hosts(chrome.clone()), electron(data)).unwrap();
+        std::fs::write(hosts(firefox.clone()), electron_firefox(data)).unwrap();
+        let registry = RecordingRegistry::default();
+        let user = home.join("user");
+        let result =
+            register_native_host(&options(platform, &user, home, &host, &registry)).unwrap();
+        assert_eq!(result.registered, ["Chrome", "Firefox"], "{platform:?}");
+        assert_eq!(
+            read(hosts(chrome)),
+            manifest_json(&host_manifest(&host.to_string_lossy())),
+            "{platform:?}"
+        );
+        assert_eq!(
+            read(hosts(firefox)),
+            manifest_json(&firefox_host_manifest(&host.to_string_lossy())),
+            "{platform:?}"
+        );
+    }
+}
+
 #[cfg(windows)]
 mod hkcu {
     use winreg::RegKey;
@@ -428,5 +568,52 @@ mod hkcu {
             default(r"Google\Chrome"),
             result.manifest_path.to_string_lossy()
         );
+    }
+
+    #[test]
+    fn overwrites_the_keys_an_electron_app_set_and_leaves_their_other_values() {
+        let base = TempKey(format!(
+            r"Software\TurboDL-rust-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        // what Electron's `reg add … /ve /d <manifest> /f` left, plus a value of someone else's
+        let electron = r"C:\Users\owner\AppData\Roaming\TurboDL\native-host\com.turbodl.host.json";
+        for win_key in [r"Google\Chrome", "Mozilla"] {
+            let (key, _) = hkcu.create_subkey(host_key(&base.0, win_key)).unwrap();
+            key.set_value("", &electron).unwrap();
+            key.set_value("other", &"kept").unwrap();
+        }
+        let root = tempfile::tempdir().unwrap();
+        let user = root.path().join("user");
+        let host = PathBuf::from(r"C:\Users\owner\AppData\Local\Programs\TurboDL\turbodl-app.exe");
+        let o = RegisterOptions {
+            platform: Platform::Windows,
+            user_data_dir: &user,
+            home_dir: root.path(),
+            host: &host,
+            xdg_config_home: None,
+            registry_base: &base.0,
+            registry: &Hkcu,
+            only: Some(&["Chrome", "Firefox"]),
+        };
+        let result = register_native_host(&o).unwrap();
+        assert_eq!(result.registered, ["Chrome", "Firefox"]);
+        let value = |win_key: &str, name: &str| -> String {
+            hkcu.open_subkey(host_key(&base.0, win_key))
+                .unwrap()
+                .get_value(name)
+                .unwrap()
+        };
+        assert_eq!(
+            value(r"Google\Chrome", ""),
+            result.manifest_path.to_string_lossy()
+        );
+        assert_eq!(
+            value("Mozilla", ""),
+            result.firefox_manifest_path.to_string_lossy()
+        );
+        assert_eq!(value(r"Google\Chrome", "other"), "kept");
+        assert_eq!(value("Mozilla", "other"), "kept");
     }
 }

@@ -174,7 +174,10 @@ fn main() {
         write_cli_command(&data_dir);
     }
     // let the extension start TurboDL; debug builds and test runs (TURBODL_USER_DATA) must not
-    // touch the real browser registration (TS: packaged, without TURBODL_USER_DATA)
+    // touch the real browser registration (TS: packaged, without TURBODL_USER_DATA). Over an
+    // Electron install these are the files and keys it registered, now naming this exe; its
+    // launchers went in `AppCore::start` (the migration), so both steps must run on that start
+    // (`tests/migrate.rs`)
     if installed_run() {
         register_with_browsers(&data_dir);
     }
