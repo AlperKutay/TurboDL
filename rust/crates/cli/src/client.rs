@@ -80,7 +80,10 @@ fn component(id: &str) -> String {
 /// A plain HTTP client, never through a proxy; None when it can't be built (the calls then answer as if the app
 /// were unreachable).
 fn http_client(timeout: Option<Duration>) -> Option<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().no_proxy();
+    // Node's `http.request` follows no redirect: a 3xx is the answer
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(timeout) = timeout {
         builder = builder.timeout(timeout);
     }

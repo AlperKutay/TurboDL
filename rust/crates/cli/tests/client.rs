@@ -346,3 +346,47 @@ fn says_another_status_without_an_error_text() {
         "TurboDL refused the key in api.json."
     );
 }
+
+/// Node's `http.request` follows no redirect: a 3xx is the app's answer ("TurboDL answered 302."), never a second
+/// request (a program on a stale port must not steer the command, token and all, anywhere else).
+#[tokio::test]
+async fn follows_no_redirect() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = asked.clone();
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let Ok(mut socket) = socket else { break };
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                line.clear();
+            }
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            let answer = if n == 0 {
+                "HTTP/1.1 302 Found\r\nLocation: /v1/info\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                let body = r#"{"app":"turbodl","version":"1","api":1,"instagram":{"signedIn":false},"features":[]}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let _ = socket.write_all(answer.as_bytes());
+        }
+    });
+    let err = ApiClient::new(conn(port, TOKEN)).info().await.unwrap_err();
+    assert_eq!(
+        err,
+        ApiError {
+            status: 302,
+            message: "TurboDL answered 302.".into()
+        }
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
