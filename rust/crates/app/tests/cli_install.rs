@@ -909,15 +909,19 @@ fn answers_available_in_the_installed_app() {
     assert!(fake.events().is_empty());
 }
 
-// ---- the gate (D3) ----
+// ---- the system's deps ----
 
-/// The system's install can't be had while the gate is off: its deps say "not supported", so no install, remove or
-/// status call reaches the registry or a bin folder, whoever builds them.
+/// The system's deps are supported exactly when the caller says so (`main`: an installed app, not a debug build or a
+/// test run). Only their fields are read here: a call on supported system deps would reach the real PATH.
 #[test]
-fn the_systems_install_is_not_supported_until_the_switch() {
+fn the_systems_deps_are_supported_when_asked() {
     let dir = tempfile::tempdir().unwrap();
     let d = cli_install::SystemCli::deps(dir.path(), true);
+    assert!(d.supported);
+    assert_eq!(d.user_data_dir, dir.path().to_string_lossy());
+    let d = cli_install::SystemCli::deps(dir.path(), false);
     assert!(!d.supported);
+    // unsupported deps never reach the system
     assert_eq!(cli_status(&d), CliStatus::default());
     assert_eq!(
         install_cli(&d),
@@ -926,12 +930,8 @@ fn the_systems_install_is_not_supported_until_the_switch() {
 }
 
 #[test]
-fn stays_off_until_the_switch_from_the_electron_app() {
-    const { assert!(!cli_install::INSTALL_CLI_COMMAND) };
-    assert_eq!(
-        cli_install::unsupported_note(),
-        "Available after the switch from the Electron app."
-    );
+fn says_the_command_comes_with_the_installed_app() {
+    assert_eq!(cli_install::UNAVAILABLE, "Available in the installed app.");
 }
 
 // ---- AppCore: what Settings asks ----
@@ -960,7 +960,7 @@ async fn core_with(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_app_says_the_command_comes_after_the_switch_and_touches_nothing() {
+async fn an_app_without_the_systems_deps_says_the_installed_app_has_it_and_touches_nothing() {
     let (_root, core) = core_with(None).await;
     assert_eq!(
         core.cli_status().await,
@@ -971,9 +971,9 @@ async fn the_app_says_the_command_comes_after_the_switch_and_touches_nothing() {
             on_path: None,
         }
     );
-    let gated = "Available after the switch from the Electron app.".to_string();
-    assert_eq!(core.change_cli(true).await.0, Err(gated.clone()));
-    assert_eq!(core.change_cli(false).await.0, Err(gated));
+    let unavailable = "Available in the installed app.".to_string();
+    assert_eq!(core.change_cli(true).await.0, Err(unavailable.clone()));
+    assert_eq!(core.change_cli(false).await.0, Err(unavailable));
     core.shutdown().await.unwrap();
 }
 

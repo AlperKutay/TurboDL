@@ -176,7 +176,7 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
-    /// `$TURBODL_USER_DATA` or `<data dir>/TurboDL-rust`, and the user's Downloads folder.
+    /// `$TURBODL_USER_DATA` or `<config dir>/TurboDL` (debug builds: `TurboDL-dev`), and the user's Downloads folder.
     pub fn from_env() -> Self {
         Self {
             data_dir: paths::user_data_dir(),
@@ -257,8 +257,7 @@ pub struct StartOptions {
     /// the app's own rules for this run; by default this executable, in the tray.
     pub launch: Option<ApiLaunch>,
     /// Puts the `turbodl` command on the PATH from Settings. `None` (the default) touches nothing and answers that
-    /// the command comes later: only `main` passes the system's, in an installed app once
-    /// [`crate::cli_install::INSTALL_CLI_COMMAND`] is on.
+    /// the installed app has it: only `main` passes the system's, in an installed app.
     pub cli_install: Option<CliDeps>,
     /// How the Telegram bot reaches Telegram and keeps its token (TS `telegram`). `None` (the default, every test):
     /// the token in a plain file and an address where nothing answers ([`NO_TELEGRAM_API`]); only `main` passes
@@ -570,7 +569,7 @@ impl AppCore {
         let instance_lock = lock_data_dir(&paths.data_dir)?;
         let settings_file = SettingsFile::new(
             &paths.data_dir,
-            paths::default_settings(&paths.downloads_dir),
+            Settings::defaults(&paths.downloads_dir),
             options.save_debounce,
         );
         let settings: SharedSettings = Arc::new(Mutex::new(settings_file.load()));
@@ -1645,7 +1644,7 @@ impl AppCore {
     /// Settings' "Install command line tool" (`install`) or "Remove", then the status afterwards (TS `changeCli`).
     pub async fn change_cli(&self, install: bool) -> (Result<(), String>, CliStatus) {
         let result = match self.cli_install.clone() {
-            None => Err(cli_install::unsupported_note().to_string()),
+            None => Err(cli_install::UNAVAILABLE.to_string()),
             Some(deps) => self
                 .blocking(move || {
                     if install {

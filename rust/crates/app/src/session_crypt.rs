@@ -22,8 +22,25 @@ use aes_gcm::aead::{Aead, Generate, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use turbodl_core::instagram::session::Crypt;
 
-/// Keyring service name of the Rust preview.
-pub const KEYRING_SERVICE: &str = "TurboDL (Rust preview)";
+/// Keyring service name of the installed app (release builds).
+pub const KEYRING_SERVICE: &str = "TurboDL";
+/// Debug builds' service (D11): a dev run's sign-out never forgets the installed app's key.
+pub const DEV_KEYRING_SERVICE: &str = "TurboDL-dev";
+/// The opt-in real-store tests' service: never one of the app's entries.
+#[cfg(all(test, windows))]
+const TEST_KEYRING_SERVICE: &str = "TurboDL test";
+
+/// The keyring service of a release (`debug` false) or debug build.
+pub const fn keyring_service(debug: bool) -> &'static str {
+    if debug {
+        DEV_KEYRING_SERVICE
+    } else {
+        KEYRING_SERVICE
+    }
+}
+
+/// This build's keyring service.
+const SERVICE: &str = keyring_service(cfg!(debug_assertions));
 /// Keyring account of the session key.
 pub const SESSION_KEY_ACCOUNT: &str = "instagram-session-key";
 /// Keyring account of the Telegram bot token's key.
@@ -85,7 +102,7 @@ pub struct KeyringCrypt {
 
 impl KeyringCrypt {
     pub fn new() -> Self {
-        Self::with_entry(KEYRING_SERVICE, SESSION_KEY_ACCOUNT)
+        Self::with_entry(SERVICE, SESSION_KEY_ACCOUNT)
     }
 
     /// The Instagram session's kind of entry: every call under the process-wide keyring lock.
@@ -100,7 +117,7 @@ impl KeyringCrypt {
 
     /// The Telegram bot token's key: its own account, writes under the process-wide lock, reads without a lock.
     pub fn telegram() -> Self {
-        Self::telegram_entry(KEYRING_SERVICE, TELEGRAM_KEY_ACCOUNT)
+        Self::telegram_entry(SERVICE, TELEGRAM_KEY_ACCOUNT)
     }
 
     fn telegram_entry(service: &str, account: &str) -> Self {
@@ -214,9 +231,21 @@ mod tests {
     }
 
     #[test]
+    fn the_installed_app_debug_builds_and_the_real_store_tests_each_have_their_service() {
+        assert_eq!(keyring_service(false), "TurboDL");
+        assert_eq!(keyring_service(true), "TurboDL-dev");
+        assert_eq!(SERVICE, keyring_service(cfg!(debug_assertions)));
+        assert_eq!(KeyringCrypt::new().service, SERVICE);
+        #[cfg(windows)]
+        for service in [KEYRING_SERVICE, DEV_KEYRING_SERVICE] {
+            assert_ne!(TEST_KEYRING_SERVICE, service);
+        }
+    }
+
+    #[test]
     fn the_telegram_key_has_its_own_account_writes_under_the_process_lock_and_reads_take_none() {
         let telegram = KeyringCrypt::telegram();
-        assert_eq!(telegram.service, KEYRING_SERVICE);
+        assert_eq!(telegram.service, SERVICE);
         assert_eq!(telegram.account, TELEGRAM_KEY_ACCOUNT);
         assert_ne!(TELEGRAM_KEY_ACCOUNT, SESSION_KEY_ACCOUNT);
         // every keyring write of the process, the token key's too, one at a time
@@ -269,7 +298,7 @@ mod tests {
                 let account = format!("{SESSION_KEY_ACCOUNT}-test-{}", uuid::Uuid::new_v4());
                 assert_ne!(account, SESSION_KEY_ACCOUNT);
                 Self {
-                    crypt: KeyringCrypt::with_entry(KEYRING_SERVICE, &account),
+                    crypt: KeyringCrypt::with_entry(TEST_KEYRING_SERVICE, &account),
                     _serial: serial,
                 }
             }
@@ -279,12 +308,12 @@ mod tests {
                 let mut entry = Self::new();
                 let account = format!("{TELEGRAM_KEY_ACCOUNT}-test-{}", uuid::Uuid::new_v4());
                 assert_ne!(account, TELEGRAM_KEY_ACCOUNT);
-                entry.crypt = KeyringCrypt::telegram_entry(KEYRING_SERVICE, &account);
+                entry.crypt = KeyringCrypt::telegram_entry(TEST_KEYRING_SERVICE, &account);
                 entry
             }
 
             fn another(&self) -> KeyringCrypt {
-                KeyringCrypt::with_entry(KEYRING_SERVICE, &self.crypt.account)
+                KeyringCrypt::with_entry(TEST_KEYRING_SERVICE, &self.crypt.account)
             }
 
             fn is_gone(&self) -> bool {
@@ -348,7 +377,7 @@ mod tests {
             TokenStore::new(
                 dir.path(),
                 Arc::new(KeyringCrypt::telegram_entry(
-                    KEYRING_SERVICE,
+                    TEST_KEYRING_SERVICE,
                     &entry.crypt.account,
                 )),
             )

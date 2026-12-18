@@ -43,6 +43,7 @@ use turbodl_core::manager::Mode;
 use turbodl_core::model::{
     CaptureSource, Category, DownloadRequest, DownloadResponse, DownloadStatus,
 };
+use turbodl_core::settings::Settings;
 use turbodl_testkit::{FileSpec, TestServer};
 
 /// Records what would have been opened instead of opening Explorer/Finder.
@@ -928,6 +929,37 @@ async fn quit_flushes_state() {
     again.core.shutdown().await.unwrap();
     drop(core);
     server.close().await;
+}
+
+/// A first start (no settings.json) takes core's defaults as the Electron app does: downloads in
+/// `<Downloads>/TurboDL`, the clipboard watched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_start_takes_the_electron_apps_defaults() {
+    let root = tempfile::tempdir().unwrap();
+    let downloads = root.path().join("Downloads");
+    let core = AppCore::start(
+        AppPaths {
+            data_dir: root.path().join("user"),
+            downloads_dir: downloads.clone(),
+        },
+        StartOptions {
+            port: Some(0),
+            opener: Arc::new(NoOpener),
+            documents_dir: Some(root.path().join("Documents")),
+            extension_dir: Some(root.path().join("extension-src")),
+            ..StartOptions::default()
+        },
+    )
+    .await
+    .unwrap_or_else(|err| panic!("start: {err}"));
+    let settings = core.snapshot().settings;
+    assert_eq!(settings, Settings::defaults(&downloads));
+    assert_eq!(
+        settings.base_dir,
+        downloads.join("TurboDL").to_string_lossy()
+    );
+    assert!(settings.watch_clipboard);
+    core.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

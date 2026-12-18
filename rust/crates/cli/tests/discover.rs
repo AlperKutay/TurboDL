@@ -1,7 +1,7 @@
 //! Finding and starting the app (port of `apps/desktop/test/cli/discover.test.ts`).
 //!
 //! Not ported here: the `userDataDir` cases (the command takes core's `user_data_dir`, the app's own rule, tested in
-//! `core/tests/api_file.rs`; the preview's folder is `TurboDL-rust`, D3) and "spawnDetached" (the binary starts the
+//! `core/tests/api_file.rs`) and "spawnDetached" (the binary starts the
 //! app with core's `SystemSpawner` and `launch_env`, tested in core and the app). Beyond the TS: the launch's
 //! program gone ("TurboDL is not installed any more.", map D4) and the hand-read of `api.json`.
 

@@ -1,5 +1,4 @@
-//! The tray icon (`tray.ts`): tooltip `TurboDL (Rust preview)` (so it can be told apart from the
-//! Electron app's `TurboDL` while both run), a menu with Show TurboDL, Pause all and Quit, and
+//! The tray icon (`tray.ts`): tooltip `TurboDL`, a menu with Show TurboDL, Pause all and Quit, and
 //! on Windows and Linux a left click shows the window (on macOS a click opens the menu, as
 //! Electron's does). Its handlers run on whatever thread the platform calls them on and only send
 //! a [`WindowCommand`] to the main window, which runs it in its next pass.
@@ -16,10 +15,10 @@ pub use tray_icon::{MouseButton, MouseButtonState};
 
 use super::{WindowCommand, WindowRemote};
 
-/// The tray icon's tooltip: the preview's name (`autostart::NAME`), not `tray.ts`'s `TurboDL`.
+/// The tray icon's tooltip (`tray.ts`, `autostart::NAME`).
 pub const TOOLTIP: &str = crate::autostart::NAME;
-/// The tray icon's id: the preview's own, never the Electron app's.
-pub const ID: &str = "TurboDL.RustPreview";
+/// The tray icon's id: the app's.
+pub const ID: &str = "com.turbodl.app";
 
 /// `apps/desktop/resources/icons/trayTemplate@2x.png`: a template image for the menu bar, at the
 /// size a Retina menu bar draws (`tray.ts` takes `trayTemplate.png` and Electron picks the `@2x`).

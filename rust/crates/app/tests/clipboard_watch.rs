@@ -343,7 +343,7 @@ async fn notifications_follow_the_notify_on_complete_setting() {
     server.close().await;
 }
 
-/// The preview's toast identity is registered under a key of the test's own, never the real one.
+/// The toast identity is registered under a key of the test's own, never the real one.
 #[cfg(windows)]
 #[test]
 fn registers_the_notification_identity_under_the_given_key() {
@@ -360,8 +360,42 @@ fn registers_the_notification_identity_under_the_given_key() {
         .unwrap();
     hkcu.delete_subkey_all(&key).unwrap();
     assert_eq!(name, turbodl_app::notify::APP_NAME);
-    assert_eq!(turbodl_app::notify::APP_ID, "TurboDL.RustPreview");
-    assert!(turbodl_app::notify::APP_ID_KEY.ends_with(turbodl_app::notify::APP_ID));
+    assert_eq!(turbodl_app::notify::APP_NAME, "TurboDL");
+}
+
+/// TS `notificationIdentity`: the installed app's AppUserModelId (the installer's Start Menu shortcut carries it),
+/// debug builds their own, and test runs (`TURBODL_USER_DATA`) theirs with no notifications at all.
+#[test]
+fn the_notification_identity_is_the_apps_and_dev_and_test_runs_have_their_own() {
+    use turbodl_app::notify::{APP_ID, NotificationIdentity, app_id_key, notification_identity};
+    assert_eq!(APP_ID, "com.turbodl.app");
+    assert_eq!(
+        notification_identity(false, false),
+        NotificationIdentity {
+            app_user_model_id: "com.turbodl.app",
+            enabled: true
+        }
+    );
+    assert_eq!(
+        notification_identity(true, false),
+        NotificationIdentity {
+            app_user_model_id: "com.turbodl.app.dev",
+            enabled: true
+        }
+    );
+    for debug in [false, true] {
+        assert_eq!(
+            notification_identity(debug, true),
+            NotificationIdentity {
+                app_user_model_id: "com.turbodl.app.test",
+                enabled: false
+            }
+        );
+    }
+    assert_eq!(
+        app_id_key("com.turbodl.app.dev"),
+        r"Software\Classes\AppUserModelId\com.turbodl.app.dev"
+    );
 }
 
 /// Every toast asks for the identity; the registry is written once per process.

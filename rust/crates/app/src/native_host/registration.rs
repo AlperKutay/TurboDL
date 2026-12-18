@@ -12,8 +12,8 @@
 //! is read). So there is no launcher, no `--launch-arg`, and no AppImage `--no-sandbox` flag
 //! (that one only kept Electron's AppRun from adding its own in front of the Node script).
 //!
-//! Where it writes is injected ([`RegisterOptions`]): `main` registers nothing until cutover, and
-//! the tests write to temp folders and a temp registry key.
+//! Where it writes is injected ([`RegisterOptions`]): only `main` passes the real places (an installed
+//! app), and the tests write to temp folders and a temp registry key.
 
 use std::ffi::OsStr;
 use std::io;

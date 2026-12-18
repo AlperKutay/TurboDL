@@ -16,8 +16,8 @@ fn main() {
     let mut resource = winresource::WindowsResource::new();
     resource
         .set_icon("assets/turbodl.ico")
-        .set("ProductName", "TurboDL (Rust preview)")
-        .set("FileDescription", "TurboDL (Rust preview)")
+        .set("ProductName", "TurboDL")
+        .set("FileDescription", "TurboDL")
         // FileVersion and ProductVersion come from CARGO_PKG_VERSION; no CompanyName
         .set("InternalName", "turbodl-app")
         .set("OriginalFilename", "turbodl-app.exe");

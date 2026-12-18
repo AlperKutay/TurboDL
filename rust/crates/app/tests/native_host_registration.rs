@@ -83,7 +83,7 @@ fn the_browsers_are_the_ts_list() {
 
 #[test]
 fn reg_add_args_are_the_ts_ones() {
-    let manifest = r"C:\u\TurboDL-rust\native-host\com.turbodl.host.json";
+    let manifest = r"C:\u\TurboDL\native-host\com.turbodl.host.json";
     assert_eq!(
         reg_add_args(&host_key("Software", r"Google\Chrome"), manifest),
         [

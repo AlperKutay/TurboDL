@@ -530,11 +530,9 @@ mod tests {
         );
         assert_eq!(
             data_dirs(
-                "/A/Google Chrome --user-data-dir=/Users/a/Library/Application Support/TurboDL-rust/browser-profiles/turbodl-browser-x --no-first-run"
+                "/A/Google Chrome --user-data-dir=/Users/a/Library/Application Support/TurboDL/browser-profiles/turbodl-browser-x --no-first-run"
             ),
-            [
-                "/Users/a/Library/Application Support/TurboDL-rust/browser-profiles/turbodl-browser-x"
-            ]
+            ["/Users/a/Library/Application Support/TurboDL/browser-profiles/turbodl-browser-x"]
         );
         assert_eq!(
             data_dirs(

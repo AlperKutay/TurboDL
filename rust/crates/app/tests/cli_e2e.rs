@@ -310,8 +310,8 @@ async fn gets_a_file_and_prints_its_path() {
     let printed = lines(&r.stdout);
     assert_eq!(printed.len(), 1, "{r:?}");
     assert_eq!(std::fs::read(printed[0]).unwrap(), data);
-    // no `bin` folder. This shows only that a test run never copies the command: `TURBODL_USER_DATA` makes this a
-    // test run, so it holds whatever `INSTALL_CLI_COMMAND` says. The gate itself is pinned in `tests/cli_install.rs`.
+    // no `bin` folder: `TURBODL_USER_DATA` makes this a test run, which never copies the command (only an installed
+    // app does)
     assert!(!profile.data().join("bin").exists());
 }
 

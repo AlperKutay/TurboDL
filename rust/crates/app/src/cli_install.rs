@@ -9,9 +9,8 @@
 //!   `WM_SETTINGCHANGE`); macOS links `/usr/local/bin/turbodl` behind the administrator prompt; Linux links
 //!   `~/.local/bin/turbodl`. Everything outside this process goes through [`CliSystem`], so tests use a fake.
 //!
-//! Until cutover (map D3) [`INSTALL_CLI_COMMAND`] is false: the preview never copies the command or touches the
-//! PATH, and Settings says the command comes after the switch from the Electron app ([`unsupported_note`]). The
-//! command ships in the preview's archive and runs from its folder.
+//! [`write_cli_command`] and the system's deps ([`SystemCli::deps`]) are used only by an installed app (`main`: a
+//! release build, not a test run); anything else says the command comes with the installed app ([`UNAVAILABLE`]).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,10 +20,6 @@ use std::time::{Duration, Instant};
 
 use turbodl_core::launch::Platform;
 
-/// Off until cutover: a `turbodl` on the PATH would shadow the Electron app's command (and PyPI's unrelated
-/// `turbodl`). `main` copies the command and Settings installs it only when this is on.
-pub const INSTALL_CLI_COMMAND: bool = false; // until cutover
-
 /// The command's file name, in the app's folder and in `<data dir>/bin`.
 pub const COMMAND_FILE: &str = if cfg!(windows) {
     "turbodl.exe"
@@ -33,8 +28,8 @@ pub const COMMAND_FILE: &str = if cfg!(windows) {
 };
 
 const LINK: &str = "/usr/local/bin/turbodl";
-const UNAVAILABLE: &str = "Available in the installed app.";
-const GATED: &str = "Available after the switch from the Electron app.";
+/// What Settings says when the command can't be installed from this app (debug builds and test runs).
+pub const UNAVAILABLE: &str = "Available in the installed app.";
 const UNREADABLE: &str = "Couldn't read your PATH; nothing was changed.";
 const NOT_OURS: &str = "~/.local/bin/turbodl belongs to another program.";
 const TIMED_OUT: &str = "Timed out.";
@@ -43,16 +38,6 @@ const TIMED_OUT: &str = "Timed out.";
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// osascript waits for a person typing a password.
 pub const ADMIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-
-/// What Settings says when the command can't be installed from this app: after the switch while
-/// [`INSTALL_CLI_COMMAND`] is off, else "Available in the installed app." (debug builds and test runs).
-pub fn unsupported_note() -> &'static str {
-    if INSTALL_CLI_COMMAND {
-        UNAVAILABLE
-    } else {
-        GATED
-    }
-}
 
 /// Where [`write_cli_command`] put the command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -527,18 +512,17 @@ pub fn run(file: &Path, args: &[&str], timeout: Duration) -> Result<String, CliE
 }
 
 /// The real registry, `WM_SETTINGCHANGE`, osascript and file system (TS `realCliDeps`). Only [`SystemCli::deps`]
-/// makes one, and its deps say "not supported" while [`INSTALL_CLI_COMMAND`] is off: nothing reaches the system
-/// before cutover, whoever builds them.
+/// makes one, and only `main` calls it, for an installed app.
 pub struct SystemCli(());
 
 impl SystemCli {
     /// The deps for this machine: the data folder, `$HOME`, `$PATH`; supported when `supported` says so (an
-    /// installed app) and [`INSTALL_CLI_COMMAND`] is on.
+    /// installed app).
     pub fn deps(user_data_dir: &Path, supported: bool) -> CliDeps {
         CliDeps {
             platform: Platform::current(),
             user_data_dir: user_data_dir.to_string_lossy().into_owned(),
-            supported: supported && INSTALL_CLI_COMMAND,
+            supported,
             home_dir: dirs::home_dir()
                 .map(|home| home.to_string_lossy().into_owned())
                 .unwrap_or_default(),
