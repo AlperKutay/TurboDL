@@ -98,7 +98,8 @@ Check (-not (Test-Path (Join-Path $data "bin\turbodl.cfg"))) "Electron's command
 $command = Join-Path $data "bin\turbodl.exe"
 Check ((Test-Path $command) -and ((Get-FileHash $command).Hash -eq (Get-FileHash (Join-Path $app "turbodl.exe")).Hash)) "bin\turbodl.exe is the new command"
 Check (Test-Path (Join-Path $data "electron-backup")) "electron-backup holds Electron's stores"
-$missing = @($electronFiles | Where-Object { $_ -notin @("instagram-session.bin", "telegram-token.bin") -and -not (Test-Path (Join-Path $data $_)) })
+# not kept: the sealed files (moved aside by the takeover) and Chromium's lockfile (it goes with the Electron process)
+$missing = @($electronFiles | Where-Object { $_ -notin @("instagram-session.bin", "telegram-token.bin", "lockfile") -and -not (Test-Path (Join-Path $data $_)) })
 Check ($missing.Count -eq 0) "the data folder kept Electron's files (missing: $($missing -join ', '))"
 & (Join-Path $app "turbodl.exe") --version
 Get-Content (Join-Path $data "crash.log") -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  crash.log: $_" }
