@@ -16,7 +16,9 @@
 
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use futures_util::FutureExt;
@@ -97,6 +99,42 @@ pub trait OutboxEnv: Send + Sync {
 pub struct SendOpts {
     pub keyboard: Option<Keyboard>,
     pub reply_to: Option<i64>,
+}
+
+/// A queued message's end: its id once sent, None when it was dropped or failed. Dropping it leaves the message queued.
+pub struct Sending(oneshot::Receiver<Option<i64>>);
+
+impl Sending {
+    /// One that was never queued: None at once.
+    pub fn none() -> Self {
+        Self(oneshot::channel().1)
+    }
+}
+
+impl Future for Sending {
+    type Output = Option<i64>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx).map(|id| id.ok().flatten())
+    }
+}
+
+/// A queued edit's end (it went out, was skipped or dropped). Dropping it leaves the edit queued.
+pub struct Editing(oneshot::Receiver<()>);
+
+impl Editing {
+    /// One that was never queued: done at once.
+    pub fn none() -> Self {
+        Self(oneshot::channel().1)
+    }
+}
+
+impl Future for Editing {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        Pin::new(&mut self.0).poll(cx).map(|_| ())
+    }
 }
 
 /// How many messages' edit state is remembered now.
@@ -258,12 +296,7 @@ impl Outbox {
     }
 
     /// Queues a message; its id once sent, None when it was dropped or failed (or the outbox is closed).
-    pub fn send(
-        &self,
-        chat_id: i64,
-        text: impl Into<String>,
-        opts: SendOpts,
-    ) -> impl Future<Output = Option<i64>> + Send + 'static {
+    pub fn send(&self, chat_id: i64, text: impl Into<String>, opts: SendOpts) -> Sending {
         let (settle, settled) = oneshot::channel();
         {
             let mut st = self.shared.lock();
@@ -277,7 +310,7 @@ impl Outbox {
                 self.shared.kick(&mut st);
             }
         }
-        async move { settled.await.ok().flatten() }
+        Sending(settled)
     }
 
     /// Queues an edit of a message (folded into its waiting edit, if any); None as the keyboard takes the buttons
@@ -289,7 +322,7 @@ impl Outbox {
         text: impl Into<String>,
         keyboard: Option<Keyboard>,
         is_final: bool,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> Editing {
         let key = (chat_id, message_id);
         let (settle, settled) = oneshot::channel();
         {
@@ -324,9 +357,7 @@ impl Outbox {
                 self.shared.kick(&mut st);
             }
         }
-        async move {
-            let _ = settled.await;
-        }
+        Editing(settled)
     }
 
     /// Drops what is queued (a send gives None) and the call in hand; later calls end at once.

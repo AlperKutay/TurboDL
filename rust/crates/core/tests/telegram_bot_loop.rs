@@ -158,7 +158,7 @@ impl BotApp for NoApp {
     async fn info(&self) -> ApiInfo {
         unreachable!("not used in the loop tests")
     }
-    fn create_job(&self, _request: JobRequest) -> Job {
+    fn create_job(&self, _request: JobRequest) -> Result<Job, String> {
         unreachable!("not used in the loop tests")
     }
     fn job(&self, _id: &str) -> Option<Job> {
@@ -286,10 +286,10 @@ impl Rig {
             api: Arc::new(api),
             app: Arc::new(NoApp),
             host: self.host.clone(),
-            owner: Box::new(EchoOwner {
+            owner: Some(Box::new(EchoOwner {
                 handled: self.handled.clone(),
                 probe: self.host.probe.clone(),
-            }),
+            })),
             store,
             clock: self.clock.clone(),
         })

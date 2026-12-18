@@ -10,6 +10,8 @@
 //! - `/start <code>` with the live pairing code binds the chat that sent it; otherwise only the bound chat's updates
 //!   pass ([`owner_update`]) and go to the [`OwnerHandler`]. Everything else gets no reply at all.
 //! - The bot sends and edits only in the bound chat ([`BotLink`]); the pairing reply is the one exception.
+//! - The jobs it started are followed ([`super::bot_jobs`]): their listeners, called on the app's threads, only
+//!   forward each event to the bot's events task, which runs beside the loop until the bot stops.
 //! - Errors: a rejected token ends the loop (`tokenRejected`); a conflict retries every 30 s; a 429 waits
 //!   `retry_after`; anything else is `offline`, backing off from 5 s, doubling up to a minute.
 //! - [`TelegramBot::stop`] ends the poll and every wait at once, drops what the outbox still holds, waits for the
@@ -23,7 +25,6 @@
 //! The token is scrubbed from every log line and status the bot gives.
 
 use std::error::Error as StdError;
-use std::future::{Future, ready};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -31,21 +32,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures_util::FutureExt;
-use futures_util::future::{BoxFuture, Either};
+use futures_util::future::BoxFuture;
 use serde_json::Value;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::bot_api::{BotApi, BotCommand, CallError, TelegramError, TelegramErrorKind};
+use super::bot_jobs::JobFollower;
+use super::bot_owner::BotOwner;
 use super::gate::{OwnerUpdate, owner_update, pairing_start};
-use super::outbox::{Outbox, OutboxEnv, SendOpts};
-use super::state::{BotStateFile, EMPTY_STATE};
+use super::outbox::{Editing, Outbox, OutboxEnv, SendOpts, Sending};
+use super::state::{BotStateFile, EMPTY_STATE, ListMessage, OpenJob};
 use super::texts::{HELP, PAIRED};
 use super::types::{Keyboard, TelegramPairing, TelegramState, Update};
 use crate::api::{ApiInfo, ParsedListRequest};
 use crate::instagram::options::ProfileSaveOptions;
 use crate::instagram::profile_list::{ListWait, ProfileListView};
 use crate::jobs::job_record::{JobListener, Unsubscribe};
-use crate::jobs::model::{Job, JobRequest};
+use crate::jobs::model::{Job, JobEvent, JobRequest};
 use crate::jobs::registry::panic_text;
 use crate::store::JsonStore;
 
@@ -68,7 +72,8 @@ const COMMANDS: [(&str, &str); 4] = [
 #[async_trait]
 pub trait BotApp: Send + Sync {
     async fn info(&self) -> ApiInfo;
-    fn create_job(&self, request: JobRequest) -> Job;
+    /// The job as it was created, or why the app couldn't start it.
+    fn create_job(&self, request: JobRequest) -> Result<Job, String>;
     fn job(&self, id: &str) -> Option<Job>;
     /// The job right after the cancel; None: no such job.
     fn cancel_job(&self, id: &str) -> Option<Job>;
@@ -157,7 +162,8 @@ pub struct BotOptions {
     pub api: Arc<BotApi>,
     pub app: Arc<dyn BotApp>,
     pub host: Arc<dyn BotHost>,
-    pub owner: Box<dyn OwnerHandler>,
+    /// What the bound chat's updates go to; None: the bot's own ([`BotOwner`]).
+    pub owner: Option<Box<dyn OwnerHandler>>,
     /// `<userData>/telegram-state.json`, shared by every bot in turn.
     pub store: Arc<JsonStore<BotStateFile>>,
     pub clock: Arc<dyn BotClock>,
@@ -169,9 +175,14 @@ struct Status {
     backoff_ms: u64,
 }
 
-struct Inner {
+/// What reaches the bot's events task from the app's threads.
+enum BotEvent {
+    Job(JobEvent),
+}
+
+pub(super) struct Inner {
     api: Arc<BotApi>,
-    app: Arc<dyn BotApp>,
+    pub(super) app: Arc<dyn BotApp>,
     host: Arc<dyn BotHost>,
     store: Arc<JsonStore<BotStateFile>>,
     clock: Arc<dyn BotClock>,
@@ -186,6 +197,10 @@ struct Inner {
     resumed: AtomicBool,
     state: Mutex<BotStateFile>,
     status: Mutex<Status>,
+    pub(super) jobs: JobFollower,
+    events: mpsc::UnboundedSender<BotEvent>,
+    /// Taken by the events task when the bot starts.
+    events_rx: Mutex<Option<mpsc::UnboundedReceiver<BotEvent>>>,
 }
 
 /// One bot on one token.
@@ -238,6 +253,10 @@ impl TelegramBot {
             }),
         );
         let state = o.store.load(|| EMPTY_STATE);
+        let owner = o
+            .owner
+            .unwrap_or_else(|| Box::new(BotOwner::new(o.clock.clone())));
+        let (events, events_rx) = mpsc::unbounded_channel();
         Self {
             inner: Arc::new(Inner {
                 api: o.api,
@@ -257,8 +276,11 @@ impl TelegramBot {
                     bot_name: None,
                     backoff_ms: BACKOFF_START_MS,
                 }),
+                jobs: JobFollower::default(),
+                events,
+                events_rx: Mutex::new(Some(events_rx)),
             }),
-            owner: Mutex::new(Some(o.owner)),
+            owner: Mutex::new(Some(owner)),
         }
     }
 
@@ -272,6 +294,9 @@ impl TelegramBot {
         let Some(owner) = lock(&self.owner).take() else {
             return;
         };
+        if let Some(events) = lock(&inner.events_rx).take() {
+            tokio::spawn(Arc::clone(inner).run_events(events));
+        }
         let inner = Arc::clone(inner);
         tokio::spawn(async move {
             // fired however the loop ends, even if the task never runs
@@ -289,6 +314,7 @@ impl TelegramBot {
     pub async fn stop(&self) {
         let inner = &self.inner;
         if !inner.stopped.swap(true, Ordering::SeqCst) {
+            inner.jobs.stop();
             inner.outbox.close();
             inner.cancel.cancel();
             // on disk already, should the caller stop waiting for the loop
@@ -306,6 +332,7 @@ impl Drop for TelegramBot {
     fn drop(&mut self) {
         let inner = &self.inner;
         if inner.started.load(Ordering::SeqCst) && !inner.stopped.swap(true, Ordering::SeqCst) {
+            inner.jobs.stop();
             inner.outbox.close();
             inner.cancel.cancel();
             inner.persist_now();
@@ -324,8 +351,115 @@ fn update_id(raw: &Value) -> Option<i64> {
 }
 
 impl Inner {
-    fn is_stopped(&self) -> bool {
+    pub(super) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Queues a message to the bound chat; another chat gets nothing (None).
+    pub(super) fn send(&self, chat_id: i64, text: impl Into<String>, opts: SendOpts) -> Sending {
+        if self.bound(chat_id) {
+            self.outbox.send(chat_id, text, opts)
+        } else {
+            Sending::none()
+        }
+    }
+
+    /// Queues an edit of a message in the bound chat; one in another chat is dropped.
+    pub(super) fn edit(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: impl Into<String>,
+        keyboard: Option<Keyboard>,
+        is_final: bool,
+    ) -> Editing {
+        if self.bound(chat_id) {
+            self.outbox
+                .edit(chat_id, message_id, text, keyboard, is_final)
+        } else {
+            Editing::none()
+        }
+    }
+
+    /// A job listener for the app: it only hands each event to the bot's events task.
+    pub(super) fn listener(&self) -> JobListener {
+        let events = self.events.clone();
+        Arc::new(move |event: &JobEvent| {
+            let _ = events.send(BotEvent::Job(event.clone()));
+        })
+    }
+
+    /// The events from the app, one at a time, until the bot stops.
+    async fn run_events(self: Arc<Self>, mut events: mpsc::UnboundedReceiver<BotEvent>) {
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return,
+                event = events.recv() => match event {
+                    Some(event) => event,
+                    None => return,
+                },
+            };
+            let handled = catch_unwind(AssertUnwindSafe(|| match event {
+                BotEvent::Job(event) => self.jobs.hear(&self, &event),
+            }));
+            if let Err(panic) = handled {
+                self.log(&format!("following a job failed: {}", panic_text(&*panic)));
+            }
+        }
+    }
+
+    /// A job has its message: it goes into the state file.
+    pub(super) fn job_opened(&self, job: OpenJob) {
+        self.state().jobs.push(job);
+        self.save_state();
+    }
+
+    /// The job ended and its last words are going out: on disk at once, so a restart doesn't call it unfinished.
+    pub(super) fn job_ended(&self, job_id: &str) {
+        let marked = self.mark_job(job_id, |job| {
+            job.ended = true;
+            true
+        });
+        if marked {
+            self.save_state();
+            self.persist_now();
+        }
+    }
+
+    /// The job got under way (once): on disk at once, so a restart right after doesn't tell the owner to send a
+    /// resumed download again.
+    pub(super) fn job_started(&self, job_id: &str) {
+        let marked = self.mark_job(job_id, |job| !std::mem::replace(&mut job.started, true));
+        if marked {
+            self.save_state();
+            self.persist_now();
+        }
+    }
+
+    /// The job's summary went out: it leaves the state file.
+    pub(super) fn job_closed(&self, job_id: &str) {
+        self.state().jobs.retain(|job| job.job_id != job_id);
+        self.save_state();
+    }
+
+    /// Changes the job's entry in the state; whether `f` changed it.
+    fn mark_job(&self, job_id: &str, f: impl FnOnce(&mut OpenJob) -> bool) -> bool {
+        self.state()
+            .jobs
+            .iter_mut()
+            .find(|job| job.job_id == job_id)
+            .is_some_and(f)
+    }
+
+    /// The list message the bot follows from now on.
+    pub(super) fn list_opened(&self, chat_id: i64, message_id: i64, active: bool) {
+        self.state().list = Some(ListMessage {
+            chat_id,
+            message_id,
+            active,
+        });
+        self.save_state();
     }
 
     fn state(&self) -> MutexGuard<'_, BotStateFile> {
@@ -336,7 +470,7 @@ impl Inner {
         lock(&self.status)
     }
 
-    fn log(&self, text: &str) {
+    pub(super) fn log(&self, text: &str) {
         let text = self.api.scrub(text);
         // a broken logger must not stop the bot
         let _ = catch_unwind(AssertUnwindSafe(|| self.host.log(&text)));
@@ -606,7 +740,7 @@ impl Inner {
 }
 
 /// What the owner handling may do through the bot: send and edit in the bound chat (anything for another chat is
-/// dropped), and see whether the bot has stopped.
+/// dropped), follow the jobs it starts, follow the list message, and see whether the bot has stopped.
 #[derive(Clone)]
 pub struct BotLink {
     inner: Arc<Inner>,
@@ -614,17 +748,8 @@ pub struct BotLink {
 
 impl BotLink {
     /// Queues a message to the bound chat; its id once sent. Another chat gets nothing (None).
-    pub fn send(
-        &self,
-        chat_id: i64,
-        text: impl Into<String>,
-        opts: SendOpts,
-    ) -> impl Future<Output = Option<i64>> + Send + 'static {
-        if self.inner.bound(chat_id) {
-            Either::Left(self.inner.outbox.send(chat_id, text, opts))
-        } else {
-            Either::Right(ready(None))
-        }
+    pub fn send(&self, chat_id: i64, text: impl Into<String>, opts: SendOpts) -> Sending {
+        self.inner.send(chat_id, text, opts)
     }
 
     /// Queues an edit of a message in the bound chat; one in another chat is dropped.
@@ -635,16 +760,9 @@ impl BotLink {
         text: impl Into<String>,
         keyboard: Option<Keyboard>,
         is_final: bool,
-    ) -> impl Future<Output = ()> + Send + 'static {
-        if self.inner.bound(chat_id) {
-            Either::Left(
-                self.inner
-                    .outbox
-                    .edit(chat_id, message_id, text, keyboard, is_final),
-            )
-        } else {
-            Either::Right(ready(()))
-        }
+    ) -> Editing {
+        self.inner
+            .edit(chat_id, message_id, text, keyboard, is_final)
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -666,11 +784,34 @@ impl BotLink {
         self.inner.log(text);
     }
 
+    /// The text without the token.
+    pub fn scrub(&self, text: &str) -> String {
+        self.inner.api.scrub(text)
+    }
+
     pub fn api(&self) -> &BotApi {
         &self.inner.api
     }
 
     pub fn app(&self) -> &dyn BotApp {
         self.inner.app.as_ref()
+    }
+
+    /// Follows a job the bot just started: its progress message (`message_id`, a prompt's, is taken over; else one is
+    /// sent), then its final words and a summary reply.
+    pub fn follow_job(&self, chat_id: i64, job: Job, label: String, message_id: Option<i64>) {
+        self.inner
+            .jobs
+            .follow(&self.inner, chat_id, job, label, message_id, false);
+    }
+
+    /// The bot's jobs that haven't ended, newest first, with their labels.
+    pub fn running_jobs(&self) -> Vec<(String, Job)> {
+        self.inner.jobs.running()
+    }
+
+    /// The list message the bot follows from now on; `active`: the list goes on by itself.
+    pub fn list_opened(&self, chat_id: i64, message_id: i64, active: bool) {
+        self.inner.list_opened(chat_id, message_id, active);
     }
 }
