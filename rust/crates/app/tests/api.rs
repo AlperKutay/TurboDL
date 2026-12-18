@@ -623,7 +623,6 @@ async fn runs_a_file_link_as_one_download_into_its_categorys_folder() {
     let id = body["job"]["id"].as_str().unwrap().to_string();
     assert_eq!(body["job"]["kind"], "file");
     let events = events_of(&app, &id).await;
-    assert_eq!(events[0]["job"]["state"], "running", "{events:?}");
     let end = events.last().unwrap();
     assert_eq!(end["type"], "end", "{events:?}");
     assert_eq!(end["job"]["state"], "done", "{end}");

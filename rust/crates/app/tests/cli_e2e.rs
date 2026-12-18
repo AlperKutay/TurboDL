@@ -299,7 +299,7 @@ async fn gets_a_file_and_prints_its_path() {
     let printed = lines(&r.stdout);
     assert_eq!(printed.len(), 1, "{r:?}");
     assert_eq!(std::fs::read(printed[0]).unwrap(), data);
-    // nothing is copied for the PATH before cutover (`INSTALL_CLI_COMMAND`)
+    // a test run (`TURBODL_USER_DATA`) never copies the command for the PATH
     assert!(!profile.data().join("bin").exists());
 }
 
@@ -514,21 +514,41 @@ async fn ends_a_followed_job_with_6_when_another_command_cancels_it() {
 }
 
 /// Stops the app a command started, by its `turbodl.pid`: only a live process that isn't `first` and whose API
-/// answers with this folder's token (a killed copy leaves its pid file behind).
+/// answers with this folder's token (a killed copy leaves its pid file behind). Dropped without [`Started::stop`]
+/// (a test that failed first), it still kills a live process the folder's pid file names that isn't `first`.
 struct Started<'a> {
     profile: &'a Profile,
     first: u32,
+    stopped: std::cell::Cell<bool>,
+}
+
+fn kill_tree(pid: u32) {
+    let mut kill = if cfg!(windows) {
+        let mut kill = Command::new("taskkill");
+        kill.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        kill
+    } else {
+        let mut kill = Command::new("kill");
+        kill.args(["-KILL", &pid.to_string()]);
+        kill
+    };
+    let _ = kill.stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 impl Started<'_> {
+    /// The live process the folder's pid file names, unless it is the first app.
+    fn live_pid(&self) -> Option<u32> {
+        std::fs::read_to_string(self.profile.data().join("turbodl.pid"))
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .filter(|pid| *pid != self.first && process_alive(*pid))
+    }
+
     /// The pid of the app the command started, once it is up.
     async fn pid(&self) -> Option<u32> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let pid = std::fs::read_to_string(self.profile.data().join("turbodl.pid"))
-                .ok()
-                .and_then(|text| text.trim().parse::<u32>().ok())
-                .filter(|pid| *pid != self.first && process_alive(*pid));
+            let pid = self.live_pid();
             if pid.is_some() || Instant::now() >= deadline {
                 return pid;
             }
@@ -562,20 +582,23 @@ impl Started<'_> {
             .await
             .expect("the app the command started names itself in turbodl.pid");
         assert!(self.answers().await, "pid {pid} is not the folder's app");
-        let mut kill = if cfg!(windows) {
-            let mut kill = Command::new("taskkill");
-            kill.args(["/PID", &pid.to_string(), "/T", "/F"]);
-            kill
-        } else {
-            let mut kill = Command::new("kill");
-            kill.args(["-KILL", &pid.to_string()]);
-            kill
-        };
-        let _ = kill.stdout(Stdio::null()).stderr(Stdio::null()).status();
+        kill_tree(pid);
+        self.stopped.set(true);
         assert!(
             wait_until_gone(&[pid], Duration::from_secs(10)),
             "pid {pid} still runs"
         );
+    }
+}
+
+impl Drop for Started<'_> {
+    fn drop(&mut self) {
+        if !self.stopped.get()
+            && let Some(pid) = self.live_pid()
+        {
+            kill_tree(pid);
+            wait_until_gone(&[pid], Duration::from_secs(10));
+        }
     }
 }
 
@@ -591,6 +614,7 @@ async fn starts_turbodl_when_it_is_closed() {
     let started = Started {
         profile: &profile,
         first,
+        stopped: Default::default(),
     };
     let r = turbodl(&profile, &server, &["get", &server.url("/files/boot.bin")]).await;
     let port = profile.api_port();
