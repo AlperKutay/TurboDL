@@ -19,4 +19,5 @@ pub mod model;
 pub mod scheduler;
 pub mod settings;
 pub mod store;
+pub mod telegram;
 pub mod user_data;

@@ -1,0 +1,10 @@
+//! The Telegram bot (TS `apps/desktop/src/main/telegram`): one private chat controls TurboDL over Telegram's long
+//! polling. This part is the bot's pure model: the wire types the app shows, the Bot API objects it reads, what a
+//! message means, who may talk to it, the prompts, every text, and the state file it keeps between runs.
+
+pub mod gate;
+pub mod intent;
+pub mod prompts;
+pub mod state;
+pub mod texts;
+pub mod types;

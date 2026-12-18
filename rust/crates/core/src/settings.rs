@@ -192,8 +192,8 @@ fn valid_wait(value: Option<&Value>) -> Option<ListWait> {
     })
 }
 
-/// A positive safe integer.
-fn valid_chat_id(value: Option<&Value>) -> Option<u64> {
+/// A positive safe integer (the Telegram bot's `chat_id_problem` asks the same).
+pub(crate) fn valid_chat_id(value: Option<&Value>) -> Option<u64> {
     let n = whole_number(value)?;
     (n > 0.0 && n <= MAX_SAFE_INTEGER as f64).then_some(n as u64)
 }
