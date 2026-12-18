@@ -602,7 +602,15 @@ async fn writes_port_null_with_the_banners_text_on_a_taken_port_and_the_port_onc
 #[tokio::test(flavor = "multi_thread")]
 async fn runs_a_file_link_as_one_download_into_its_categorys_folder() {
     let server = TestServer::start().await;
-    server.set_file("/files/a.zip", FileSpec::new(vec![7u8; 5000]));
+    // slow enough that the stream below opens while the job runs: a job that already ended streams only `job` and
+    // `end` (TS `streamEvents`), never its `file` event
+    server.set_file(
+        "/files/a.zip",
+        FileSpec {
+            delay: Some(Duration::from_millis(500)),
+            ..FileSpec::new(vec![7u8; 5000])
+        },
+    );
     let app = start().await;
     let (status, body) = app
         .call(
@@ -615,6 +623,7 @@ async fn runs_a_file_link_as_one_download_into_its_categorys_folder() {
     let id = body["job"]["id"].as_str().unwrap().to_string();
     assert_eq!(body["job"]["kind"], "file");
     let events = events_of(&app, &id).await;
+    assert_eq!(events[0]["job"]["state"], "running", "{events:?}");
     let end = events.last().unwrap();
     assert_eq!(end["type"], "end", "{events:?}");
     assert_eq!(end["job"]["state"], "done", "{end}");
