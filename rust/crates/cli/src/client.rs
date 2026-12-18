@@ -93,7 +93,7 @@ fn component(id: &str) -> String {
 /// were unreachable).
 fn http_client(timeout: Option<Duration>) -> Option<reqwest::Client> {
     // Node's `http.request` follows no redirect: a 3xx is the answer
-    turbodl_core::net::build_client(|| {
+    turbodl_core::net::build_local_client(|| {
         let builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none());

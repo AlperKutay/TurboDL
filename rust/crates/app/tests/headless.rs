@@ -412,7 +412,7 @@ async fn busy_port_reports_bridge_error() {
 
 /// A system without a CA store (a bare Linux without `ca-certificates`; here an empty `SSL_CERT_FILE` and
 /// `SSL_CERT_DIR`, which take the system's place): the app starts on TurboDL's own roots and says so, and the
-/// command still reaches it.
+/// command still reaches it, quietly.
 #[cfg(target_os = "linux")]
 #[test]
 fn starts_and_answers_the_command_without_a_ca_store() {
@@ -453,6 +453,12 @@ fn starts_and_answers_the_command_without_a_ca_store() {
     );
     // no jobs: one JSON line per job, so none
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "");
+    // it speaks plain HTTP to the app: no note about HTTPS roots on every command
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains(turbodl_core::net::NO_SYSTEM_CERTIFICATES),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
