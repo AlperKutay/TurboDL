@@ -22,7 +22,7 @@ use turbodl_app::cli_install::{
     COMMAND_FILE, CliDeps, CliError, CliSystem, RegKind, UserPath, cli_status, write_cli_command,
 };
 use turbodl_app::core::{AppCore, AppPaths, NoOpener, StartError, StartOptions};
-use turbodl_app::migrate::electron::{electron_run_values, run_value_exe};
+use turbodl_app::migrate::electron::run_value_exe;
 use turbodl_app::migrate::{ElectronSystem, STILL_RUNNING, update_note};
 use turbodl_app::native_host::registration::{RegisterOptions, Registry, register_native_host};
 use turbodl_core::instagram::profile_list::ListState;
@@ -691,8 +691,12 @@ fn the_exe_a_run_value_starts() {
     assert_eq!(exe("  "), None);
 }
 
+/// Windows only: Run values hold Windows paths, which a Unix `Path` doesn't split at `\`.
+#[cfg(windows)]
 #[test]
 fn electrons_run_values_are_found_by_the_exe_they_start_whatever_their_name() {
+    use turbodl_app::migrate::electron::electron_run_values;
+
     let own = Path::new(r"C:\Users\o\AppData\Local\Programs\TurboDL");
     let values = |list: &[(&str, &str)]| -> Vec<(String, String)> {
         list.iter()
