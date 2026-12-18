@@ -16,7 +16,7 @@ use turbodl_core::user_data::user_data_dir;
 use crate::exit::EXIT;
 use crate::run::{Cli, run};
 use crate::seams::{Interrupts, ReadSecret, SystemClock};
-use crate::secret::{SecretError, read_stdin_secret};
+use crate::secret::{SecretError, give_back_terminal, read_stdin_secret};
 
 /// The app's version, which `--version` prints.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -87,7 +87,9 @@ pub fn main() -> i32 {
         }),
         read_secret: Some(read_secret),
     }));
-    // a stdin read a Ctrl+C gave up on may still block its thread: the command is over, so it isn't waited for
+    // a stdin read a Ctrl+C gave up on may still block its thread: the command is over, so it isn't waited for; the
+    // terminal it may have taken raw is given back first
+    give_back_terminal();
     runtime.shutdown_background();
     code
 }

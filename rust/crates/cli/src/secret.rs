@@ -6,6 +6,7 @@
 //! is given back however the read ends.
 
 use std::io::{self, Write};
+use std::sync::Mutex;
 
 use turbodl_core::instagram::json::js_trim;
 
@@ -186,23 +187,123 @@ pub fn read_secret(
     typed.map(|text| js_trim(&text).to_string())
 }
 
-/// This process's stdin.
-pub struct SystemInput {
-    #[cfg(windows)]
-    saved: Option<u32>,
-    #[cfg(unix)]
-    saved: Option<libc::termios>,
+/// The terminal's mode before raw mode, kept while it is raw.
+#[cfg(windows)]
+type Saved = u32;
+#[cfg(unix)]
+type Saved = libc::termios;
+#[cfg(not(any(windows, unix)))]
+type Saved = ();
+
+struct RawMode {
+    saved: Option<Saved>,
+    /// The command is over: no raw mode any more.
+    closed: bool,
 }
 
-impl SystemInput {
-    pub fn new() -> Self {
-        Self { saved: None }
+/// This process's terminal mode, one for the whole process: a reader on a blocking thread may outlive the command
+/// (a Ctrl+C ends it at once), and the process gives the terminal back as it ends ([`give_back_terminal`]).
+static RAW_MODE: Mutex<RawMode> = Mutex::new(RawMode {
+    saved: None,
+    closed: false,
+});
+
+fn raw_mode() -> std::sync::MutexGuard<'static, RawMode> {
+    RAW_MODE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Gives the terminal back if a reader left it raw, and lets no reader take it raw after this. The command calls it
+/// as it ends.
+pub fn give_back_terminal() {
+    let mut mode = raw_mode();
+    mode.closed = true;
+    if let Some(saved) = mode.saved.take() {
+        let _ = restore(saved);
     }
 }
 
-impl Default for SystemInput {
-    fn default() -> Self {
-        Self::new()
+/// Raw mode on stdin; what it was before.
+#[cfg(windows)]
+fn make_raw() -> io::Result<Saved> {
+    use windows_sys::Win32::System::Console::{
+        ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, GetConsoleMode, GetStdHandle,
+        STD_INPUT_HANDLE, SetConsoleMode,
+    };
+    // SAFETY: this process's own console input handle, and a mode the call fills in or is handed
+    unsafe {
+        let handle = GetStdHandle(STD_INPUT_HANDLE);
+        let mut mode = 0;
+        if GetConsoleMode(handle, &mut mode) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let plain = mode & !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT);
+        if SetConsoleMode(handle, plain) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(mode)
+    }
+}
+
+#[cfg(windows)]
+fn restore(saved: Saved) -> io::Result<()> {
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode};
+    // SAFETY: this process's own console input handle, and the mode it had
+    if unsafe { SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), saved) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn make_raw() -> io::Result<Saved> {
+    // SAFETY: stdin's own terminal settings, read into and set from a termios this owns
+    unsafe {
+        let mut saved: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(libc::STDIN_FILENO, &mut saved) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // as Node's raw mode (libuv): no echo, no line editing, no signals, bytes as they are
+        let mut plain = saved;
+        plain.c_iflag &= !(libc::BRKINT | libc::ICRNL | libc::INPCK | libc::ISTRIP | libc::IXON);
+        plain.c_cflag |= libc::CS8;
+        plain.c_lflag &= !(libc::ECHO | libc::ICANON | libc::IEXTEN | libc::ISIG);
+        plain.c_cc[libc::VMIN] = 1;
+        plain.c_cc[libc::VTIME] = 0;
+        if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &plain) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(saved)
+    }
+}
+
+#[cfg(unix)]
+fn restore(saved: Saved) -> io::Result<()> {
+    // SAFETY: stdin's own terminal settings, set back to what they were
+    if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &saved) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
+fn make_raw() -> io::Result<Saved> {
+    Err(io::Error::other("this terminal can't hide what is typed"))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn restore(_saved: Saved) -> io::Result<()> {
+    Ok(())
+}
+
+/// This process's stdin.
+#[derive(Default)]
+pub struct SystemInput;
+
+impl SystemInput {
+    pub fn new() -> Self {
+        Self
     }
 }
 
@@ -222,68 +323,23 @@ impl SecretInput for SystemInput {
         std::io::IsTerminal::is_terminal(&io::stdin())
     }
 
-    #[cfg(windows)]
+    /// Under the process's one lock, so the command's end ([`give_back_terminal`]) and a reader still starting never
+    /// cross: once the command is over, raw mode is refused (the reader then reads as from a pipe, for nobody).
     fn set_raw(&mut self, raw: bool) -> io::Result<()> {
-        use windows_sys::Win32::System::Console::{
-            ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, GetConsoleMode,
-            GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
-        };
-        // SAFETY: this process's own console input handle, and a mode the call fills in or is handed
-        unsafe {
-            let handle = GetStdHandle(STD_INPUT_HANDLE);
-            if raw {
-                let mut mode = 0;
-                if GetConsoleMode(handle, &mut mode) == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let plain =
-                    mode & !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT);
-                if SetConsoleMode(handle, plain) == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                self.saved = Some(mode);
-            } else if let Some(mode) = self.saved.take()
-                && SetConsoleMode(handle, mode) == 0
-            {
-                return Err(io::Error::last_os_error());
+        let mut mode = raw_mode();
+        if raw {
+            if mode.closed {
+                return Err(io::Error::other("the command is over"));
+            }
+            let saved = make_raw()?;
+            mode.saved = Some(saved);
+            Ok(())
+        } else {
+            match mode.saved.take() {
+                Some(saved) => restore(saved),
+                None => Ok(()),
             }
         }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    fn set_raw(&mut self, raw: bool) -> io::Result<()> {
-        // SAFETY: stdin's own terminal settings, read into and set from a termios this owns
-        unsafe {
-            if raw {
-                let mut saved: libc::termios = std::mem::zeroed();
-                if libc::tcgetattr(libc::STDIN_FILENO, &mut saved) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                // as Node's raw mode (libuv): no echo, no line editing, no signals, bytes as they are
-                let mut plain = saved;
-                plain.c_iflag &=
-                    !(libc::BRKINT | libc::ICRNL | libc::INPCK | libc::ISTRIP | libc::IXON);
-                plain.c_cflag |= libc::CS8;
-                plain.c_lflag &= !(libc::ECHO | libc::ICANON | libc::IEXTEN | libc::ISIG);
-                plain.c_cc[libc::VMIN] = 1;
-                plain.c_cc[libc::VTIME] = 0;
-                if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &plain) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                self.saved = Some(saved);
-            } else if let Some(saved) = self.saved.take()
-                && libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &saved) != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(not(any(windows, unix)))]
-    fn set_raw(&mut self, _raw: bool) -> io::Result<()> {
-        Err(io::Error::other("this terminal can't hide what is typed"))
     }
 
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {

@@ -6,7 +6,9 @@
 use std::collections::VecDeque;
 use std::io;
 
-use turbodl_cli::secret::{SecretError, SecretInput, SecretStep, edit_secret, read_secret};
+use turbodl_cli::secret::{
+    SecretError, SecretInput, SecretStep, SystemInput, edit_secret, give_back_terminal, read_secret,
+};
 
 fn step(text: &str) -> SecretStep {
     SecretStep {
@@ -176,4 +178,13 @@ fn a_terminal_that_cant_hide_what_is_typed_is_read_as_a_pipe() {
     let (got, stderr) = read(&mut input);
     assert_eq!(got, Ok("123:abc".to_string()));
     assert_eq!(stderr, "");
+}
+
+#[test]
+fn once_the_command_gave_the_terminal_back_it_never_goes_raw_again() {
+    // a Ctrl+C can end the command while its reader is still starting on its own thread: the process gives the
+    // terminal back as it ends, and a reader that comes later can't take it raw (nothing here touches a real console:
+    // no raw mode was taken, and the refusal comes before any console call)
+    give_back_terminal();
+    assert!(SystemInput::new().set_raw(true).is_err());
 }
