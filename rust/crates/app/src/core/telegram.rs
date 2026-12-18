@@ -84,11 +84,16 @@ impl ServiceHost for Host {
         let core = self.core.clone();
         Box::pin(async move {
             let core = core.upgrade().ok_or_else(|| QUITTING.to_string())?;
-            let next = change.applied_to(lock(&core.settings).telegram);
-            core.update_settings(json!({
-                "telegram": { "enabled": next.enabled, "chatId": next.chat_id }
-            }))
-            .await;
+            // only the fields that change: the settings merge them into the bot's settings as they are when the
+            // change gets its turn, so a change that waited never writes back a field another one set meanwhile
+            let mut telegram = serde_json::Map::new();
+            if let Some(enabled) = change.enabled {
+                telegram.insert("enabled".into(), json!(enabled));
+            }
+            if let Some(chat_id) = change.chat_id {
+                telegram.insert("chatId".into(), json!(chat_id));
+            }
+            core.update_settings(json!({ "telegram": telegram })).await;
             Ok(())
         })
     }

@@ -5,7 +5,9 @@
 //! gets no "Stopped" for them.
 //!
 //! TS "quitting stops the bot before the list" spies on the two stops; here the order is checked by what it leaves:
-//! the list stays active and a running link's entry un-ended in `telegram-state.json`, with no summary sent.
+//! the list stays active in `telegram-state.json`, with nothing sent. A link already downloading is not ended by the
+//! quit (its download comes back queued), so the case of a link the quit does end (yt-dlp reading a page) is
+//! `crates/testkit/tests/app_telegram.rs`, where the fake yt-dlp is.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,6 +19,7 @@ use turbodl_app::core::{
     AppCore, AppPaths, CoreEvent, Events, NoOpener, StartOptions, TelegramOptions,
 };
 use turbodl_app::instagram::platform::MemoryCrypt;
+use turbodl_core::settings::TelegramSettings;
 use turbodl_core::telegram::types::{TelegramPairResult, TelegramState, TelegramStatus};
 use turbodl_testkit::fake_telegram::{FAKE_BOT_NAME, FakeTelegram, SentMessage};
 use turbodl_testkit::{FileSpec, TestServer};
@@ -291,7 +294,32 @@ async fn a_saved_token_runs_the_bot_when_the_app_starts_and_the_api_reaches_it()
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["telegram"]["state"], "off");
-    assert!(!app.core.snapshot().settings.telegram.enabled);
+    // only what changed is written: the chat stays bound
+    assert_eq!(
+        app.core.snapshot().settings.telegram,
+        TelegramSettings {
+            enabled: false,
+            chat_id: Some(OWNER as u64)
+        }
+    );
+    // unpaired through the API: no chat, and on/off as it was
+    let (status, body) = app
+        .api(
+            Method::POST,
+            "/v1/telegram/chat",
+            Some(json!({"chatId": null})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["telegram"]["chatId"], Value::Null);
+    assert_eq!(
+        app.core.snapshot().settings.telegram,
+        TelegramSettings {
+            enabled: false,
+            chat_id: None
+        }
+    );
+    assert_eq!(app.status().chat_id, None);
     let (status, body) = app
         .api(
             Method::POST,
