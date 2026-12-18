@@ -602,14 +602,12 @@ impl MainWindow {
                     Some(SettingsAction::OpenReleases) => {
                         drop(core.spawn(move |c| async move { c.open_releases_page().await }));
                     }
-                    Some(action @ (SettingsAction::InstallCli | SettingsAction::RemoveCli))
-                        if form.start_cli_change() =>
-                    {
-                        let install = action == SettingsAction::InstallCli;
-                        *cli_change =
-                            Some(core.spawn(move |c| async move { c.change_cli(install).await }));
+                    Some(SettingsAction::InstallCli) => {
+                        start_cli_change(core, form, cli_change, true)
                     }
-                    Some(SettingsAction::InstallCli | SettingsAction::RemoveCli) => {}
+                    Some(SettingsAction::RemoveCli) => {
+                        start_cli_change(core, form, cli_change, false)
+                    }
                     None => {}
                 }
                 shown.close || unchanged
@@ -819,5 +817,17 @@ impl MainWindow {
         {
             self.core.cancel_countdown();
         }
+    }
+}
+
+/// Settings' Install or Remove (TS `changeCli`): one at a time; the answer comes back through `cli_change`.
+fn start_cli_change(
+    core: &Arc<AppCore>,
+    form: &mut SettingsForm,
+    cli_change: &mut Option<Reply<(Result<(), String>, CliStatus)>>,
+    install: bool,
+) {
+    if form.start_cli_change() {
+        *cli_change = Some(core.spawn(move |c| async move { c.change_cli(install).await }));
     }
 }
