@@ -1,15 +1,394 @@
 name: Packaging spike
 
-# Throwaway packages of the Rust app (cutover Task 6): run by hand only, never on tags; nothing is published.
+# Throwaway packages of the Rust app (cutover Task 6): Inno Setup on Windows, a script-built, signed and notarized
+# .app/.dmg on both Macs, cargo-deb and appimagetool on Linux, each checked on the runner or in a bare container.
+# Run by hand only, never on tags or pushes; nothing is published (the packages are workflow artifacts).
 on:
   workflow_dispatch:
-  # one run of this echo-only job registers the workflow (a dispatch needs it registered); removed with the real jobs
-  push:
-    branches: [feat/rust-cutover]
-    paths: [.github/workflows/packaging-spike.yml]
+    inputs:
+      legs:
+        description: "Legs to run (any of: windows macos-arm64 macos-intel linux)"
+        default: "windows macos-arm64 macos-intel linux"
+
+permissions:
+  contents: read
+
+env:
+  # newer than the Electron app's 0.13.0, older than a real 0.14.0
+  SPIKE_VERSION: 0.14.0-spike.1
+  # Debian's spelling: "~" sorts before the release
+  DEB_VERSION: 0.14.0~spike.1
 
 jobs:
-  hello:
-    runs-on: ubuntu-latest
+  windows:
+    if: contains(inputs.legs, 'windows')
+    runs-on: windows-latest
+    timeout-minutes: 60
     steps:
-      - run: echo "packaging spike"
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup update stable && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Build
+        working-directory: rust
+        run: cargo build --release -p turbodl-app
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @turbodl/extension build
+      - name: Package folder
+        shell: pwsh
+        run: |
+          $dir = "spike-out/pkg"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item rust/target/release/turbodl-app.exe, rust/target/release/turbodl.exe $dir -ErrorAction Stop
+          Copy-Item rust/crates/app/assets/fonts/OFL.txt "$dir/LICENSE.NotoSansSymbols2.txt" -ErrorAction Stop
+          Copy-Item apps/extension/dist "$dir/extension" -Recurse -ErrorAction Stop
+          $ff = "node_modules/ffmpeg-static"
+          Copy-Item "$ff/ffmpeg.exe", "$ff/ffmpeg.exe.LICENSE", "$ff/ffmpeg.exe.README" $dir -ErrorAction Stop
+          Get-ChildItem $dir | Format-Table Name, Length
+      - name: Inno Setup on the image
+        shell: pwsh
+        run: |
+          $onPath = Get-Command iscc -ErrorAction SilentlyContinue
+          $default = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          Write-Host "iscc on PATH: $(if ($onPath) { $onPath.Source } else { 'no' })"
+          Write-Host "$default exists: $(Test-Path $default)"
+          $iscc = if ($onPath) { $onPath.Source } elseif (Test-Path $default) { $default } else { $null }
+          if (-not $iscc) {
+            Write-Host "Not on the image: choco install innosetup"
+            choco install innosetup -y --no-progress
+            $iscc = $default
+          }
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+          "Inno Setup: $iscc (on the image: $([bool]($onPath -or (Test-Path $default))))" >> $env:GITHUB_STEP_SUMMARY
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          & $env:ISCC "/DAppVersion=$env:SPIKE_VERSION" "/DPackageDir=$PWD\spike-out\pkg" "/DOutputDir=$PWD\spike-out" rust\packaging\windows\turbodl.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem spike-out/*.exe | Format-Table Name, Length
+      - name: Install, inspect and uninstall (this runner only)
+        shell: pwsh
+        run: ./.github/packaging-spike/check-windows.ps1 -Setup (Resolve-Path "spike-out/TurboDL-Setup-$env:SPIKE_VERSION.exe")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spike-windows
+          path: spike-out/*.exe
+          if-no-files-found: error
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            leg: macos-arm64
+            arch: arm64
+          - os: macos-15-intel
+            leg: macos-intel
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - name: Selected?
+        id: selected
+        run: echo "run=${{ contains(inputs.legs, matrix.leg) }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.selected.outputs.run == 'true'
+      - name: Rust toolchain
+        if: steps.selected.outputs.run == 'true'
+        run: rustup update stable && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        if: steps.selected.outputs.run == 'true'
+        with:
+          workspaces: rust
+      - name: Build
+        if: steps.selected.outputs.run == 'true'
+        working-directory: rust
+        run: cargo build --release -p turbodl-app
+      - uses: pnpm/action-setup@v4
+        if: steps.selected.outputs.run == 'true'
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@v4
+        if: steps.selected.outputs.run == 'true'
+        with:
+          node-version: 24
+          cache: pnpm
+      - if: steps.selected.outputs.run == 'true'
+        run: pnpm install --frozen-lockfile
+      - if: steps.selected.outputs.run == 'true'
+        run: pnpm --filter @turbodl/extension build
+      - name: Bundle
+        if: steps.selected.outputs.run == 'true'
+        run: |
+          file rust/target/release/turbodl-app node_modules/ffmpeg-static/ffmpeg
+          bash rust/packaging/macos/bundle.sh "$SPIKE_VERSION" spike-out
+      # The Developer ID certificate goes into a keychain of this job's own, deleted at the end; without the secrets
+      # the app is signed ad hoc (as the Electron job does). Nothing secret is printed.
+      - name: Sign the app
+        if: steps.selected.outputs.run == 'true'
+        env:
+          MAC_CERT_P12: ${{ secrets.MAC_CERT_P12 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          app=spike-out/TurboDL.app
+          if [ -z "$MAC_CERT_P12" ] || [ -z "$MAC_CERT_PASSWORD" ]; then
+            echo "No certificate secrets: signing ad hoc"
+            codesign --force --sign - "$app/Contents/MacOS/ffmpeg" "$app/Contents/MacOS/turbodl"
+            codesign --force --sign - "$app"
+            echo "SIGN_HASH=-" >> "$GITHUB_ENV"
+            echo "Signed ad hoc (no certificate secrets)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/turbodl-spike.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          printf '%s' "$MAC_CERT_P12" | base64 -D > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MAC_CERT_PASSWORD" -T /usr/bin/codesign > /dev/null
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          line="$(security find-identity -v -p codesigning "$keychain" | grep 'Developer ID Application' | head -1)"
+          hash="$(echo "$line" | awk '{print $2}')"
+          echo "Identity: $(echo "$line" | sed 's/^[^"]*"//; s/"$//')"
+          echo "SIGN_HASH=$hash" >> "$GITHUB_ENV"
+          echo "SIGN_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          sign() { codesign --force --timestamp --options runtime --keychain "$keychain" --sign "$hash" "$@"; }
+          SECONDS=0
+          # inside out: the programs next to the app's own, then the bundle (which signs turbodl-app and seals Resources)
+          sign --identifier com.turbodl.app.ffmpeg "$app/Contents/MacOS/ffmpeg"
+          sign --identifier com.turbodl.app.turbodl "$app/Contents/MacOS/turbodl"
+          sign "$app"
+          echo "codesign took ${SECONDS}s"
+          codesign -dvv "$app" 2>&1 | grep -E '^(Identifier|Format|Authority|TeamIdentifier|Timestamp|CodeDirectory)'
+          codesign -dvv "$app/Contents/MacOS/turbodl" 2>&1 | grep -E '^(Identifier|CodeDirectory)'
+          echo "Signed with the Developer ID certificate, hardened runtime" >> "$GITHUB_STEP_SUMMARY"
+      - name: Apple's notarization key
+        if: steps.selected.outputs.run == 'true'
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          if [ -n "$APPLE_API_KEY_P8" ] && [ -n "$APPLE_API_KEY_ID" ] && [ -n "$APPLE_API_ISSUER" ] && [ "$SIGN_HASH" != "-" ]; then
+            printf '%s' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8"
+            echo "NOTARY_KEY=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
+          else
+            echo "No notarization key or no Developer ID signature: not notarizing"
+          fi
+      # 1) the app, zipped: notarized, then the ticket stapled to the app, so the app in the dmg carries it
+      - name: Notarize and staple the app
+        if: steps.selected.outputs.run == 'true' && env.NOTARY_KEY != ''
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -uo pipefail
+          ditto -c -k --keepParent spike-out/TurboDL.app "$RUNNER_TEMP/TurboDL.zip"
+          SECONDS=0
+          result="$(xcrun notarytool submit "$RUNNER_TEMP/TurboDL.zip" --key "$NOTARY_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait --output-format json)"
+          echo "notarytool (app, ${SECONDS}s): $result"
+          id="$(echo "$result" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))')"
+          status="$(echo "$result" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))')"
+          [ -n "$id" ] && xcrun notarytool log "$id" --key "$NOTARY_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER"
+          echo "App notarization: $status in ${SECONDS}s" >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" = "Accepted" ] || exit 1
+          xcrun stapler staple spike-out/TurboDL.app
+      # 2) the dmg (the stapled app and an Applications link), signed, notarized and stapled itself
+      - name: Build the dmg
+        if: steps.selected.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d)/TurboDL"
+          mkdir -p "$stage"
+          ditto spike-out/TurboDL.app "$stage/TurboDL.app"
+          ln -s /Applications "$stage/Applications"
+          dmg="spike-out/TurboDL-$SPIKE_VERSION-${{ matrix.arch }}.dmg"
+          hdiutil create -volname TurboDL -srcfolder "$stage" -ov -format UDZO "$dmg"
+          if [ "$SIGN_HASH" != "-" ]; then
+            codesign --force --timestamp --keychain "$SIGN_KEYCHAIN" --sign "$SIGN_HASH" "$dmg"
+          fi
+          echo "DMG=$dmg" >> "$GITHUB_ENV"
+          ls -l "$dmg"
+      - name: Notarize and staple the dmg
+        if: steps.selected.outputs.run == 'true' && env.NOTARY_KEY != ''
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -uo pipefail
+          SECONDS=0
+          result="$(xcrun notarytool submit "$DMG" --key "$NOTARY_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait --output-format json)"
+          echo "notarytool (dmg, ${SECONDS}s): $result"
+          status="$(echo "$result" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))')"
+          echo "Dmg notarization: $status in ${SECONDS}s" >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" = "Accepted" ] || exit 1
+          xcrun stapler staple "$DMG"
+      - name: Check signatures, tickets and Gatekeeper
+        if: steps.selected.outputs.run == 'true'
+        continue-on-error: true
+        run: |
+          set -u
+          failed=0
+          check() { echo "\$ $*"; if "$@"; then echo "  -> ok"; else echo "  -> FAILED"; failed=1; echo "FAILED: $*" >> "$GITHUB_STEP_SUMMARY"; fi; }
+          app=spike-out/TurboDL.app
+          check codesign --verify --deep --strict --verbose=2 "$app"
+          check xcrun stapler validate "$app"
+          check spctl --assess --type execute --verbose=4 "$app"
+          check xcrun stapler validate "$DMG"
+          check spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG"
+          mnt="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$DMG" > /dev/null
+          ls -la "$mnt"
+          check codesign --verify --deep --strict --verbose=2 "$mnt/TurboDL.app"
+          check xcrun stapler validate "$mnt/TurboDL.app"
+          check spctl --assess --type execute --verbose=4 "$mnt/TurboDL.app"
+          hdiutil detach "$mnt" > /dev/null
+          exit $failed
+      - name: Start the bundled app (--headless, temp data folder)
+        if: steps.selected.outputs.run == 'true'
+        continue-on-error: true
+        run: |
+          set -u
+          app=spike-out/TurboDL.app/Contents/MacOS
+          "$app/turbodl" --version
+          "$app/ffmpeg" -hide_banner -version | head -1
+          data="$(mktemp -d)"
+          TURBODL_USER_DATA="$data" "$app/turbodl-app" --headless --port 0 > "$data.out" 2> "$data.err" &
+          pid=$!
+          for _ in $(seq 1 30); do grep -q "listening on" "$data.out" && break; kill -0 $pid 2> /dev/null || break; sleep 1; done
+          running=no; kill -0 $pid 2> /dev/null && running=yes
+          kill -TERM $pid 2> /dev/null
+          wait $pid
+          code=$?
+          cat "$data.out" "$data.err"
+          ls "$data"
+          echo "running after start: $running, exit code after SIGTERM: $code"
+          echo "Headless start of the signed app: running=$running, exit $code" >> "$GITHUB_STEP_SUMMARY"
+          [ "$running" = yes ] && [ "$code" = 0 ]
+      - name: Remove the keychain and keys
+        if: always() && steps.selected.outputs.run == 'true'
+        run: |
+          [ -n "${SIGN_KEYCHAIN:-}" ] && security delete-keychain "$SIGN_KEYCHAIN" || true
+          rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/cert.p12"
+      - uses: actions/upload-artifact@v4
+        if: steps.selected.outputs.run == 'true'
+        with:
+          name: spike-${{ matrix.leg }}
+          path: spike-out/*.dmg
+          if-no-files-found: error
+
+  linux:
+    if: contains(inputs.legs, 'linux')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup update stable && rustup default stable
+      - name: Linux build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config cmake libxkbcommon-dev libwayland-dev xvfb
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Build
+        working-directory: rust
+        run: cargo build --release -p turbodl-app
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: node scripts/fetch-ffmpeg.mjs
+      - run: pnpm --filter @turbodl/extension build
+      - name: Icon (512 px)
+        run: |
+          command -v convert || sudo apt-get install -y imagemagick
+          mkdir -p rust/target/packaging spike-out
+          convert apps/desktop/build/icon.png -resize 512x512 rust/target/packaging/turbodl-app.png
+          cp rust/target/packaging/turbodl-app.png spike-out/turbodl-app.png
+      - name: cargo-deb
+        working-directory: rust
+        run: |
+          cargo install cargo-deb --locked
+          cargo deb --version
+          cargo deb -p turbodl-app --no-build --deb-version "$DEB_VERSION" --output ../spike-out/
+          deb="$(ls ../spike-out/*.deb)"
+          echo "DEB=$PWD/$deb" >> "$GITHUB_ENV"
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+          dpkg-deb --ctrl-tarfile "$deb" | tar -xO ./postinst || true
+          echo "== what dpkg-shlibdeps finds linked (cargo-deb's \$auto), next to the Depends above"
+          tmp="$(mktemp -d)"
+          mkdir "$tmp/debian"
+          printf 'Source: turbodl\n\nPackage: turbodl\nArchitecture: any\n' > "$tmp/debian/control"
+          (cd "$tmp" && dpkg-shlibdeps -O -e "$OLDPWD/target/release/turbodl-app" -e "$OLDPWD/target/release/turbodl" -e "$OLDPWD/../build/ffmpeg-linux/ffmpeg") || true
+      - name: Install and start in bare containers (Depends only)
+        continue-on-error: true
+        run: |
+          Xvfb :99 -ac -screen 0 1280x800x24 > /dev/null 2>&1 &
+          sleep 2
+          for image in ubuntu:22.04 ubuntu:24.04 debian:12; do
+            echo "::group::$image"
+            docker run --rm -e DISPLAY=:99 -v /tmp/.X11-unix:/tmp/.X11-unix -v "$PWD/spike-out:/work" -v "$PWD/.github/packaging-spike:/spike:ro" "$image" bash /spike/check-deb.sh "/work/$(basename "$DEB")"
+            echo "::endgroup::"
+          done
+      - name: Upgrade over the Electron package (0.13.0) in a bare container
+        continue-on-error: true
+        run: |
+          mkdir -p spike-in
+          curl -fsSL -o spike-in/electron-0.13.0.deb https://github.com/AlperKutay/TurboDL/releases/download/v0.13.0/TurboDL-0.13.0-amd64.deb
+          docker run --rm -v "$PWD/spike-in:/in" -v "$PWD/spike-out:/work" -v "$PWD/.github/packaging-spike:/spike:ro" ubuntu:22.04 bash /spike/check-upgrade.sh /in/electron-0.13.0.deb "/work/$(basename "$DEB")"
+      - name: appimagetool
+        run: |
+          tool="$RUNNER_TEMP/appimagetool"
+          curl -fsSL -o "$tool" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "$tool"
+          APPIMAGE_EXTRACT_AND_RUN=1 "$tool" --version 2>&1 | tail -2
+          bash rust/packaging/linux/appimage.sh "$SPIKE_VERSION" "$tool" spike-out
+      - name: Start the AppImage (--headless, temp data folder)
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y libfuse2
+          image="$(ls spike-out/*.AppImage)"
+          data="$(mktemp -d)"
+          TURBODL_USER_DATA="$data" "$image" --headless --port 0 > "$data.out" 2> "$data.err" &
+          pid=$!
+          for _ in $(seq 1 30); do grep -q "listening on" "$data.out" && break; kill -0 $pid 2> /dev/null || break; sleep 1; done
+          running=no; kill -0 $pid 2> /dev/null && running=yes
+          kill -TERM $pid 2> /dev/null
+          wait $pid
+          code=$?
+          cat "$data.out" "$data.err"
+          ls "$data"
+          echo "AppImage headless start: running=$running, exit $code" >> "$GITHUB_STEP_SUMMARY"
+          [ "$running" = yes ] && [ "$code" = 0 ]
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spike-linux
+          path: |
+            spike-out/*.deb
+            spike-out/*.AppImage
+          if-no-files-found: error
+      # the native-host test that only proves its claim on Linux (an AppImage registers its file)
+      - name: Linux-only native host test
+        continue-on-error: true
+        working-directory: rust
+        run: cargo test -p turbodl-app --test native_host_registration
