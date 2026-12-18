@@ -196,8 +196,21 @@ async fn the_snapshot_carries_the_telegram_status() {
             error: None,
         }
     );
-    let told = telegram_events(&app.drain());
-    assert_eq!(told.last(), Some(&app.status()));
+    // the snapshot can show the status a moment before its event is delivered: wait for the event
+    let status = app.status();
+    let end = Instant::now() + WAIT;
+    let mut told = Vec::new();
+    loop {
+        told.extend(telegram_events(&app.drain()));
+        if told.last() == Some(&status) {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "no telegram event with {status:?}: {told:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     app.core.shutdown().await.unwrap();
 }
 
