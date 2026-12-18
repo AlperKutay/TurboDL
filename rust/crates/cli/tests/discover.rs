@@ -180,8 +180,9 @@ async fn gives_up_after_30_seconds() {
     let clock = FakeClock::new(None);
     let r = connect_with(dir.path(), &*spawn_none(), &answers(false), &*clock).await;
     assert_eq!(r, Err("TurboDL didn't start within 30 seconds.".into()));
-    assert!(clock.now() >= 30_000);
-    assert!(clock.sleeps().iter().all(|ms| *ms == 250));
+    // 30 s, not a poll more
+    assert_eq!(clock.now(), 30_000);
+    assert_eq!(clock.sleeps(), vec![250; 120]);
 }
 
 #[tokio::test]

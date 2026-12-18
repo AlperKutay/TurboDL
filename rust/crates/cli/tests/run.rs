@@ -593,8 +593,21 @@ async fn exits_5_with_turbodl_quit_when_the_stream_closes_before_the_end() {
     fake.stop().await;
     assert_eq!(c.done().await, 5);
     assert_eq!(c.stderr(), "turbodl: TurboDL quit.\n");
-    // each stream looked for the app for 5 s, 250 ms apart
+    // each stream looked for the app, 250 ms apart (on one clock, so together for 5 s)
+    assert!(!c.clock.sleeps().is_empty());
     assert!(c.clock.sleeps().iter().all(|ms| *ms == 250));
+}
+
+#[tokio::test]
+async fn looks_for_turbodl_for_5_seconds_after_a_stream_closed() {
+    let fake = FakeApi::start().await;
+    let mut c = cli(&fake, &["get", "https://example.com/1"], Opts::default());
+    fake.subscribed("job1", 1).await;
+    fake.stop().await;
+    assert_eq!(c.done().await, 5);
+    // api.json names a port nothing answers on: a ping every 250 ms until 5 s have passed
+    assert_eq!(c.clock.sleeps(), vec![250; 20]);
+    assert_eq!(c.clock.now(), 5000);
 }
 
 #[tokio::test]
@@ -1497,6 +1510,9 @@ async fn list_exits_130_at_once_on_a_second_ctrl_c() {
     c.interrupt();
     c.interrupt();
     assert_eq!(c.done().await, 130);
+    // given up, not ended by the stop's answer (which says "Stopped. Continue the list in TurboDL.")
+    assert_eq!(c.stderr(), "");
+    assert_eq!(c.stdout(), "");
 }
 
 #[tokio::test]

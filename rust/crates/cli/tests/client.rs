@@ -203,6 +203,25 @@ async fn reports_a_closed_port_as_a_lost_connection() {
 }
 
 #[tokio::test]
+async fn gives_up_a_ping_that_gets_no_answer_after_2_seconds() {
+    // a stale api.json may name a port another program holds, which takes the connection and says nothing
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let held = std::thread::spawn(move || {
+        let (socket, _) = silent.accept().unwrap();
+        std::thread::sleep(Duration::from_secs(5));
+        drop(socket);
+    });
+    let started = std::time::Instant::now();
+    let answered = tokio::time::timeout(Duration::from_secs(4), ping(&conn(port, TOKEN))).await;
+    let took = started.elapsed();
+    assert_eq!(answered, Ok(false), "no answer within 4 s");
+    assert!(took >= Duration::from_millis(1900), "{took:?}");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    drop(held);
+}
+
+#[tokio::test]
 async fn rejects_events_for_an_unknown_job_and_for_a_wrong_token() {
     let fake = FakeApi::start().await;
     fake.state().set_job(make_job("j"));

@@ -245,8 +245,9 @@ impl Follower {
         }
         let all = try_join_all(ids.iter().map(|id| self.one(id)));
         tokio::select! {
-            codes = all => Ok(combine_exit(&codes?)),
+            biased;
             () = self.stop.cancelled() => Ok(EXIT.interrupted),
+            codes = all => Ok(combine_exit(&codes?)),
         }
     }
 
@@ -396,8 +397,9 @@ impl ListFollower {
     /// The exit code once the list stopped going on, or 130 at a second Ctrl+C.
     async fn run(&self, request: ListRequest) -> Result<i32, Failure> {
         tokio::select! {
-            code = self.follow(request) => code,
+            biased;
             () = self.give_up.cancelled() => Ok(EXIT.interrupted),
+            code = self.follow(request) => code,
         }
     }
 
