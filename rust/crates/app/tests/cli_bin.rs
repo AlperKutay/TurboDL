@@ -3,6 +3,8 @@
 //! crate's tests against a stub API.
 
 use std::process::{Command, Output};
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 
 fn turbodl(args: &[&str]) -> Output {
     let data = tempfile::tempdir().unwrap();
@@ -87,5 +89,39 @@ fn takes_arguments_with_shell_characters_and_non_ascii_letters_intact() {
     assert_eq!(
         text(&out.stderr),
         "turbodl: unknown command \"frob-ç&%\"\nRun turbodl --help.\n"
+    );
+}
+
+/// The app the command starts must not keep the command's stdout and stderr (Windows hands a child every inheritable
+/// handle): whoever reads the command's output to its end (`$id = turbodl add …`, a script's capture) gets it when
+/// the command exits, not when the app quits. The stand-in "app" is `ping`, which runs about 10 s; its port never
+/// opens, so the command gives up after its 5 s grace.
+#[cfg(windows)]
+#[test]
+fn the_app_it_starts_does_not_hold_its_output() {
+    let data = tempfile::tempdir().unwrap();
+    let api = serde_json::json!({
+        "api": 1,
+        "version": "1",
+        "port": null,
+        "token": "tok",
+        "launch": {"file": "ping", "args": ["-n", "11", "127.0.0.1"]},
+    });
+    std::fs::write(data.path().join("api.json"), api.to_string()).unwrap();
+    let started = Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_turbodl"))
+        .arg("list")
+        .env("TURBODL_USER_DATA", data.path())
+        .output()
+        .expect("run turbodl");
+    let took = started.elapsed();
+    assert_eq!(out.status.code(), Some(5));
+    assert_eq!(
+        text(&out.stderr),
+        "turbodl: TurboDL couldn't open its local port. Pick another port in TurboDL's Settings.\n"
+    );
+    assert!(
+        took < Duration::from_secs(8),
+        "the output stayed open for {took:?}"
     );
 }

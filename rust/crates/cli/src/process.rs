@@ -21,6 +21,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Runs this process's command line and returns its exit code.
 pub fn main() -> i32 {
+    // the app this may start must not hold the shell's pipes (Windows)
+    #[cfg(windows)]
+    turbodl_core::launch::keep_std_handles();
     // an argument that isn't Unicode is read with U+FFFD in place of what can't be read
     let argv = std::env::args_os()
         .skip(1)

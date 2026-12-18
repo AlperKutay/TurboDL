@@ -182,6 +182,28 @@ impl Spawner for SystemSpawner {
     }
 }
 
+/// For a process that starts the app on behalf of a reader of its output (the native host, the command line), once
+/// at its start: Windows hands a child every inheritable handle, and this process's stdin, stdout and stderr are
+/// such. As Node does at start-up, this clears their inherit flag, so the app started never holds the browser's or
+/// the shell's pipes, and whoever reads this process's output to its end gets it when this process exits. (Not part
+/// of [`SystemSpawner`]: a test or any other caller spawning must not change the handles of its own process.)
+#[cfg(windows)]
+pub fn keep_std_handles() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    let handles = [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ];
+    for handle in handles {
+        if !handle.is_null() {
+            // SAFETY: a handle of this process (or an invalid one, which only makes the call fail)
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
+}
+
 /// This process's environment, the variables that are UTF-8.
 pub fn system_env() -> BTreeMap<String, String> {
     std::env::vars_os()
