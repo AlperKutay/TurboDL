@@ -220,13 +220,14 @@ impl BotApi {
     pub fn new(token: &str, base: &str) -> Self {
         // A redirect is never followed: the token is in the path, and reqwest would hand the old URL to the new host
         // as the Referer. Telegram doesn't redirect its API; a redirect is answered as its status (`HTTP 302`).
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(Policy::none())
-            .referer(false)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .build()
-            .expect("HTTP client configuration is valid");
+        let client = crate::net::build_client(|| {
+            Client::builder()
+                .no_proxy()
+                .redirect(Policy::none())
+                .referer(false)
+                .connect_timeout(CONNECT_TIMEOUT)
+        })
+        .expect("HTTP client configuration is valid");
         Self {
             client,
             token: token.to_string(),

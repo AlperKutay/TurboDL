@@ -410,6 +410,51 @@ async fn busy_port_reports_bridge_error() {
     assert!(err.contains("Bridge failed"), "stderr: {err}");
 }
 
+/// A system without a CA store (a bare Linux without `ca-certificates`; here an empty `SSL_CERT_FILE` and
+/// `SSL_CERT_DIR`, which take the system's place): the app starts on TurboDL's own roots and says so, and the
+/// command still reaches it.
+#[cfg(target_os = "linux")]
+#[test]
+fn starts_and_answers_the_command_without_a_ca_store() {
+    let certs = tempfile::tempdir().unwrap();
+    let empty = certs.path().join("none.pem");
+    std::fs::write(&empty, "").unwrap();
+    let no_store = |command: &mut Command| {
+        command
+            .env("SSL_CERT_FILE", &empty)
+            .env("SSL_CERT_DIR", certs.path());
+    };
+    let base = tempfile::tempdir().unwrap();
+    let data = data_dir_with_settings(base.path(), "");
+    let mut app_command = Command::new(env!("CARGO_BIN_EXE_turbodl-app"));
+    no_store(&mut app_command);
+    let mut app = App::start_by(app_command, data.path(), 0);
+    assert!(app.port.is_some(), "stderr: {}", app.stderr_text());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(app.child.try_wait().unwrap().is_none(), "still running");
+    assert!(
+        app.stderr_text()
+            .contains(turbodl_core::net::NO_SYSTEM_CERTIFICATES),
+        "stderr: {}",
+        app.stderr_text()
+    );
+
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_turbodl"));
+    no_store(&mut cli);
+    let out = cli
+        .args(["list", "--json"])
+        .env("TURBODL_USER_DATA", data.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // no jobs: one JSON line per job, so none
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "");
+}
+
 #[test]
 fn a_second_copy_on_the_same_data_folder_exits() {
     let base = tempfile::tempdir().unwrap();

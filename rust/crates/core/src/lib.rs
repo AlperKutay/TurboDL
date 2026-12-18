@@ -17,6 +17,7 @@ pub mod manager;
 pub mod media;
 pub mod migrate;
 pub mod model;
+pub mod net;
 pub mod scheduler;
 pub mod settings;
 pub mod store;
