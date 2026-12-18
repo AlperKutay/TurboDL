@@ -15,6 +15,9 @@
 //! in `--headless` runs. A bridge that can't bind doesn't stop the app: the window's banner says
 //! why.
 //!
+//! The `turbodl` command is copied into `<data dir>/bin` and Settings can put it on the PATH only in an installed
+//! app, and not before cutover (`cli_install::INSTALL_CLI_COMMAND`).
+//!
 //! `api.json` tells the API's clients to start this exe in the mode it runs in (`--hidden`, or
 //! `--headless` for a headless run), never with its `--port`. A headless run also keeps its
 //! process id in `<data dir>/turbodl.pid` (`instance::PID_FILE`) until it quits.
@@ -28,6 +31,7 @@ use std::time::Duration;
 
 use eframe::egui;
 use turbodl_app::autostart::{self, Autostart, LaunchAtLogin};
+use turbodl_app::cli_install::{self, INSTALL_CLI_COMMAND, SystemCli};
 use turbodl_app::core::{AppCore, AppPaths, StartError, StartOptions};
 use turbodl_app::instance::{self, ShowServer};
 use turbodl_app::native_host::{
@@ -129,6 +133,7 @@ fn main() {
             &system_env(),
             args.headless,
         )),
+        cli_install: install_cli_command().then(|| SystemCli::deps(&paths.data_dir, true)),
         ..StartOptions::default()
     };
     let data_dir = paths.data_dir.clone();
@@ -161,6 +166,10 @@ fn main() {
     // the only copy runs now: whatever an earlier, killed one left of its Instagram browsers goes (off the UI
     // thread; it may list processes)
     runtime.spawn_blocking(sweep);
+    // TS `writeCliLauncher` on every installed start: the command next to this exe, copied where the PATH points
+    if install_cli_command() {
+        write_cli_command(&data_dir);
+    }
     // let the extension start TurboDL; debug builds and test runs (TURBODL_USER_DATA) must not
     // touch the real browser registration (TS: packaged, without TURBODL_USER_DATA)
     if REGISTER_NATIVE_HOST && !cfg!(debug_assertions) && !test_run() {
@@ -324,6 +333,21 @@ fn register_with_browsers(data_dir: &std::path::Path) {
     };
     if let Err(err) = register_native_host(&options) {
         eprintln!("Could not register the browser launcher: {err}");
+    }
+}
+
+/// Whether this run copies the command and lets Settings put it on the PATH: after cutover, in an installed app
+/// (TS: packaged, without `TURBODL_USER_DATA`).
+fn install_cli_command() -> bool {
+    INSTALL_CLI_COMMAND && !cfg!(debug_assertions) && !test_run()
+}
+
+/// Copies `turbodl` from next to this exe into `<data dir>/bin`. Only behind [`install_cli_command`].
+fn write_cli_command(data_dir: &std::path::Path) {
+    let source = std::env::current_exe().map(|exe| exe.with_file_name(cli_install::COMMAND_FILE));
+    match source.and_then(|source| cli_install::write_cli_command(&source, data_dir)) {
+        Ok(_) => {}
+        Err(err) => eprintln!("Could not write the turbodl command: {err}"),
     }
 }
 

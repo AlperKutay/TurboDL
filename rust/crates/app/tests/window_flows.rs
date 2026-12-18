@@ -597,9 +597,7 @@ fn settings_save_the_draft_and_cancel_drops_it() {
     );
     let browse = top(&out, "Browse…").rect;
     assert!((browse.min.x - field.rect.max.x - 8.0).abs() < 1.0);
-    for hidden in ["Telegram", "Command line"] {
-        assert!(!has(&out, hidden), "{hidden}");
-    }
+    assert!(!has(&out, "Telegram"));
 
     // Cancel: nothing changes
     s.click(top(&out, "Notify when a download finishes").rect.center());
@@ -665,6 +663,23 @@ fn settings_save_the_draft_and_cancel_drops_it() {
 }
 
 const BY_ACCOUNT: &str = "Put Instagram downloads in a folder per account";
+
+/// TS e2e "shows the Command line section in Settings": the section, between Instagram and System, with its note.
+/// Until cutover the note says the command comes after the switch (the TS one: "Available in the installed app.").
+#[test]
+fn settings_show_the_command_line_section() {
+    const GATED: &str = "Available after the switch from the Electron app.";
+    let mut s = Shell::start();
+    let out = s.frame(vec![]);
+    s.click(top(&out, "Settings").rect.center());
+    s.frame(vec![]);
+    let out = scroll_settings_to(&mut s, GATED);
+    let heading = top(&out, "Command line");
+    assert!(top(&out, BY_ACCOUNT).rect.max.y < heading.rect.min.y);
+    assert!(heading.rect.max.y < top(&out, GATED).rect.min.y);
+    assert!(top(&out, GATED).rect.max.y < top(&out, TRAY).rect.min.y);
+    assert!(!has(&out, "Install command line tool"));
+}
 
 /// `SettingsModal.tsx`'s Instagram section: the folder-per-account box with its note, saved as
 /// `instagramByAccount`.

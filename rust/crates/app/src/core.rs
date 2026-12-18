@@ -127,6 +127,7 @@ mod instagram_profiles;
 mod instagram_saved;
 
 use crate::autostart::LaunchAtLogin;
+use crate::cli_install::{self, CliDeps, CliStatus};
 use crate::controller::{
     BridgeAdapter, build_headers, category_dir, is_instagram_page, item_headers, without_cookie,
 };
@@ -244,6 +245,10 @@ pub struct StartOptions {
     /// How the API's clients start this app in the background, written to `api.json` (TS `launch`): `main` passes
     /// the app's own rules for this run; by default this executable, in the tray.
     pub launch: Option<ApiLaunch>,
+    /// Puts the `turbodl` command on the PATH from Settings. `None` (the default) touches nothing and answers that
+    /// the command comes later: only `main` passes the system's, in an installed app once
+    /// [`crate::cli_install::INSTALL_CLI_COMMAND`] is on.
+    pub cli_install: Option<CliDeps>,
 }
 
 impl Default for StartOptions {
@@ -265,6 +270,7 @@ impl Default for StartOptions {
             extension_dir: None,
             instagram: Arc::new(NoInstagram),
             launch: None,
+            cli_install: None,
         }
     }
 }
@@ -463,6 +469,7 @@ pub struct AppCore {
     power: Arc<dyn PowerRunner>,
     documents_dir: PathBuf,
     extension_dir: PathBuf,
+    cli_install: Option<CliDeps>,
     /// Cancelled when the after-all action is to quit the app (see [`AppCore::quit_request`]).
     quit_request: CancellationToken,
     events: broadcast::Sender<CoreEvent>,
@@ -636,6 +643,7 @@ impl AppCore {
             power: options.power,
             documents_dir: options.documents_dir.unwrap_or_else(paths::documents_dir),
             extension_dir: options.extension_dir.unwrap_or_else(paths::extension_dir),
+            cli_install: options.cli_install,
             quit_request: CancellationToken::new(),
             events,
             waker: Mutex::new(None),
@@ -1574,6 +1582,35 @@ impl AppCore {
         if let Err(err) = applied {
             eprintln!("Could not update the autostart entry: {err}");
         }
+    }
+
+    /// Settings' "Command line" (TS IPC `cliStatus`): whether `turbodl` is on the PATH; not supported without the
+    /// system's install (see [`StartOptions::cli_install`]).
+    pub async fn cli_status(&self) -> CliStatus {
+        let Some(deps) = self.cli_install.clone() else {
+            return CliStatus::default();
+        };
+        self.blocking(move || cli_install::cli_status(&deps))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Settings' "Install command line tool" (`install`) or "Remove", then the status afterwards (TS `changeCli`).
+    pub async fn change_cli(&self, install: bool) -> (Result<(), String>, CliStatus) {
+        let result = match self.cli_install.clone() {
+            None => Err(cli_install::unsupported_note().to_string()),
+            Some(deps) => self
+                .blocking(move || {
+                    if install {
+                        cli_install::install_cli(&deps)
+                    } else {
+                        cli_install::remove_cli(&deps)
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| Err("Couldn't change the command line tool.".to_string())),
+        };
+        (result, self.cli_status().await)
     }
 
     /// Runs file-system and shell work off the runtime's worker threads. `Err` when the runtime
