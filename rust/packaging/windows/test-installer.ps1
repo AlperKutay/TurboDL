@@ -74,7 +74,11 @@ Check ((Processes-In $electronDir "TurboDL").Count -eq 0) "no Electron process l
 Check (-not (Test-Path $electronDir)) "Electron's folder is gone"
 Check (-not (Test-Path "$uninstall\$electronGuid")) "Electron's uninstall key is gone"
 Check (-not (Test-Path "HKCU:\Software\$electronGuid")) "Electron's own key is gone"
-Check (-not (Test-Path (Join-Path ([Environment]::GetFolderPath("Desktop")) "TurboDL.lnk"))) "Electron's desktop shortcut is gone"
+$desktop = [Environment]::GetFolderPath("Desktop")
+$desktopLnk = Join-Path $desktop "TurboDL.lnk"
+# Electron's desktop shortcut is replaced by the new app's (the task is checked over an Electron install)
+Check ((Test-Path $desktopLnk) -and (New-Object -ComObject WScript.Shell).CreateShortcut($desktopLnk).TargetPath -eq $exe) "the desktop shortcut starts the new app"
+Check ((Shortcut-Id $desktop "TurboDL.lnk") -eq "com.turbodl.app") "the desktop shortcut's AppUserModelID is com.turbodl.app"
 foreach ($file in "turbodl-app.exe", "turbodl.exe", "ffmpeg.exe", "ffmpeg.exe.LICENSE", "ffmpeg.exe.README", "LICENSE.NotoSansSymbols2.txt", "extension\manifest.json", "unins000.exe") {
   Check (Test-Path (Join-Path $app $file)) "installed $file"
 }
@@ -105,10 +109,14 @@ Check ($missing.Count -eq 0) "the data folder kept Electron's files (missing: $(
 Get-Content (Join-Path $data "crash.log") -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  crash.log: $_" }
 
 Write-Host "== 3. the installer again, over the running new app (an update)"
+$stale = Join-Path $app "extension\dropped-in-a-later-version.js"
+Set-Content $stale "//"
 $before = @(Processes-In $app "turbodl-app" | ForEach-Object { $_.Id })
 Check ((Run-Setup $Setup @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")) -eq 0) "the update exited 0"
 Check (Wait-For { @(Processes-In $app "turbodl-app" | Where-Object { $_.Id -notin $before }).Count -gt 0 } 30) "the update stopped the app and started the new one"
 Check (@(Processes-In $app "turbodl-app" | Where-Object { $_.Id -in $before }).Count -eq 0) "the old process is gone"
+Check (-not (Test-Path $stale)) "the update replaced the extension folder whole"
+Check (Test-Path (Join-Path $app "extension\manifest.json")) "the extension is there after the update"
 
 Write-Host "== 4. silent uninstall"
 # as "Start TurboDL when the computer starts" writes it
@@ -120,6 +128,7 @@ Check (Wait-For { -not (Test-Path $app) } 60) "the install folder is gone"
 Check ((Processes-In $app "turbodl-app").Count -eq 0) "no TurboDL process left"
 Check (-not (Get-Item "$uninstall\*" -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like "*_is1" })) "the uninstall entry is gone"
 Check (-not (Test-Path $lnk)) "the Start Menu shortcut is gone"
+Check (-not (Test-Path $desktopLnk)) "the desktop shortcut is gone"
 Check ($null -eq (Get-ItemProperty $runKey -Name "TurboDL" -ErrorAction SilentlyContinue)) "the Run value is gone"
 Check ((Test-Path $marker) -and (Test-Path (Join-Path $data "Local State")) -and (Test-Path $manifest)) "the data folder is kept"
 

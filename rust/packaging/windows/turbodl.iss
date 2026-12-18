@@ -48,7 +48,12 @@ CloseApplications=no
 SetupLogging=yes
 
 [Tasks]
+; checked by default over an Electron install, whose uninstaller removes its desktop shortcut (InitializeWizard)
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+
+[InstallDelete]
+; the extension is copied whole: files a newer version dropped must not stay behind
+Type: filesandordirs; Name: "{app}\extension"
 
 [Files]
 Source: "{#PackageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -62,7 +67,7 @@ Name: "{autodesktop}\TurboDL"; Filename: "{app}\turbodl-app.exe"; AppUserModelID
 ; the first start takes over an Electron install's data, points the browsers and the command at this app: it runs
 ; after a silent install too (to the tray), so the extension can start TurboDL again without a manual first start
 Filename: "{app}\turbodl-app.exe"; Description: "Start TurboDL"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\turbodl-app.exe"; Parameters: "--hidden"; Flags: nowait; Check: WizardSilent
+Filename: "{app}\turbodl-app.exe"; Parameters: "--hidden"; Flags: nowait runasoriginaluser; Check: WizardSilent
 
 [Code]
 const
@@ -72,8 +77,9 @@ const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
 
 // Stops the processes named Names (comma separated, without .exe) whose program lies in Dir, and only those: the
-// Electron app's TurboDL.exe and the new turbodl.exe share a name.
-procedure StopProcessesIn(const Dir, Names: String);
+// Electron app's TurboDL.exe and the new turbodl.exe share a name. False when PowerShell couldn't run it (blocked
+// by policy, say).
+function StopProcessesIn(const Dir, Names: String): Boolean;
 var
   Quoted, Script: String;
   Code: Integer;
@@ -84,15 +90,31 @@ begin
     'Where-Object { $_.Path -and $_.Path.StartsWith(''' + Quoted + ''', [StringComparison]::OrdinalIgnoreCase) } | ' +
     'ForEach-Object { $_ | Stop-Process -Force; $_.WaitForExit(10000) | Out-Null }';
   Log('Stopping ' + Names + ' in ' + Dir);
-  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"', '', SW_HIDE,
-    ewWaitUntilTerminated, Code) then
-    Log('Could not run PowerShell to stop ' + Names);
+    ewWaitUntilTerminated, Code) and (Code = 0);
+  if not Result then
+    Log(Format('PowerShell could not stop %s (%d)', [Names, Code]));
+end;
+
+// This installation's programs: by path, or, when PowerShell can't run, by name (the app's name, turbodl-app.exe,
+// is no other program's; the command's turbodl.exe would also be the Electron app's TurboDL.exe, so it is left).
+procedure StopThisApp();
+var
+  Code: Integer;
+begin
+  if not StopProcessesIn(ExpandConstant('{app}'), 'turbodl-app,turbodl') then
+  begin
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM turbodl-app.exe /FI "USERNAME eq ' + GetUserNameString() + '"',
+      '', SW_HIDE, ewWaitUntilTerminated, Code);
+    Log(Format('taskkill turbodl-app.exe: %d', [Code]));
+    Sleep(1000);
+  end;
 end;
 
 // The Electron TurboDL's folder, when one is installed for this user: its InstallLocation, or the folder of its
-// uninstaller; only a folder that holds an Electron TurboDL (TurboDL.exe and resources\app.asar).
-function ElectronDir(): String;
+// uninstaller; only a folder that holds an Electron TurboDL (TurboDL.exe and resources\app.asar), never Own.
+function ElectronDirBeside(const Own: String): String;
 var
   Location, Uninstall: String;
 begin
@@ -111,7 +133,7 @@ begin
   end;
   if Result = '' then
     exit;
-  if CompareText(Result, ExpandConstant('{app}')) = 0 then
+  if CompareText(Result, Own) = 0 then
     Result := ''
   else if not (FileExists(Result + '\TurboDL.exe') and FileExists(Result + '\resources\app.asar')) then
   begin
@@ -128,11 +150,12 @@ var
   Code, Attempt: Integer;
 begin
   Result := '';
-  Dir := ElectronDir();
+  Dir := ElectronDirBeside(ExpandConstant('{app}'));
   if Dir = '' then
     exit;
   Log('Removing the Electron TurboDL in ' + Dir);
-  StopProcessesIn(Dir, 'TurboDL');
+  if not StopProcessesIn(Dir, 'TurboDL') then
+    Log('The old TurboDL may still run: its uninstaller stops it');
   Copied := ExpandConstant('{tmp}\electron-uninstall.exe');
   if not FileCopy(Dir + '\Uninstall TurboDL.exe', Copied, False) then
   begin
@@ -145,7 +168,8 @@ begin
     if Exec(Copied, '/S /KEEP_APP_DATA /currentuser _?=' + Dir, '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) then
       break;
     Log(Format('The old TurboDL''s uninstaller ended with %d (attempt %d)', [Code, Attempt]));
-    StopProcessesIn(Dir, 'TurboDL');
+    if not StopProcessesIn(Dir, 'TurboDL') then
+      Log('Could not stop the old TurboDL before trying again');
     Sleep(1000);
   end;
   if Code <> 0 then
@@ -159,10 +183,17 @@ begin
   Log('Removed the Electron TurboDL');
 end;
 
+procedure InitializeWizard();
+begin
+  // the Electron app had a desktop shortcut, which its uninstaller removes: the new one takes its place
+  if ElectronDirBeside(ExpandConstant('{localappdata}\Programs\TurboDL')) <> '' then
+    WizardSelectTasks('desktopicon');
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   // an update over this app: its programs hold their files
-  StopProcessesIn(ExpandConstant('{app}'), 'turbodl-app,turbodl');
+  StopThisApp();
   Result := RemoveElectron();
 end;
 
@@ -172,7 +203,7 @@ var
 begin
   if CurUninstallStep <> usUninstall then
     exit;
-  StopProcessesIn(ExpandConstant('{app}'), 'turbodl-app,turbodl');
+  StopThisApp();
   // "Start TurboDL when the computer starts": only this installation's value
   if RegQueryStringValue(HKCU, RunKey, 'TurboDL', Value) and
     (Pos(Lowercase(AddBackslash(ExpandConstant('{app}'))), Lowercase(Value)) > 0) then
