@@ -1,0 +1,10 @@
+#!/bin/sh
+# The /usr/bin/turbodl-app alternative goes with the package, while its target still exists (a postrm would run after
+# the files are gone and update-alternatives would warn about a dangling link). Not on upgrade: postinst keeps it.
+set -e
+
+if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; then
+  update-alternatives --remove turbodl-app /opt/TurboDL/turbodl-app
+fi
+
+#DEBHELPER#

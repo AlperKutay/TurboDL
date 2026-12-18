@@ -1,5 +1,6 @@
 [package]
 name = "turbodl-app"
+description = "TurboDL download manager"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -78,26 +79,29 @@ turbodl-testkit.workspace = true
 [target.'cfg(windows)'.dev-dependencies]
 uuid = { version = "1", features = ["v4"] }
 
-# The Linux .deb (cargo-deb; draft from the packaging spike, cutover Task 6). Package `turbodl` as the Electron app's,
-# so apt upgrades over it; the app stays at /opt/TurboDL/turbodl-app (systemd units start that path). /usr/bin/turbodl-app
-# is an alternative made by postinst, never a file: the Electron package's postrm removes that alternative on upgrade.
+# The Linux .deb (cargo-deb, built on Ubuntu 22.04: glibc 2.35 or newer). Package `turbodl` as the Electron app's, so
+# apt upgrades over it; the app stays at /opt/TurboDL/turbodl-app (systemd units may start that path).
+# /usr/bin/turbodl-app is an alternative made by postinst, never a file: the Electron package's postrm removes that
+# alternative on upgrade. $auto: libc6 and libgcc-s1 with their versions; the rest is loaded at run time (the window:
+# GL, xkbcommon with its X11 part, X11 or Wayland) or used by the app (ca-certificates for HTTPS, xdg-utils to open
+# files).
 [package.metadata.deb]
 name = "turbodl"
 maintainer = "AlperKutay <alperkozbek@gmail.com>"
 copyright = "AlperKutay"
-extended-description = "TurboDL: a download manager with segmented downloads, video downloads and a browser extension."
+extended-description = "Segmented downloads, video downloads (HLS, DASH, pages through yt-dlp), Instagram, a browser extension and a command line (turbodl)."
 section = "net"
 priority = "optional"
-depends = "libc6, ca-certificates, libgl1 | libegl1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libxcursor1, libxrandr2, libxi6, xdg-utils"
+depends = "$auto, ca-certificates, libgl1 | libegl1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libxcursor1, libxrandr2, libxi6, xdg-utils"
 recommends = "zenity, google-chrome-stable | microsoft-edge-stable | chromium"
 maintainer-scripts = "../../packaging/linux/debian/"
 assets = [
     ["target/release/turbodl-app", "opt/TurboDL/", "755"],
     ["target/release/turbodl", "opt/TurboDL/", "755"],
     ["../../../build/ffmpeg-linux/ffmpeg", "opt/TurboDL/", "755"],
-    ["../../../.github/rust-preview/LICENSE.ffmpeg.txt", "opt/TurboDL/", "644"],
+    ["../../packaging/linux/LICENSE.ffmpeg.txt", "opt/TurboDL/", "644"],
     ["assets/fonts/OFL.txt", "opt/TurboDL/LICENSE.NotoSansSymbols2.txt", "644"],
     ["../../../apps/extension/dist/**/*", "opt/TurboDL/extension/", "644"],
     ["../../packaging/linux/turbodl-app.desktop", "usr/share/applications/", "644"],
-    ["../../target/packaging/turbodl-app.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
+    ["../../packaging/linux/turbodl-app.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
 ]

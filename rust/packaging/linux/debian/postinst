@@ -1,5 +1,5 @@
 #!/bin/sh
-# Draft from the packaging spike (cutover Task 6). On an upgrade from the Electron package (0.13.0 and older), its
+# On an upgrade from the Electron package (0.13.0 and older), its
 # postrm runs after this package's files are unpacked and removes the /usr/bin/turbodl-app alternative: this runs
 # last and puts it back (as the Electron package's after-install did).
 set -e
