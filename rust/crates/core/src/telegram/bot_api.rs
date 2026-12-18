@@ -46,6 +46,23 @@ pub enum TelegramErrorKind {
     Network,
 }
 
+impl TelegramErrorKind {
+    /// The kind as the TS names it (`badRequest`, …), for logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Unauthorized => "unauthorized",
+            Self::Conflict => "conflict",
+            Self::RateLimited => "rateLimited",
+            Self::NotModified => "notModified",
+            Self::NotFound => "notFound",
+            Self::TooLarge => "tooLarge",
+            Self::BadRequest => "badRequest",
+            Self::Server => "server",
+            Self::Network => "network",
+        }
+    }
+}
+
 /// What went wrong with a call, its text scrubbed of the token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TelegramError {
