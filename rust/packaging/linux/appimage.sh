@@ -1,12 +1,13 @@
 #!/bin/bash
 # Builds TurboDL-<version>-x86_64.AppImage with appimagetool.
-# Usage: appimage.sh <version> <appimagetool> <out dir>, run from the checkout's root after the release build,
-# `node scripts/fetch-ffmpeg.mjs` and the extension's build. The extension goes next to the exe (usr/bin/extension),
-# where the app looks for it. appimagetool runs extracted (no FUSE needed to build) and fetches its runtime.
+# Usage: appimage.sh <version> <tools dir> <out dir>, run from the checkout's root after the release build,
+# `node scripts/fetch-ffmpeg.mjs`, the extension's build and fetch-appimagetool.sh <tools dir>. The extension goes
+# next to the exe (usr/bin/extension), where the app looks for it. appimagetool runs extracted (no FUSE needed to
+# build) and embeds the pinned runtime from <tools dir>, never one it would download.
 set -euo pipefail
 
 version="$1"
-tool="$2"
+tools="$2"
 out="$3"
 here="$(cd "$(dirname "$0")" && pwd)"
 appdir="$out/TurboDL.AppDir"
@@ -29,6 +30,7 @@ ln -s usr/bin/turbodl-app "$appdir/AppRun"
 
 image="$out/TurboDL-$version-x86_64.AppImage"
 rm -f "$image"
-ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 VERSION="$version" "$tool" "$appdir" "$image"
+ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 VERSION="$version" "$tools/appimagetool" --runtime-file "$tools/runtime-x86_64" \
+  "$appdir" "$image"
 rm -rf "$appdir"
 ls -l "$image"
