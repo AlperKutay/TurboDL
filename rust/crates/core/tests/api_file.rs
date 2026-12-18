@@ -537,3 +537,36 @@ fn only_a_turbodl_user_data_naming_another_folder_is_another_data_folder() {
     #[cfg(windows)]
     assert!(!other(Some(base.join("turbodl-RUST").as_os_str())));
 }
+
+/// The app a client starts gets a session of its own (TS `detached: true`, Python `start_new_session`): it leaves the
+/// shell's session and terminal behind.
+#[cfg(target_os = "linux")]
+#[test]
+fn starts_the_app_in_a_session_of_its_own() {
+    use turbodl_core::launch::{Spawner, SystemSpawner, system_env};
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("sid");
+    let spec = ApiLaunch {
+        file: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!(
+                "echo $$ $(ps -o sid= -p $$) > '{}.tmp' && mv '{0}.tmp' '{0}'",
+                out.display()
+            ),
+        ],
+    };
+    SystemSpawner.spawn(&spec, &system_env()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !out.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child never wrote"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let text = std::fs::read_to_string(&out).unwrap();
+    let ids: Vec<&str> = text.split_whitespace().collect();
+    assert_eq!(ids.len(), 2, "{text:?}");
+    assert_eq!(ids[0], ids[1], "pid and session id");
+}

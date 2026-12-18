@@ -142,7 +142,7 @@ pub trait Spawner {
 }
 
 /// The real spawner: detached, no window, its stdio on the null device (the app must not hold on to the caller's
-/// pipes), in its own process group.
+/// pipes), in a process group (Windows) or session (unix) of its own.
 pub struct SystemSpawner;
 
 impl Spawner for SystemSpawner {
@@ -172,10 +172,20 @@ impl Spawner for SystemSpawner {
             };
             command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
         }
+        // a session of its own (TS `detached: true`, Python `start_new_session`): started from a shell, the app
+        // leaves its session and controlling terminal
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            command.process_group(0);
+            // SAFETY: only `setsid`, which is async-signal-safe, runs between fork and exec
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
         }
         // not waited for: it runs on after this process exits
         command.spawn().map(drop)
