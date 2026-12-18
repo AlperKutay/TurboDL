@@ -13,17 +13,24 @@
 //! - Errors: a rejected token ends the loop (`tokenRejected`); a conflict retries every 30 s; a 429 waits
 //!   `retry_after`; anything else is `offline`, backing off from 5 s, doubling up to a minute.
 //! - [`TelegramBot::stop`] ends the poll and every wait at once, drops what the outbox still holds, waits for the
-//!   loop, and writes the state file.
+//!   loop, and writes the state file. A call the outbox has in flight is not cut short (it ends within its request
+//!   cut-off and starts nothing after), as in TS. A started bot dropped without `stop` stops too.
+//! - A panic in the owner handling ends only that update (`update <id> failed: …`); one in the status callback is
+//!   logged (`status callback failed: …`); anything else that ends the loop is logged as `bot loop ended: …`.
+//! - An update whose id can't be read moves the offset past the batch's highest readable id; a batch that confirms
+//!   nothing at all is asked for again only after a pause, never in a tight loop.
 //!
 //! The token is scrubbed from every log line and status the bot gives.
 
 use std::error::Error as StdError;
 use std::future::{Future, ready};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Either};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -39,6 +46,7 @@ use crate::instagram::options::ProfileSaveOptions;
 use crate::instagram::profile_list::{ListWait, ProfileListView};
 use crate::jobs::job_record::{JobListener, Unsubscribe};
 use crate::jobs::model::{Job, JobRequest};
+use crate::jobs::registry::panic_text;
 use crate::store::JsonStore;
 
 /// How long Telegram holds a `getUpdates` when nothing comes, in seconds.
@@ -268,7 +276,12 @@ impl TelegramBot {
         tokio::spawn(async move {
             // fired however the loop ends, even if the task never runs
             let _finished = finished;
-            inner.run(owner).await;
+            if let Err(panic) = AssertUnwindSafe(Arc::clone(&inner).run(owner))
+                .catch_unwind()
+                .await
+            {
+                inner.log(&format!("bot loop ended: {}", panic_text(&*panic)));
+            }
         });
     }
 
@@ -288,6 +301,28 @@ impl TelegramBot {
     }
 }
 
+impl Drop for TelegramBot {
+    /// A started bot nobody stopped: its poll and waits end, and what the outbox holds is dropped.
+    fn drop(&mut self) {
+        let inner = &self.inner;
+        if inner.started.load(Ordering::SeqCst) && !inner.stopped.swap(true, Ordering::SeqCst) {
+            inner.outbox.close();
+            inner.cancel.cancel();
+            inner.persist_now();
+        }
+    }
+}
+
+/// An update's id: a whole number, also when written as `101.0`.
+fn update_id(raw: &Value) -> Option<i64> {
+    let id = raw.get("update_id")?;
+    id.as_i64().or_else(|| {
+        id.as_f64()
+            .filter(|f| f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_991.0)
+            .map(|f| f as i64)
+    })
+}
+
 impl Inner {
     fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
@@ -302,7 +337,9 @@ impl Inner {
     }
 
     fn log(&self, text: &str) {
-        self.host.log(&self.api.scrub(text));
+        let text = self.api.scrub(text);
+        // a broken logger must not stop the bot
+        let _ = catch_unwind(AssertUnwindSafe(|| self.host.log(&text)));
     }
 
     /// `chat_id` is the bound chat.
@@ -334,7 +371,9 @@ impl Inner {
             }
             status.current = state;
         }
-        self.host.status(state, report);
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| self.host.status(state, report))) {
+            self.log(&format!("status callback failed: {}", panic_text(&*panic)));
+        }
     }
 
     /// A call went through: the connection is fine again.
@@ -391,11 +430,18 @@ impl Inner {
             .get_updates(offset, POLL_TIMEOUT_S, &self.cancel)
             .await?;
         self.succeeded();
+        let highest = updates.iter().filter_map(update_id).max();
+        let before = offset;
+        let fetched = !updates.is_empty();
         for update in updates {
             if self.is_stopped() {
                 break;
             }
-            self.handle(update, owner, link).await;
+            self.handle(update, highest, owner, link).await;
+        }
+        if fetched && !self.is_stopped() && self.state().offset == before {
+            // nothing in it could be confirmed: Telegram would hand it back at once
+            self.sleep(BACKOFF_START_MS).await;
         }
         Ok(())
     }
@@ -494,16 +540,29 @@ impl Inner {
     }
 
     /// One update: the offset moves first, and is on disk before an update that gets handled.
-    async fn handle(&self, raw: Value, owner: &mut dyn OwnerHandler, link: &BotLink) {
+    /// `highest`: the highest id of the batch that reads.
+    async fn handle(
+        &self,
+        mut raw: Value,
+        highest: Option<i64>,
+        owner: &mut dyn OwnerHandler,
+        link: &BotLink,
+    ) {
         if self.is_stopped() {
             return;
         }
-        // without its id an update can't be confirmed (Telegram always sends one)
-        let Some(id) = raw.get("update_id").and_then(Value::as_i64) else {
+        // without its id an update can't be confirmed on its own (Telegram always sends one)
+        let Some(id) = update_id(&raw) else {
+            if let Some(highest) = highest {
+                let mut state = self.state();
+                state.offset = state.offset.max(highest.saturating_add(1));
+            }
+            self.save_state();
             return;
         };
         self.state().offset = id.saturating_add(1);
         self.save_state();
+        raw["update_id"] = Value::from(id);
         let update: Update = match serde_json::from_value(raw) {
             Ok(update) => update,
             Err(err) => {
@@ -531,7 +590,15 @@ impl Inner {
         }
         if let Some(update) = owner_update(&update, self.host.chat_id()) {
             self.persist_now();
-            if let Err(err) = owner.handle(update, link).await {
+            let failed = match AssertUnwindSafe(owner.handle(update, link))
+                .catch_unwind()
+                .await
+            {
+                Ok(Ok(())) => None,
+                Ok(Err(err)) => Some(err.to_string()),
+                Err(panic) => Some(panic_text(&*panic)),
+            };
+            if let Some(err) = failed {
                 self.log(&format!("update {id} failed: {err}"));
             }
         }
@@ -584,9 +651,9 @@ impl BotLink {
         self.inner.is_stopped()
     }
 
-    /// Fired when the bot stops.
-    pub fn cancel(&self) -> &CancellationToken {
-        &self.inner.cancel
+    /// A token fired when the bot stops, for the owner handling's own calls (cancelling it cancels only them).
+    pub fn cancel(&self) -> CancellationToken {
+        self.inner.cancel.child_token()
     }
 
     /// The bot's clock, epoch ms.

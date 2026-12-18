@@ -210,6 +210,12 @@ impl FakeTelegram {
         self.shared.changed.notify_waiters();
     }
 
+    /// Queues an update as it is, `update_id` and all (one Telegram would never send, for the bot's own checks).
+    pub fn push_raw(&self, update: Value) {
+        self.shared.data().queue.push(update);
+        self.shared.changed.notify_waiters();
+    }
+
     fn next_message_id(&self) -> i64 {
         let mut data = self.shared.data();
         data.message_id += 1;

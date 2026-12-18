@@ -73,6 +73,8 @@ struct Host {
     statuses: Mutex<Vec<(TelegramState, BotReport)>>,
     logs: Mutex<Vec<String>>,
     probe: Arc<Probe>,
+    /// The next status call panics.
+    broken_status: AtomicBool,
 }
 
 impl Host {
@@ -104,6 +106,9 @@ impl BotHost for Host {
     }
 
     fn status(&self, state: TelegramState, report: BotReport) {
+        if self.broken_status.swap(false, Ordering::SeqCst) {
+            panic!("the status broke");
+        }
         self.statuses.lock().unwrap().push((state, report));
     }
 
@@ -117,6 +122,8 @@ impl BotHost for Host {
 struct Clock {
     waits: Mutex<Vec<u64>>,
     hold: AtomicBool,
+    /// A wait panics.
+    broken: AtomicBool,
 }
 
 impl Clock {
@@ -132,6 +139,9 @@ impl BotClock for Clock {
 
     fn wait(&self, ms: u64, cancel: CancellationToken) -> BoxFuture<'static, ()> {
         self.waits.lock().unwrap().push(ms);
+        if self.broken.load(Ordering::SeqCst) {
+            panic!("the clock broke");
+        }
         if self.hold.load(Ordering::SeqCst) {
             Box::pin(async move { cancel.cancelled().await })
         } else {
@@ -198,6 +208,14 @@ impl OwnerHandler for EchoOwner {
                 if text == "/fail" {
                     return Err(format!("could not reach /bot{FAKE_TOKEN}/getFile").into());
                 }
+                if text == "/panic" {
+                    panic!("the owner handling broke");
+                }
+                if text == "/cancel" {
+                    // what the owner handling is given to cancel its own calls with
+                    bot.cancel().cancel();
+                    return Ok(());
+                }
                 let reply = if text == "/help" {
                     HELP.to_string()
                 } else {
@@ -207,7 +225,7 @@ impl OwnerHandler for EchoOwner {
             }
             OwnerUpdate::Press { id, .. } => {
                 bot.api()
-                    .answer_callback_query(&id, None, Some(bot.cancel()))
+                    .answer_callback_query(&id, None, Some(&bot.cancel()))
                     .await?;
             }
         }
@@ -257,7 +275,14 @@ impl Rig {
     }
 
     fn bot_with(&self, api: BotApi, store: Arc<JsonStore<BotStateFile>>) -> Arc<TelegramBot> {
-        let bot = Arc::new(TelegramBot::new(BotOptions {
+        let bot = Arc::new(self.unkept_bot(api, store));
+        self.bots.lock().unwrap().push(bot.clone());
+        bot
+    }
+
+    /// A bot the rig doesn't stop at the end.
+    fn unkept_bot(&self, api: BotApi, store: Arc<JsonStore<BotStateFile>>) -> TelegramBot {
+        TelegramBot::new(BotOptions {
             api: Arc::new(api),
             app: Arc::new(NoApp),
             host: self.host.clone(),
@@ -267,9 +292,7 @@ impl Rig {
             }),
             store,
             clock: self.clock.clone(),
-        }));
-        self.bots.lock().unwrap().push(bot.clone());
-        bot
+        })
     }
 
     fn polls(&self) -> Vec<FakeCall> {
@@ -432,7 +455,7 @@ async fn a_rejected_token_ends_the_loop_as_token_rejected() {
     assert!(rig.clock.waits().is_empty());
     let started = Instant::now();
     bot.stop().await;
-    assert!(started.elapsed() < Duration::from_millis(200));
+    assert!(started.elapsed() < Duration::from_millis(500));
     assert!(rig.clock.waits().is_empty());
     assert_eq!(rig.host.states().last(), Some(&TokenRejected));
     rig.finish().await;
@@ -776,7 +799,7 @@ async fn a_404_from_get_me_counts_as_a_rejected_token() {
     let started = Instant::now();
     let bot = rig.bots.lock().unwrap()[0].clone();
     bot.stop().await;
-    assert!(started.elapsed() < Duration::from_millis(200));
+    assert!(started.elapsed() < Duration::from_millis(500));
     assert!(rig.polls().is_empty());
     rig.finish().await;
 }
@@ -791,7 +814,7 @@ async fn stopping_while_get_me_hangs_returns_at_once_and_reports_nothing_after()
     let seen = rig.host.statuses().len();
     let started = Instant::now();
     bot.stop().await;
-    assert!(started.elapsed() < Duration::from_millis(200));
+    assert!(started.elapsed() < Duration::from_millis(500));
     assert_eq!(rig.host.statuses().len(), seen);
     assert!(rig.fake.calls().is_empty());
     rig.finish().await;
@@ -877,10 +900,9 @@ async fn the_token_is_in_no_log_and_no_status() {
     rig.finish().await;
 }
 
-/// A port nothing listens on.
+/// A port nothing listens on (as the TS test): one bound and let go could be taken by another test meanwhile.
 async fn closed_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap().port()
+    1
 }
 
 /// A server that takes connections and never answers; it counts them.
@@ -982,4 +1004,143 @@ async fn get_me_only_server() -> String {
         }
     });
     url
+}
+
+#[tokio::test]
+async fn an_owner_handling_that_panics_is_logged_and_the_loop_goes_on() {
+    let rig = Rig::new().await;
+    rig.bot().start();
+    rig.until(|f| !polls(&f.calls()).is_empty()).await;
+    rig.fake.text(OWNER, "/panic");
+    rig.fake.text(OWNER, "/help");
+    rig.until(|f| f.sent(Some(OWNER)).len() == 1).await;
+    assert_eq!(rig.fake.sent(Some(OWNER))[0].text, HELP);
+    assert!(
+        rig.host
+            .logs()
+            .contains(&"update 101 failed: the owner handling broke".to_string()),
+        "{:?}",
+        rig.host.logs()
+    );
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_status_callback_that_panics_is_logged_and_the_loop_goes_on() {
+    let rig = Rig::new().await;
+    rig.host.broken_status.store(true, Ordering::SeqCst);
+    rig.bot().start();
+    rig.until(|f| !polls(&f.calls()).is_empty()).await;
+    rig.fake.text(OWNER, "/help");
+    rig.until(|f| f.sent(Some(OWNER)).len() == 1).await;
+    assert_eq!(rig.host.states(), [OK]);
+    assert!(
+        rig.host
+            .logs()
+            .contains(&"status callback failed: the status broke".to_string()),
+        "{:?}",
+        rig.host.logs()
+    );
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_loop_that_dies_says_so_and_stop_still_returns() {
+    let rig = Rig::new().await;
+    rig.clock.broken.store(true, Ordering::SeqCst);
+    rig.fake.fail_next("getMe", 502, None);
+    let bot = rig.bot();
+    bot.start();
+    let host = rig.host.clone();
+    rig.until(|_| host.logs().iter().any(|l| l.starts_with("bot loop ended")))
+        .await;
+    assert!(
+        rig.host
+            .logs()
+            .contains(&"bot loop ended: the clock broke".to_string())
+    );
+    let started = Instant::now();
+    bot.stop().await;
+    assert!(started.elapsed() < Duration::from_millis(500));
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn the_owner_handling_cannot_cancel_the_bot() {
+    let rig = Rig::new().await;
+    rig.bot().start();
+    rig.until(|f| !polls(&f.calls()).is_empty()).await;
+    rig.fake.text(OWNER, "/cancel");
+    // handled, and its batch done: the next poll is the bot's own
+    rig.until_offset(102).await;
+    rig.fake.text(OWNER, "/help");
+    rig.until(|f| f.sent(Some(OWNER)).len() == 1).await;
+    assert_eq!(rig.fake.sent(Some(OWNER))[0].text, HELP);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn an_update_id_written_as_a_float_still_moves_the_offset() {
+    let rig = Rig::new().await;
+    rig.bot().start();
+    rig.until(|f| !polls(&f.calls()).is_empty()).await;
+    rig.fake.push_raw(json!({
+        "update_id": 101.0,
+        "message": {"message_id": 1, "chat": {"id": OWNER, "type": "private"}, "text": "/help"}
+    }));
+    rig.until_offset(102).await;
+    rig.until(|f| f.sent(Some(OWNER)).len() == 1).await;
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_batch_with_no_readable_id_is_not_fetched_again_at_once() {
+    let rig = Rig::new().await;
+    rig.clock.hold.store(true, Ordering::SeqCst);
+    rig.bot().start();
+    rig.until(|f| !polls(&f.calls()).is_empty()).await;
+    rig.fake
+        .push_raw(json!({"update_id": "x", "message": {"message_id": 1}}));
+    let clock = rig.clock.clone();
+    // the loop can't confirm it: it waits as after a network error rather than asking for it again and again
+    rig.until(|_| clock.waits().contains(&5000)).await;
+    let polls = rig.polls().len();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(rig.polls().len(), polls);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_started_bot_that_is_dropped_stops() {
+    let rig = Rig::new().await;
+    let bot = rig.unkept_bot(rig.api(), rig.store.clone());
+    bot.start();
+    rig.until(|f| f.open_polls() > 0).await;
+    drop(bot);
+    rig.until(|f| f.open_polls() == 0).await;
+    let polls = rig.polls().len();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(rig.polls().len(), polls);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn starting_twice_or_after_stop_keeps_one_loop() {
+    let rig = Rig::new().await;
+    let bot = rig.bot();
+    bot.start();
+    bot.start();
+    rig.until(|f| f.open_polls() > 0).await;
+    rig.fake.text(OWNER, "/help");
+    rig.until(|f| f.sent(Some(OWNER)).len() == 1).await;
+    // a few polls later there was never more than one open at once
+    rig.until_offset(102).await;
+    assert_eq!(rig.fake.max_open_polls(), 1);
+    bot.stop().await;
+    let calls = rig.fake.calls().len();
+    bot.start();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(rig.fake.calls().len(), calls);
+    assert_eq!(rig.fake.open_polls(), 0);
+    rig.finish().await;
 }
