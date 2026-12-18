@@ -1,0 +1,126 @@
+# The Windows installer's runner test (CI runners only: it installs, starts and removes real programs and writes the
+# user's registry and data folder; never run it on a real PC).
+#   1. the Electron TurboDL 0.13.0 installed silently and started (its data, launchers and browser registration);
+#   2. the new installer run silently while that copy runs: Electron's folder, keys and processes gone; the new
+#      folder, uninstall entry and Start Menu shortcut (AppUserModelID com.turbodl.app); the app started by the
+#      installer took over the data (marker), the native-host manifest names the new exe, bin\turbodl.exe is the new
+#      command; the data folder is still there;
+#   3. the installer run again over the running new app (an update);
+#   4. a silent uninstall: folder, entry, shortcut, Run value and processes gone, the data folder kept.
+# Every failed check is listed; the script exits 1 if there was one.
+param(
+  [Parameter(Mandatory)] [string] $ElectronSetup,
+  [Parameter(Mandatory)] [string] $Setup
+)
+$ErrorActionPreference = "Continue"
+
+$script:failures = @()
+function Check([bool] $ok, [string] $what) {
+  if ($ok) { Write-Host "  ok    $what" } else { Write-Host "  FAIL  $what"; $script:failures += $what }
+}
+function Wait-For([scriptblock] $condition, [int] $seconds) {
+  foreach ($i in 1..($seconds * 2)) {
+    if (& $condition) { return $true }
+    Start-Sleep -Milliseconds 500
+  }
+  return [bool](& $condition)
+}
+function Run-Setup([string] $file, [string[]] $arguments) {
+  $p = Start-Process -FilePath $file -ArgumentList $arguments -Wait -PassThru
+  return $p.ExitCode
+}
+function Processes-In([string] $dir, [string] $name) {
+  @(Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith("$dir\", "OrdinalIgnoreCase") })
+}
+function Shortcut-Id([string] $folder, [string] $name) {
+  $item = (New-Object -ComObject Shell.Application).Namespace($folder).ParseName($name)
+  if ($item) { $item.ExtendedProperty("System.AppUserModel.ID") } else { $null }
+}
+
+$electronGuid = "f67a3020-5c30-52e0-9f65-f2281b3c0783"
+$uninstall = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall"
+$electronDir = Join-Path $env:LOCALAPPDATA "Programs\@turbodldesktop"
+$app = Join-Path $env:LOCALAPPDATA "Programs\TurboDL"
+$exe = Join-Path $app "turbodl-app.exe"
+$data = Join-Path $env:APPDATA "TurboDL"
+$programs = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
+$lnk = Join-Path $programs "TurboDL.lnk"
+$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$newKey = Get-Item "$uninstall\*" -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like "*_is1" }
+if ($newKey -or (Test-Path $app) -or (Test-Path $data)) { throw "This runner already has a TurboDL: the test needs a clean user." }
+
+Write-Host "== 1. the Electron TurboDL 0.13.0"
+Check ((Run-Setup $ElectronSetup @("/S")) -eq 0) "Electron's installer exited 0"
+Check (Test-Path (Join-Path $electronDir "TurboDL.exe")) "Electron installed in $electronDir"
+Check (Test-Path "$uninstall\$electronGuid") "Electron's uninstall key"
+Start-Process -FilePath (Join-Path $electronDir "TurboDL.exe") | Out-Null
+$manifest = Join-Path $data "native-host\com.turbodl.host.json"
+Check (Wait-For { (Test-Path (Join-Path $data "Local State")) -and (Test-Path $manifest) -and (Test-Path (Join-Path $data "bin\turbodl.cfg")) } 90) "Electron made its data folder, browser launcher and command"
+Start-Sleep 3
+$electronFiles = @(Get-ChildItem $data -Name)
+Write-Host "  Electron's data folder: $($electronFiles -join ', ')"
+Write-Host "  Electron's manifest: $(Get-Content $manifest -Raw)"
+Check ((Processes-In $electronDir "TurboDL").Count -gt 0) "Electron is running (the installer must stop it)"
+
+Write-Host "== 2. the new installer, silent, over the running Electron app"
+$log = Join-Path $env:RUNNER_TEMP "turbodl-install.log"
+Check ((Run-Setup $Setup @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=`"$log`"")) -eq 0) "the installer exited 0"
+Get-Content $log -ErrorAction SilentlyContinue | Select-String -Pattern "Electron|Stopping|uninstaller|Removed|Not an" | ForEach-Object { Write-Host "  log: $($_.Line)" }
+Check ((Processes-In $electronDir "TurboDL").Count -eq 0) "no Electron process left"
+Check (-not (Test-Path $electronDir)) "Electron's folder is gone"
+Check (-not (Test-Path "$uninstall\$electronGuid")) "Electron's uninstall key is gone"
+Check (-not (Test-Path "HKCU:\Software\$electronGuid")) "Electron's own key is gone"
+Check (-not (Test-Path (Join-Path ([Environment]::GetFolderPath("Desktop")) "TurboDL.lnk"))) "Electron's desktop shortcut is gone"
+foreach ($file in "turbodl-app.exe", "turbodl.exe", "ffmpeg.exe", "ffmpeg.exe.LICENSE", "ffmpeg.exe.README", "LICENSE.NotoSansSymbols2.txt", "extension\manifest.json", "unins000.exe") {
+  Check (Test-Path (Join-Path $app $file)) "installed $file"
+}
+$entry = Get-Item "$uninstall\*" -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like "*_is1" } | Get-ItemProperty
+Check ($entry -and $entry.DisplayName -eq "TurboDL" -and $entry.InstallLocation -eq "$app\") "uninstall entry ($($entry.PSChildName): $($entry.DisplayName) $($entry.DisplayVersion))"
+Check (Test-Path $lnk) "Start Menu TurboDL.lnk"
+$id = Shortcut-Id $programs "TurboDL.lnk"
+Check ($id -eq "com.turbodl.app") "the shortcut's AppUserModelID is com.turbodl.app ($id)"
+$target = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk).TargetPath
+Check ($target -eq $exe) "the shortcut starts $exe ($target)"
+
+Check (Wait-For { (Processes-In $app "turbodl-app").Count -gt 0 } 30) "the installer started the new app"
+$marker = Join-Path $data "rust-migrated.json"
+Check (Wait-For { Test-Path $marker } 60) "the app took over the data folder (rust-migrated.json)"
+if (Test-Path $marker) { Write-Host "  marker: $(Get-Content $marker -Raw)" }
+Check (Wait-For { (Test-Path $manifest) -and ((Get-Content $manifest -Raw | ConvertFrom-Json).path -eq $exe) } 30) "the native-host manifest names $exe"
+$chrome = (Get-ItemProperty "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.turbodl.host" -ErrorAction SilentlyContinue)."(default)"
+Check ($chrome -eq $manifest) "Chrome's native-host key names the manifest ($chrome)"
+Check (-not (Test-Path (Join-Path $data "native-host\turbodl-host.bat"))) "Electron's browser launcher is gone"
+Check (-not (Test-Path (Join-Path $data "bin\turbodl.cfg"))) "Electron's command config is gone"
+$command = Join-Path $data "bin\turbodl.exe"
+Check ((Test-Path $command) -and ((Get-FileHash $command).Hash -eq (Get-FileHash (Join-Path $app "turbodl.exe")).Hash)) "bin\turbodl.exe is the new command"
+Check (Test-Path (Join-Path $data "electron-backup")) "electron-backup holds Electron's stores"
+$missing = @($electronFiles | Where-Object { $_ -notin @("instagram-session.bin", "telegram-token.bin") -and -not (Test-Path (Join-Path $data $_)) })
+Check ($missing.Count -eq 0) "the data folder kept Electron's files (missing: $($missing -join ', '))"
+& (Join-Path $app "turbodl.exe") --version
+Get-Content (Join-Path $data "crash.log") -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  crash.log: $_" }
+
+Write-Host "== 3. the installer again, over the running new app (an update)"
+$before = @(Processes-In $app "turbodl-app" | ForEach-Object { $_.Id })
+Check ((Run-Setup $Setup @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")) -eq 0) "the update exited 0"
+Check (Wait-For { @(Processes-In $app "turbodl-app" | Where-Object { $_.Id -notin $before }).Count -gt 0 } 30) "the update stopped the app and started the new one"
+Check (@(Processes-In $app "turbodl-app" | Where-Object { $_.Id -in $before }).Count -eq 0) "the old process is gone"
+
+Write-Host "== 4. silent uninstall"
+# as "Start TurboDL when the computer starts" writes it
+Set-ItemProperty $runKey -Name "TurboDL" -Value "`"$exe`" --hidden"
+$unins = Join-Path $app "unins000.exe"
+Check ((Run-Setup $unins @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")) -eq 0) "the uninstaller exited 0"
+# it goes on in a copy of itself from the temp folder
+Check (Wait-For { -not (Test-Path $app) } 60) "the install folder is gone"
+Check ((Processes-In $app "turbodl-app").Count -eq 0) "no TurboDL process left"
+Check (-not (Get-Item "$uninstall\*" -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like "*_is1" })) "the uninstall entry is gone"
+Check (-not (Test-Path $lnk)) "the Start Menu shortcut is gone"
+Check ($null -eq (Get-ItemProperty $runKey -Name "TurboDL" -ErrorAction SilentlyContinue)) "the Run value is gone"
+Check ((Test-Path $marker) -and (Test-Path (Join-Path $data "Local State")) -and (Test-Path $manifest)) "the data folder is kept"
+
+if ($script:failures.Count -gt 0) {
+  Write-Host "`n$($script:failures.Count) check(s) failed:"
+  $script:failures | ForEach-Object { Write-Host "  - $_" }
+  exit 1
+}
+Write-Host "`nAll checks passed."
