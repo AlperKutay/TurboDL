@@ -260,7 +260,9 @@ impl AppCore {
     }
 
     /// TS `instagramLogin`: the app's sign-in window, then the account as the app shows it. `Err` when no window
-    /// could be opened (no browser) or the app quits meanwhile.
+    /// could be opened (no browser) or the app quits meanwhile. The route answers an `Err` as TS answers a login that
+    /// throws: 500 with its text, so `turbodl instagram login` with no Chrome or Edge exits 5 (the Electron app always
+    /// had its own window, so TS never met this case).
     pub async fn instagram_login(&self) -> Result<InstagramLoginResult, String> {
         self.instagram_sign_in(None).await?;
         let account = self.instagram_account().await;

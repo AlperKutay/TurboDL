@@ -3,6 +3,11 @@
 //!
 //! Beyond the TS (map D4, the Electron launcher's check): when the program `launch` names is gone, starting it fails
 //! as not found, and the command says "TurboDL is not installed any more." at once instead of waiting 30 seconds.
+//!
+//! Stricter than TS and the Python client: [`read_api_file`] takes only a file shaped as the app writes it (a `port`
+//! that is null or a port number, `launch.args` all texts). TS took any file with a text `token` and a `launch`
+//! object, pinged, then started it. The app never writes anything else; a hand-edited file that differs reads as
+//! missing ("TurboDL hasn't been opened on this computer yet.").
 
 use std::io;
 use std::path::Path;
