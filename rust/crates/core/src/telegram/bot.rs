@@ -212,6 +212,9 @@ pub(super) struct Inner {
     /// The followed list as the bot last heard of it (what its message shows): a finished list that changes is a new
     /// list in its place.
     list_last: Mutex<Option<ProfileListView>>,
+    /// Held while the list message is re-attached, replaced or follows a change, so these never interleave (a change
+    /// can't flip `active` before recovery reads it, or edit a message that was just retired).
+    list_section: Mutex<()>,
     state: Mutex<BotStateFile>,
     status: Mutex<Status>,
     pub(super) jobs: JobFollower,
@@ -289,6 +292,7 @@ impl TelegramBot {
                 after_app_start: o.after_app_start,
                 resumed: AtomicBool::new(false),
                 list_last: Mutex::new(None),
+                list_section: Mutex::new(()),
                 state: Mutex::new(state),
                 status: Mutex::new(Status {
                     current: TelegramState::Off,
@@ -363,9 +367,10 @@ impl TelegramBot {
     /// thread): a new message, so the phone notifies.
     pub fn list_notice(&self, text: &str) {
         let inner = &self.inner;
-        if inner.is_stopped() || inner.host.chat_id().is_none() {
+        if inner.is_stopped() {
             return;
         }
+        // the bound chat is read on the bot's side, not on the app's thread
         let _ = inner.events.send(BotEvent::ListNotice(text.to_string()));
     }
 }
@@ -499,6 +504,7 @@ impl Inner {
 
     /// The list message the bot follows from now on.
     pub(super) fn list_opened(&self, chat_id: i64, message_id: i64, active: bool) {
+        let _list = lock(&self.list_section);
         let old = self.state().list;
         // the message followed until now would keep buttons that act on whatever list is there from now on
         if let Some(old) = old
@@ -516,6 +522,7 @@ impl Inner {
     }
 
     fn on_list_changed(&self, list: Option<ProfileListView>) {
+        let _list = lock(&self.list_section);
         if self.is_stopped() {
             return;
         }
@@ -626,8 +633,9 @@ impl Inner {
 
     /// Saves the state after the store's debounce.
     fn save_state(&self) {
-        let state = self.state().clone();
-        self.store.save(state);
+        // under the state's lock: saves reach the store in the order the state changed, whichever task makes them
+        let state = self.state();
+        self.store.save(state.clone());
     }
 
     /// Writes the state to disk now (ignored updates keep the debounced save).
@@ -777,6 +785,8 @@ impl Inner {
     /// anything for a chat that is no longer bound is dropped. The state is on disk at once afterwards, so a crash
     /// right after doesn't repeat the notices.
     fn resume(self: &Arc<Self>) {
+        // a list change that comes meanwhile waits until the list message is re-attached
+        let _list = lock(&self.list_section);
         if self.resumed.swap(true, Ordering::SeqCst) {
             return;
         }

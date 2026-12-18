@@ -785,6 +785,21 @@ async fn a_job_that_ended_before_its_summary_went_out_only_loses_its_stop_button
 
 #[tokio::test]
 async fn a_bot_restart_inside_one_app_run_follows_its_jobs_again_and_sends_no_restart_notice() {
+    a_bot_restart_inside_one_app_run().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bot_restart_inside_one_app_run_on_several_threads() {
+    a_bot_restart_inside_one_app_run().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_list_in_place_of_a_finished_one_on_several_threads() {
+    a_new_list_in_place_of_a_finished_one(true).await;
+}
+
+/// The jobs and the list of one app run, followed again by the next bot.
+async fn a_bot_restart_inside_one_app_run() {
     let rig = Rig::new().await;
     let app = FakeApp::new();
     let first = rig.start(&app).await;

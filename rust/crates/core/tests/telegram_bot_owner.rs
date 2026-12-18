@@ -188,6 +188,15 @@ async fn the_prompt_message_becomes_the_jobs_message_and_ends_with_a_summary_rep
 
 #[tokio::test]
 async fn ten_links_make_ten_jobs_and_ten_summaries() {
+    ten_links().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ten_links_make_ten_jobs_and_ten_summaries_on_several_threads() {
+    ten_links().await;
+}
+
+async fn ten_links() {
     let rig = Rig::new().await;
     let app = FakeApp::new();
     rig.start(&app).await;
