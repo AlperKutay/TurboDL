@@ -11,12 +11,16 @@
 //! or knows how many items it has (`progress.total`: a link's download is then in the app's list and resumes there;
 //! a deliberate divergence from TS, which waited for the first byte).
 
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use futures_util::FutureExt;
 use indexmap::IndexMap;
 
 use super::bot::Inner;
 use super::outbox::SendOpts;
+use super::panic_message;
 use super::state::OpenJob;
 use super::texts::{job_final_text, job_keyboard, job_summary, job_text};
 use crate::jobs::job_record::Unsubscribe;
@@ -159,10 +163,10 @@ impl JobFollower {
         match send {
             None => self.attach(bot, &id, message_id),
             Some(send) => {
-                let bot = Arc::clone(bot);
-                tokio::spawn(async move {
+                let task = Arc::clone(bot);
+                quietly(bot, async move {
                     let sent = send.await;
-                    bot.jobs.attach(&bot, &id, sent);
+                    task.jobs.attach(&task, &id, sent);
                 });
             }
         }
@@ -341,8 +345,9 @@ fn conclude(bot: &Arc<Inner>, f: Followed) {
             reply_to: message_id,
         },
     );
-    let bot = Arc::clone(bot);
-    tokio::spawn(async move {
+    let task = Arc::clone(bot);
+    quietly(bot, async move {
+        let bot = task;
         let sent = summary.await;
         // stopped before the summary went: the state file keeps the job, marked ended, so the next start takes the
         // Stop button off its message in case the final edit didn't go out either (it sends no summary of its own)
@@ -351,6 +356,19 @@ fn conclude(bot: &Arc<Inner>, f: Followed) {
         }
         if message_id.is_some() {
             bot.job_closed(&id);
+        }
+    });
+}
+
+/// Runs work in a task of its own; a panic in it is logged (TS: a failure is logged rather than left unhandled).
+fn quietly(bot: &Arc<Inner>, work: impl Future<Output = ()> + Send + 'static) {
+    let bot = Arc::clone(bot);
+    tokio::spawn(async move {
+        if let Err(panic) = AssertUnwindSafe(work).catch_unwind().await {
+            bot.log(&format!(
+                "following a job failed: {}",
+                panic_message(&*panic)
+            ));
         }
     });
 }

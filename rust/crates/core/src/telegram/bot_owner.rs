@@ -6,15 +6,18 @@
 //! download of a .txt, runs in a task of its own, so neither the poll loop nor `stop()` waits on Telegram.
 
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
+use futures_util::FutureExt;
 
 use super::bot::{BotClock, BotLink, HandleError, OwnerHandler};
 use super::bot_api::TelegramErrorKind;
 use super::gate::OwnerUpdate;
 use super::intent::{Command, Intent, read_intent};
 use super::outbox::SendOpts;
+use super::panic_message;
 use super::prompts::{
     ListPrompt, PressOutcome, ProfilePrompt, Prompt, Prompts, prompt_keyboard, prompt_text,
 };
@@ -67,7 +70,7 @@ fn say(bot: &BotLink, chat_id: i64, text: impl Into<String>) {
     drop(bot.send(chat_id, text, SendOpts::default()));
 }
 
-/// Runs work without holding up the poll loop or `stop()`; a failure is logged as `<what> failed: …`.
+/// Runs work without holding up the poll loop or `stop()`; a failure (or a panic) is logged as `<what> failed: …`.
 fn detach(
     bot: &BotLink,
     what: String,
@@ -75,9 +78,12 @@ fn detach(
 ) {
     let bot = bot.clone();
     tokio::spawn(async move {
-        if let Err(err) = work.await {
-            bot.log(&format!("{what} failed: {err}"));
-        }
+        let err = match AssertUnwindSafe(work).catch_unwind().await {
+            Ok(Ok(())) => return,
+            Ok(Err(err)) => err,
+            Err(panic) => panic_message(&*panic),
+        };
+        bot.log(&format!("{what} failed: {err}"));
     });
 }
 
@@ -215,7 +221,12 @@ impl BotOwner {
 
     /// Every press is answered, so the phone stops waiting; with a toast only when it is refused or fails.
     async fn on_press(&self, id: &str, chat_id: i64, message_id: i64, data: &str, bot: &BotLink) {
-        let toast = match self.pressed(chat_id, message_id, data, bot).await {
+        // a panic fails the press as an error does: its words are the toast
+        let pressed = AssertUnwindSafe(self.pressed(chat_id, message_id, data, bot))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|panic| Err(panic_message(&*panic)));
+        let toast = match pressed {
             Ok(toast) => toast,
             Err(err) => {
                 let toast = bot.scrub(&err);
@@ -451,16 +462,17 @@ fn show_list(chat_id: i64, bot: &BotLink) -> bool {
             reply_to: None,
         },
     );
-    let bot = bot.clone();
-    tokio::spawn(async move {
+    let task = bot.clone();
+    detach(bot, "showing the list".into(), async move {
         let Some(message_id) = sent.await else {
-            return;
+            return Ok(());
         };
-        if bot.is_stopped() {
-            return;
+        if task.is_stopped() {
+            return Ok(());
         }
-        let active = is_active(bot.app().list().as_ref());
-        bot.list_opened(chat_id, message_id, active);
+        let active = is_active(task.app().list().as_ref());
+        task.list_opened(chat_id, message_id, active);
+        Ok(())
     });
     true
 }

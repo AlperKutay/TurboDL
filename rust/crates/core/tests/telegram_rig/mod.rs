@@ -60,6 +60,8 @@ pub struct FakeApp {
     pub gone: Mutex<HashSet<String>>,
     /// Called inside `start_list`, after the list started (the app tells the bot of every change).
     pub on_start_list: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// `continue_list` panics with this.
+    pub continue_panics: Mutex<Option<&'static str>>,
 }
 
 impl FakeApp {
@@ -122,6 +124,7 @@ impl FakeApp {
             refuse: Mutex::default(),
             gone: Mutex::default(),
             on_start_list: Mutex::default(),
+            continue_panics: Mutex::default(),
         })
     }
 
@@ -254,6 +257,10 @@ impl BotApp for FakeApp {
 
     async fn continue_list(&self) -> Result<(), String> {
         self.list_calls.lock().unwrap().push("continue");
+        let panics = *self.continue_panics.lock().unwrap();
+        if let Some(text) = panics {
+            panic!("{text}");
+        }
         self.continue_result.lock().unwrap().clone()
     }
 

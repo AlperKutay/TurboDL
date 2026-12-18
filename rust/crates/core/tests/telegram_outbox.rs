@@ -949,3 +949,18 @@ async fn settled<T>(call: impl std::future::Future<Output = T>) -> T {
         .await
         .expect("the call never settled")
 }
+
+#[test]
+fn a_worker_whose_runtime_goes_away_unpolled_leaves_the_outbox_idle() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let rig = Rig::new();
+    let outbox = runtime.block_on(async { rig.outbox() });
+    // queued from outside the runtime: its worker is spawned there but never polled
+    drop(outbox.send(1, "never", plain()));
+    assert!(outbox.is_working());
+    drop(runtime);
+    assert!(!outbox.is_working());
+}

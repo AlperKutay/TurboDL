@@ -47,6 +47,7 @@ use super::bot_owner::BotOwner;
 use super::bot_owner::is_active;
 use super::gate::{OwnerUpdate, owner_update, pairing_start};
 use super::outbox::{Editing, Outbox, OutboxEnv, SendOpts, Sending};
+use super::panic_message;
 use super::state::{BotStateFile, EMPTY_STATE, ListMessage, OpenJob};
 use super::texts::{
     HELP, LIST_CLOSED, MAX_TEXT, PAIRED, RESTARTED_LINK, RESTARTED_PROFILE, RESTARTED_UNSTARTED,
@@ -57,8 +58,7 @@ use crate::api::{ApiInfo, ParsedListRequest};
 use crate::instagram::options::ProfileSaveOptions;
 use crate::instagram::profile_list::{ListState, ListWait, ProfileListView};
 use crate::jobs::job_record::{JobListener, Unsubscribe};
-use crate::jobs::model::{Job, JobEvent, JobRequest};
-use crate::jobs::registry::panic_text;
+use crate::jobs::model::{Job, JobEvent, JobEventBody, JobRequest};
 use crate::store::JsonStore;
 
 /// How long Telegram holds a `getUpdates` when nothing comes, in seconds.
@@ -209,6 +209,11 @@ pub(super) struct Inner {
     started: AtomicBool,
     /// Fired once the loop has ended.
     finished: CancellationToken,
+    /// Fired once the events task has ended.
+    events_finished: CancellationToken,
+    /// Set (under the state's lock) once `stop()` wrote the state for the last time: the bot writes it no more, as
+    /// the next bot shares the file.
+    store_closed: AtomicBool,
     after_app_start: bool,
     /// What the last run left open has been taken up (once per bot).
     resumed: AtomicBool,
@@ -294,6 +299,8 @@ impl TelegramBot {
                 stopped: AtomicBool::new(false),
                 started: AtomicBool::new(false),
                 finished: CancellationToken::new(),
+                events_finished: CancellationToken::new(),
+                store_closed: AtomicBool::new(false),
                 after_app_start: o.after_app_start,
                 resumed: AtomicBool::new(false),
                 list_last: Mutex::new(None),
@@ -324,7 +331,13 @@ impl TelegramBot {
             return;
         };
         if let Some(events) = lock(&inner.events_rx).take() {
-            tokio::spawn(Arc::clone(inner).run_events(events));
+            // fired however the events task ends, even if it never runs
+            let done = inner.events_finished.clone().drop_guard();
+            let events_inner = Arc::clone(inner);
+            tokio::spawn(async move {
+                let _done = done;
+                events_inner.run_events(events).await;
+            });
         }
         let inner = Arc::clone(inner);
         tokio::spawn(async move {
@@ -334,7 +347,7 @@ impl TelegramBot {
                 .catch_unwind()
                 .await
             {
-                inner.log(&format!("bot loop ended: {}", panic_text(&*panic)));
+                inner.log(&format!("bot loop ended: {}", panic_message(&*panic)));
             }
         });
     }
@@ -351,8 +364,10 @@ impl TelegramBot {
         }
         if inner.started.load(Ordering::SeqCst) {
             inner.finished.cancelled().await;
+            // what the app told before the stop is marked (a job's end) before the last write
+            inner.events_finished.cancelled().await;
         }
-        inner.persist_now();
+        inner.close_store();
     }
 }
 
@@ -454,11 +469,18 @@ impl Inner {
         loop {
             let event = tokio::select! {
                 biased;
-                _ = self.cancel.cancelled() => return,
+                _ = self.cancel.cancelled() => {
+                    self.mark_queued_ends(&mut events);
+                    return;
+                }
                 event = events.recv() => match event {
                     Some(event) => event,
                     None => return,
                 },
+            };
+            let what = match event {
+                BotEvent::Job(_) => "following a job",
+                BotEvent::ListChanged(_) | BotEvent::ListNotice(_) => "showing the list",
             };
             let handled = catch_unwind(AssertUnwindSafe(|| match event {
                 BotEvent::Job(event) => self.jobs.hear(&self, &event),
@@ -466,8 +488,39 @@ impl Inner {
                 BotEvent::ListNotice(text) => self.on_list_notice(&text),
             }));
             if let Err(panic) = handled {
-                self.log(&format!("following a job failed: {}", panic_text(&*panic)));
+                self.log(&format!("{what} failed: {}", panic_message(&*panic)));
             }
+        }
+    }
+
+    /// The bot stopped: a job's end the app told before it, still queued, marks the job's entry as ended (TS marked it
+    /// as it came), so a restart doesn't call the job unfinished. Nothing else is acted on.
+    fn mark_queued_ends(&self, events: &mut mpsc::UnboundedReceiver<BotEvent>) {
+        let mut marked = false;
+        while let Ok(event) = events.try_recv() {
+            if let BotEvent::Job(JobEvent {
+                job_id,
+                body: JobEventBody::End { .. },
+            }) = event
+            {
+                marked |= self.mark_job(&job_id, |job| !std::mem::replace(&mut job.ended, true));
+            }
+        }
+        if marked {
+            self.save_state();
+            self.persist_now();
+        }
+    }
+
+    /// The last write of the state: from here on the bot leaves the file alone.
+    fn close_store(&self) {
+        {
+            // under the state's lock, as every save: none comes in between
+            let _state = self.state();
+            self.store_closed.store(true, Ordering::SeqCst);
+        }
+        if let Err(err) = self.store.flush() {
+            self.log(&format!("could not save the bot state: {err}"));
         }
     }
 
@@ -651,11 +704,17 @@ impl Inner {
     fn save_state(&self) {
         // under the state's lock: saves reach the store in the order the state changed, whichever task makes them
         let state = self.state();
+        if self.store_closed.load(Ordering::SeqCst) {
+            return;
+        }
         self.store.save(state.clone());
     }
 
     /// Writes the state to disk now (ignored updates keep the debounced save).
     fn persist_now(&self) {
+        if self.store_closed.load(Ordering::SeqCst) {
+            return;
+        }
         if let Err(err) = self.store.flush() {
             self.log(&format!("could not save the bot state: {err}"));
         }
@@ -673,7 +732,10 @@ impl Inner {
             status.current = state;
         }
         if let Err(panic) = catch_unwind(AssertUnwindSafe(|| self.host.status(state, report))) {
-            self.log(&format!("status callback failed: {}", panic_text(&*panic)));
+            self.log(&format!(
+                "status callback failed: {}",
+                panic_message(&*panic)
+            ));
         }
     }
 
@@ -1004,7 +1066,7 @@ impl Inner {
             {
                 Ok(Ok(())) => None,
                 Ok(Err(err)) => Some(err.to_string()),
-                Err(panic) => Some(panic_text(&*panic)),
+                Err(panic) => Some(panic_message(&*panic)),
             };
             if let Some(err) = failed {
                 self.log(&format!("update {id} failed: {err}"));

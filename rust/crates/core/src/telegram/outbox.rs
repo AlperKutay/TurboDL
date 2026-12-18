@@ -28,8 +28,8 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use super::bot_api::{BotApi, TelegramError, TelegramErrorKind};
+use super::panic_message;
 use super::types::Keyboard;
-use crate::jobs::registry::panic_text;
 
 /// Minimum time between two calls to Telegram, in ms.
 pub const GAP_MS: i64 = 1000;
@@ -298,6 +298,7 @@ impl Outbox {
     /// Queues a message; its id once sent, None when it was dropped or failed (or the outbox is closed).
     pub fn send(&self, chat_id: i64, text: impl Into<String>, opts: SendOpts) -> Sending {
         let (settle, settled) = oneshot::channel();
+        let mut start = None;
         {
             let mut st = self.shared.lock();
             if !st.closed {
@@ -307,8 +308,11 @@ impl Outbox {
                     opts,
                     settle,
                 });
-                self.shared.kick(&mut st);
+                start = self.shared.kick(&mut st);
             }
+        }
+        if let Some(start) = start {
+            start.spawn();
         }
         Sending(settled)
     }
@@ -325,6 +329,7 @@ impl Outbox {
     ) -> Editing {
         let key = (chat_id, message_id);
         let (settle, settled) = oneshot::channel();
+        let mut start = None;
         {
             let mut st = self.shared.lock();
             if !st.closed && !st.gone.contains(&key) {
@@ -354,8 +359,11 @@ impl Outbox {
                         settles: vec![settle],
                     }),
                 }
-                self.shared.kick(&mut st);
+                start = self.shared.kick(&mut st);
             }
+        }
+        if let Some(start) = start {
+            start.spawn();
         }
         Editing(settled)
     }
@@ -408,29 +416,32 @@ impl Shared {
         let _ = catch_unwind(AssertUnwindSafe(|| self.env.log(text)));
     }
 
-    /// A new call: ends the worker's idle wait, or starts a worker. With no runtime at hand the call waits in the queue
-    /// for the next one that has.
-    fn kick(self: &Arc<Self>, st: &mut State) {
+    /// A new call: ends the worker's idle wait, or gives a worker to start (once the state's lock is let go). With no
+    /// runtime at hand the call waits in the queue for the next one that has.
+    fn kick(self: &Arc<Self>, st: &mut State) -> Option<WorkerStart> {
         if let Some(wake) = st.wake.take() {
             let _ = wake.send(());
         }
         if st.running {
-            return;
+            return None;
         }
-        let Some(runtime) = self.runtime.clone().or_else(|| Handle::try_current().ok()) else {
-            return;
-        };
+        let runtime = self
+            .runtime
+            .clone()
+            .or_else(|| Handle::try_current().ok())?;
         st.running = true;
-        // a task of its own: calls made before the caller yields still coalesce
-        runtime.spawn(Arc::clone(self).run());
+        Some(WorkerStart {
+            runtime,
+            // made before the task: however the task ends, even never polled (its runtime going away), the next call
+            // starts another and the call in hand ends
+            worker: Worker {
+                shared: Arc::clone(self),
+                done: false,
+            },
+        })
     }
 
-    async fn run(self: Arc<Self>) {
-        // however the worker ends (its runtime going away), the next call starts another and the call in hand ends
-        let mut worker = Worker {
-            shared: Arc::clone(&self),
-            done: false,
-        };
+    async fn run(self: Arc<Self>, mut worker: Worker) {
         loop {
             self.drain().await;
             // an error ends a drain early: go on with what is left
@@ -449,7 +460,7 @@ impl Shared {
             .catch_unwind()
             .await
             // an API call or the clock panicked: as an error, it ends the call in hand
-            .unwrap_or_else(|panic| Err(panic_text(&*panic)));
+            .unwrap_or_else(|panic| Err(panic_message(&*panic)));
         if let Err(err) = drained {
             // a wait failed: the call in hand ends (a send with None) and the later calls go on
             let victim = {
@@ -674,6 +685,19 @@ impl Shared {
                 }
             }
         }
+    }
+}
+
+/// A worker to start in a task of its own: calls made before the caller yields still coalesce.
+struct WorkerStart {
+    runtime: Handle,
+    worker: Worker,
+}
+
+impl WorkerStart {
+    fn spawn(self) {
+        let shared = Arc::clone(&self.worker.shared);
+        self.runtime.spawn(shared.run(self.worker));
     }
 }
 

@@ -886,3 +886,42 @@ async fn a_jobs_end_heard_as_its_entry_opens_is_not_lost() {
     .await;
     rig.finish().await;
 }
+
+#[tokio::test]
+async fn a_jobs_end_still_queued_at_stop_is_marked_and_nothing_is_written_after() {
+    let rig = Rig::new().await;
+    let app = FakeApp::new();
+    let bot = rig.start(&app).await;
+    rig.fake.text(OWNER, "https://example.com/a.zip");
+    rig.until_state(|s| s["jobs"].as_array().unwrap().len() == 1)
+        .await;
+    let record = app.record("job1");
+    // its end is still on its way to the bot when the app's quit stops the bot
+    record.start();
+    record.end(JobOutcome::done());
+    bot.stop().await;
+    assert_eq!(rig.state()["jobs"][0]["ended"], json!(true));
+    // the stopped bot never writes the state again (the next bot shares the file)
+    let file = rig.dir.path().join("telegram-state.json");
+    std::fs::remove_file(&file).unwrap();
+    settle().await;
+    assert!(!file.exists());
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_button_whose_handling_panics_is_still_answered_with_why() {
+    let rig = Rig::new().await;
+    let app = FakeApp::new();
+    rig.start(&app).await;
+    *app.continue_panics.lock().unwrap() = Some("the app broke");
+    assert_eq!(rig.press(1, "lc").await.as_deref(), Some("the app broke"));
+    assert!(
+        rig.host
+            .logs()
+            .contains(&"button lc failed: the app broke".to_string()),
+        "{:?}",
+        rig.host.logs()
+    );
+    rig.finish().await;
+}
