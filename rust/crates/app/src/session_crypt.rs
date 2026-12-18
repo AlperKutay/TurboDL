@@ -9,9 +9,11 @@
 //!
 //! The Telegram bot's token is sealed the same way under a key of its own ([`KeyringCrypt::telegram`], account
 //! [`TELEGRAM_KEY_ACCOUNT`]), so an Instagram sign-out (which forgets the session key) never makes the token
-//! unreadable. Its writes go through a lock of its own, and its reads take none: a keyring read that hangs (the
-//! token store gives up on it after 5 s, leaving the thread behind) then holds up neither Instagram's session nor a
-//! later token save.
+//! unreadable. Its writes (making or forgetting the key) go through the same process-wide lock as Instagram's calls,
+//! so no two keyring writes of the process ever run at once, whatever their entries; its reads take no lock, so an
+//! Instagram call that hangs never holds up the token's read, and a token read that hangs (the token store gives up
+//! on it after 5 s, leaving the thread behind) holds up nothing (D-T1's own lock, narrowed to the reads: whether the
+//! Credential Manager's lost updates also hit writes to different entries is unknown, so they are kept apart).
 
 use std::io;
 use std::sync::Mutex;
@@ -30,11 +32,10 @@ pub const TELEGRAM_KEY_ACCOUNT: &str = "telegram-token-key";
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 
-/// Every keyring call of the process goes through this lock: Windows Credential Manager loses updates when several
-/// threads write at once.
+/// Every Instagram session keyring call and every keyring write of the process goes through this lock: Windows
+/// Credential Manager loses updates when several threads write at once. Only the Telegram token key's reads go
+/// without it.
 static STORE: Mutex<()> = Mutex::new(());
-/// The Telegram token key's writes: apart from [`STORE`], so Instagram's keyring calls never hold them up.
-static TELEGRAM_STORE: Mutex<()> = Mutex::new(());
 
 fn take(lock: &'static Mutex<()>) -> std::sync::MutexGuard<'static, ()> {
     lock.lock().unwrap_or_else(|e| e.into_inner())
@@ -97,7 +98,7 @@ impl KeyringCrypt {
         }
     }
 
-    /// The Telegram bot token's key: its own account, its own write lock, reads without a lock.
+    /// The Telegram bot token's key: its own account, writes under the process-wide lock, reads without a lock.
     pub fn telegram() -> Self {
         Self::telegram_entry(KEYRING_SERVICE, TELEGRAM_KEY_ACCOUNT)
     }
@@ -106,7 +107,7 @@ impl KeyringCrypt {
         Self {
             service: service.into(),
             account: account.into(),
-            lock: &TELEGRAM_STORE,
+            lock: &STORE,
             lock_reads: false,
         }
     }
@@ -213,21 +214,17 @@ mod tests {
     }
 
     #[test]
-    fn the_telegram_key_has_its_own_account_and_lock_and_reads_take_none() {
+    fn the_telegram_key_has_its_own_account_writes_under_the_process_lock_and_reads_take_none() {
         let telegram = KeyringCrypt::telegram();
         assert_eq!(telegram.service, KEYRING_SERVICE);
         assert_eq!(telegram.account, TELEGRAM_KEY_ACCOUNT);
         assert_ne!(TELEGRAM_KEY_ACCOUNT, SESSION_KEY_ACCOUNT);
-        assert!(std::ptr::eq(telegram.lock, &TELEGRAM_STORE));
-        let session = KeyringCrypt::new();
-        assert!(std::ptr::eq(session.lock, &STORE));
+        // every keyring write of the process, the token key's too, one at a time
+        assert!(std::ptr::eq(telegram.lock, &STORE));
+        assert!(std::ptr::eq(KeyringCrypt::new().lock, &STORE));
         // Instagram's keyring call that hangs holds STORE: the token's reads never wait for it
         let _hung_instagram_read = take(&STORE);
         assert!(telegram.read_lock().is_none());
-        // and a token read that hangs holds no lock at all, so a later token save isn't held up by it
-        let _token_write = TELEGRAM_STORE
-            .try_lock()
-            .expect("the token's write lock is free");
     }
 
     #[test]
