@@ -523,10 +523,15 @@ async fn follows_several_links_and_exits_with_the_code_that_comes_first_in_the_o
         j.reason = Some(JobReason::SignInRequired);
     });
     assert_eq!(c.done().await, 1);
-    assert_eq!(
-        c.stdout(),
-        format!("{}\n{}\n", file("2.bin"), file("1.bin"))
-    );
+    // each job has a stream of its own, so the two saved files may be printed in either order
+    let stdout = c.stdout();
+    let mut printed: Vec<&str> = stdout.lines().collect();
+    printed.sort_unstable();
+    let (one, two) = (file("1.bin"), file("2.bin"));
+    let mut expected = vec![one.as_str(), two.as_str()];
+    expected.sort_unstable();
+    assert_eq!(printed, expected);
+    assert!(stdout.ends_with('\n'));
 }
 
 #[tokio::test]
