@@ -9,6 +9,11 @@ use serde::Serializer;
 /// 2^64: no wider integer goes into serde_json's `Value`.
 const TWO_TO_64: f64 = 18_446_744_073_709_551_616.0;
 
+/// For `#[serde(serialize_with = "...")]` on an `f64`.
+pub fn plain<S: Serializer>(value: &f64, s: S) -> Result<S::Ok, S::Error> {
+    number(*value, s)
+}
+
 /// For `#[serde(serialize_with = "...")]` on an `Option<f64>`.
 pub fn option<S: Serializer>(value: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
     match value {

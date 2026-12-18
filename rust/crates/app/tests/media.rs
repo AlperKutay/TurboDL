@@ -438,7 +438,7 @@ async fn sends_an_hls_item_to_ytdlp_when_no_quality_of_it_could_be_read() {
     assert_eq!(
         rec["ytdlp"]["cookies"],
         json!([{ "domain": "cdn.example", "hostOnly": true, "path": "/", "secure": true,
-                 "expires": 0.0, "name": "c", "value": "2" }])
+                 "expires": 0, "name": "c", "value": "2" }])
     );
 }
 

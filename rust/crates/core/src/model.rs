@@ -462,7 +462,8 @@ pub struct BrowserCookie {
     pub host_only: bool,
     pub path: String,
     pub secure: bool,
-    /// Unix seconds; 0 = session cookie.
+    /// Unix seconds; 0 = session cookie. Written as the TS writes it (`1800000000`, not `1800000000.0`).
+    #[serde(serialize_with = "crate::js_number::plain")]
     pub expires: f64,
     pub name: String,
     pub value: String,
