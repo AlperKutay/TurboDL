@@ -319,15 +319,45 @@ fn the_api_token_carries_over() {
 }
 
 /// A store of the copied folder, when it is there.
-fn copied(dir: &Path, name: &str) -> Option<Value> {
-    let text = fs::read_to_string(dir.join(name)).ok()?;
-    Some(serde_json::from_str(&text).unwrap_or_else(|err| panic!("{name} isn't JSON: {err}")))
+/// What the rehearsal read whole, and every failure (all of them, not only the first).
+#[derive(Default)]
+struct Rehearsal {
+    read: Vec<String>,
+    failures: Vec<String>,
+}
+
+impl Rehearsal {
+    /// A store of the copied folder as JSON, when it is there.
+    fn json(&mut self, dir: &Path, name: &str) -> Option<Value> {
+        let text = fs::read_to_string(dir.join(name)).ok()?;
+        match serde_json::from_str(&text) {
+            Ok(value) => Some(value),
+            Err(err) => {
+                self.failures.push(format!("{name} isn't JSON: {err}"));
+                None
+            }
+        }
+    }
+
+    fn check(&mut self, ok: bool, what: impl FnOnce() -> String) {
+        if !ok {
+            self.failures.push(what());
+        }
+    }
+
+    /// `value` written back as `stored`, else a failure naming `what`.
+    fn same(&mut self, value: Value, stored: &Value, what: &str) {
+        self.check(&value == stored, || {
+            format!("{what} doesn't write back the same: {value} vs {stored}")
+        });
+    }
 }
 
 /// The owner's rehearsal before the switch: copy `settings.json`, `state.json`, `telegram-state.json`,
 /// `instagram-*.json`, `api.json` and `instagram-backups/` of the Electron app's data folder to a temp folder, then
-/// `TURBODL_REHEARSE_DIR=<copy> cargo test -p turbodl-core --test electron_profile -- --ignored`. Every store there
-/// must read whole and write back as the same JSON. Only reads; refuses the real data folders.
+/// `TURBODL_REHEARSE_DIR=<absolute path of the copy> cargo test -p turbodl-core --test electron_profile -- --ignored
+/// --nocapture`. Every store there must read whole and write back as the same JSON; every failure is listed. Only
+/// reads; refuses the real data folders.
 #[test]
 #[ignore = "reads a copy of a real Electron data folder named by TURBODL_REHEARSE_DIR"]
 fn rehearse_a_copied_electron_folder() {
@@ -335,7 +365,7 @@ fn rehearse_a_copied_electron_folder() {
         .map(PathBuf::from)
         .expect("TURBODL_REHEARSE_DIR names a copy of the Electron app's data folder");
     let dir = dir.canonicalize().expect("the copy is there");
-    // compared as text: the real folders themselves are never looked at
+    // the real folders' paths, as written and resolved (a symlinked config folder, a junction): never the copy's
     let key = |path: &Path| {
         let text = path.to_string_lossy().replace('\\', "/").to_lowercase();
         text.trim_start_matches("//?/")
@@ -344,105 +374,136 @@ fn rehearse_a_copied_electron_folder() {
     };
     if let Some(root) = default_data_root() {
         for name in [DATA_DIR_NAME, DEV_DATA_DIR_NAME] {
-            assert_ne!(
-                key(&root.join(name)),
-                key(&dir),
+            let real = root.join(name);
+            let resolved = real.canonicalize().ok();
+            assert!(
+                key(&real) != key(&dir)
+                    && resolved
+                        .as_deref()
+                        .is_none_or(|real| key(real) != key(&dir)),
                 "a copy, never the real folder"
             );
         }
     }
-    let mut read = Vec::new();
-    if let Some(stored) = copied(&dir, "settings.json") {
+    let mut r = Rehearsal::default();
+    if let Some(stored) = r.json(&dir, "settings.json") {
         let settings = normalize_settings(&stored, &Settings::defaults(Path::new("D:/elsewhere")));
-        assert_eq!(
+        r.same(
             serde_json::to_value(&settings).unwrap(),
-            stored,
-            "settings.json"
+            &stored,
+            "settings.json",
         );
-        read.push("settings.json".to_string());
+        r.read.push("settings.json".to_string());
     }
-    if let Some(stored) = copied(&dir, "state.json") {
-        let rows = stored["downloads"]
-            .as_array()
-            .expect("state.json has its downloads");
-        for row in rows {
-            let record: DownloadRecord = serde_json::from_value(row.clone())
-                .unwrap_or_else(|err| panic!("a row that wouldn't read ({err}): {}", row["id"]));
-            assert_eq!(
-                &serde_json::to_value(&record).unwrap(),
-                row,
-                "{}",
-                record.id
-            );
+    if let Some(stored) = r.json(&dir, "state.json") {
+        let rows = stored["downloads"].as_array().cloned().unwrap_or_default();
+        r.check(stored["downloads"].is_array(), || {
+            "state.json has no downloads list".to_string()
+        });
+        for row in &rows {
+            match serde_json::from_value::<DownloadRecord>(row.clone()) {
+                Ok(record) => r.same(
+                    serde_json::to_value(&record).unwrap(),
+                    row,
+                    &format!("state.json row {}", record.id),
+                ),
+                Err(err) => r
+                    .failures
+                    .push(format!("state.json row {} wouldn't read: {err}", row["id"])),
+            }
         }
-        read.push(format!("state.json ({} rows)", rows.len()));
+        r.read.push(format!("state.json ({} rows)", rows.len()));
     }
-    if let Some(stored) = copied(&dir, "telegram-state.json") {
-        let state = BotStateFile::from_json(&stored).expect("telegram-state.json reads");
-        assert_eq!(
-            serde_json::to_value(&state).unwrap(),
-            stored,
-            "telegram-state.json"
-        );
-        read.push("telegram-state.json".to_string());
+    if let Some(stored) = r.json(&dir, "telegram-state.json") {
+        match BotStateFile::from_json(&stored) {
+            Some(state) => r.same(
+                serde_json::to_value(&state).unwrap(),
+                &stored,
+                "telegram-state.json",
+            ),
+            None => r
+                .failures
+                .push("telegram-state.json wouldn't read".to_string()),
+        }
+        r.read.push("telegram-state.json".to_string());
     }
-    if let Some(stored) = copied(&dir, "instagram-profile-list.json") {
-        let list = profile_list_from_json(&stored).expect("instagram-profile-list.json reads");
-        assert_eq!(
-            serde_json::to_value(&list).unwrap(),
-            stored,
-            "instagram-profile-list.json"
-        );
-        read.push("instagram-profile-list.json".to_string());
+    if let Some(stored) = r.json(&dir, "instagram-profile-list.json") {
+        match profile_list_from_json(&stored) {
+            Some(list) => r.same(
+                serde_json::to_value(&list).unwrap(),
+                &stored,
+                "instagram-profile-list.json",
+            ),
+            None => r
+                .failures
+                .push("instagram-profile-list.json wouldn't read".to_string()),
+        }
+        r.read.push("instagram-profile-list.json".to_string());
     }
-    if let Some(stored) = copied(&dir, "instagram-profiles.json") {
+    if let Some(stored) = r.json(&dir, "instagram-profiles.json") {
         let ledgers = LedgerStore::new(dir.join("instagram-backups"));
         let listed = ProfileIndex::new(dir.join("instagram-profiles.json"), ledgers).list();
-        let rows = stored
-            .as_array()
-            .expect("instagram-profiles.json is a list");
-        assert_eq!(listed.len(), rows.len(), "every profile of the index reads");
-        read.push(format!("instagram-profiles.json ({} profiles)", rows.len()));
+        let rows = stored.as_array().map_or(0, Vec::len);
+        r.check(listed.len() == rows, || {
+            format!(
+                "instagram-profiles.json: {} of {rows} profiles read",
+                listed.len()
+            )
+        });
+        r.read
+            .push(format!("instagram-profiles.json ({rows} profiles)"));
     }
-    if let Some(stored) = copied(&dir, "instagram-collections.json") {
+    if let Some(stored) = r.json(&dir, "instagram-collections.json") {
         let raw = stored
             .get("list")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        let cached = CollectionsFile::new(dir.join("instagram-collections.json")).read();
-        assert_eq!(
-            cached.map_or(0, |c| c.list.len()),
-            raw,
-            "every collection reads"
-        );
-        read.push("instagram-collections.json".to_string());
+        let cached = CollectionsFile::new(dir.join("instagram-collections.json"))
+            .read()
+            .map_or(0, |c| c.list.len());
+        r.check(cached == raw, || {
+            format!("instagram-collections.json: {cached} of {raw} collections read")
+        });
+        r.read.push("instagram-collections.json".to_string());
     }
     if let Ok(entries) = fs::read_dir(dir.join("instagram-backups")) {
         let ledgers = LedgerStore::new(dir.join("instagram-backups"));
         let mut count = 0;
-        for entry in entries {
-            let file = entry.unwrap().path();
+        for entry in entries.flatten() {
+            let file = entry.path();
+            // ledgers only: a folder, a stray .tmp or .bak is not one
+            if !file.is_file() || file.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
             let Some(id) = file.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
                 continue;
             };
-            let stored: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap())
-                .unwrap_or_else(|err| panic!("{} isn't JSON: {err}", file.display()));
+            let name = format!("instagram-backups/{id}.json");
+            let Some(stored) = r.json(&dir, &name) else {
+                continue;
+            };
             let saved = stored["saved"]
                 .as_array()
                 .map_or(0, |a| a.iter().filter(|x| x.is_string()).count());
-            assert_eq!(ledgers.load(&id).saved.len(), saved, "{id}");
+            let loaded = ledgers.load(&id).saved.len();
+            r.check(loaded == saved, || {
+                format!("{name}: {loaded} of {saved} saved items read")
+            });
             count += 1;
         }
-        read.push(format!("instagram-backups ({count} ledgers)"));
+        r.read.push(format!("instagram-backups ({count} ledgers)"));
     }
-    if dir.join("api.json").is_file() {
+    if let Some(stored) = r.json(&dir, "api.json") {
         let token = api_token(&dir).unwrap();
-        assert_eq!(
-            copied(&dir, "api.json").unwrap()["token"],
-            token.as_str(),
-            "the API token carries over"
-        );
-        read.push("api.json".to_string());
+        r.check(stored["token"] == token.as_str(), || {
+            "api.json: the API token doesn't carry over".to_string()
+        });
+        r.read.push("api.json".to_string());
     }
-    eprintln!("read whole: {read:?}");
+    eprintln!("read: {:?}", r.read);
+    assert!(
+        r.failures.is_empty(),
+        "failures:\n{}",
+        r.failures.join("\n")
+    );
 }
