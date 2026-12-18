@@ -1177,6 +1177,26 @@ fn the_after_all_quit_closes_the_window_like_the_trays_quit() {
     assert!(s.scheduled.as_ref().unwrap().power.actions().is_empty());
 }
 
+/// D8: a signal that ends the process (SIGTERM from `systemctl stop`, a closed console) asks the core
+/// to quit; a window hidden in the tray (`--hidden`) closes for good as on the tray's Quit, and
+/// `main` then shuts the core down.
+#[test]
+fn a_quit_request_closes_a_window_hidden_in_the_tray() {
+    let mut s = Shell::start_with(true, true);
+    s.frame(vec![]);
+    let core = s.core.clone();
+    core.request_quit();
+    logic_until(&mut s, "the close", |commands| {
+        commands.contains(&ViewportCommand::Close)
+    });
+    // the close that follows is not turned into a hide
+    let commands = root_commands(&s.frame_with(vec![], true));
+    assert!(
+        !commands.contains(&ViewportCommand::CancelClose),
+        "{commands:?}"
+    );
+}
+
 // ---- the Telegram section ----
 
 const TELEGRAM_ON: &str = "Enable the Telegram bot";

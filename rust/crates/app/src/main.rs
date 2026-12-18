@@ -2,8 +2,9 @@
 //! the tray on the main thread. `--hidden` starts in the tray; `--headless` runs without a window
 //! until Ctrl-C (the integration tests use it). Started by a browser (`chrome-extension://…`, or
 //! Firefox's add-on id) it is the native messaging host instead (`native_host`): no lock, no
-//! window, no data folder. Quitting (the tray's Quit, or closing the window when it doesn't go to
-//! the tray) shuts the core down, which writes state.json, then exits 0.
+//! window, no data folder. Quitting (the tray's Quit, closing the window when it doesn't go to the
+//! tray, or a signal that ends the process: SIGTERM, SIGHUP, a closed console, see `lifecycle`)
+//! shuts the core down, which writes state.json, then exits 0, with or without a window.
 //!
 //! What reaches the system outside the data folder (the browsers' native host registration, the
 //! `turbodl` command in `<data dir>/bin` and Settings' PATH install, launch at login, the real
@@ -36,6 +37,7 @@ use turbodl_app::autostart::{self, Autostart, LaunchAtLogin};
 use turbodl_app::cli_install::{self, SystemCli};
 use turbodl_app::core::{AppCore, AppPaths, StartError, StartOptions, TelegramOptions};
 use turbodl_app::instance::{self, ShowServer};
+use turbodl_app::lifecycle::{Termination, parse_args};
 use turbodl_app::native_host::{
     self,
     registration::{Hkcu, RegisterOptions, register_native_host},
@@ -44,33 +46,6 @@ use turbodl_app::power::{Platform, PowerAction, PowerCommand, PowerRunner, power
 use turbodl_app::ui::{self, WindowCommand, WindowRemote, tray::Tray};
 use turbodl_app::{clipboard, notify};
 use turbodl_core::launch::{client_launch, system_env};
-
-struct Args {
-    port: Option<u16>,
-    hidden: bool,
-    headless: bool,
-}
-
-fn parse_args(args: &[String]) -> Result<Args, String> {
-    let mut parsed = Args {
-        port: None,
-        hidden: false,
-        headless: false,
-    };
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--port" => {
-                let value = it.next().ok_or("--port needs a number")?;
-                parsed.port = Some(value.parse().map_err(|_| format!("bad port: {value}"))?);
-            }
-            "--hidden" => parsed.hidden = true,
-            "--headless" => parsed.headless = true,
-            other => return Err(format!("unknown argument: {other}")),
-        }
-    }
-    Ok(parsed)
-}
 
 /// Says why the app stops: on stderr, and in a message box when `alert` (not `--headless`).
 fn report(alert: bool, message: &str) {
@@ -110,6 +85,14 @@ fn main() {
     {
         Ok(runtime) => runtime,
         Err(err) => fail(alert, &format!("Cannot start the runtime: {err}"), 1),
+    };
+    // SIGTERM, SIGHUP or a closed console from here on quits as the tray's Quit does (D8), once
+    // the core runs: never the default kill
+    let termination = {
+        let _inside = runtime.enter();
+        Termination::listen()
+            .inspect_err(|err| eprintln!("Cannot listen for the signals that end the app: {err}"))
+            .ok()
     };
     let paths = AppPaths::from_env();
     // test runs (TURBODL_USER_DATA) never get the keyring, and say so
@@ -155,6 +138,15 @@ fn main() {
         }
         Err(err) => fail(alert, &err.to_string(), 1),
     };
+    if let Some(mut termination) = termination {
+        let core = Arc::downgrade(&core);
+        runtime.spawn(async move {
+            termination.recv().await;
+            if let Some(core) = core.upgrade() {
+                core.request_quit();
+            }
+        });
+    }
     // only the copy holding the data folder gets here; there before the "listening" line. A headless run's replaces
     // one a killed copy left; any other run clears it, so the file only ever names a headless copy
     if !args.headless {
@@ -192,7 +184,7 @@ fn main() {
                     std::future::pending::<()>().await;
                 }
             };
-            // or the scheduler's after-all quit
+            // or a quit request: the scheduler's after-all quit, or a signal that ends the process
             tokio::select! {
                 () = ctrl_c => {}
                 () = quit_request => {}

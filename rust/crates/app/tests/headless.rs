@@ -225,6 +225,64 @@ fn read_statuses(state: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// D8: `systemctl stop` (SIGTERM) and a closed terminal (SIGHUP) end a headless run on the quit path, as Ctrl-C
+/// does: a download in flight is saved as queued (a kill would leave the periodic save's "downloading"), the pid file
+/// goes and the exit code is 0 (a kill by the signal has none).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_and_sighup_quit_on_the_quit_path() {
+    for signal in ["TERM", "HUP"] {
+        let server = TestServer::start().await;
+        server.set_file(
+            "/slow.bin",
+            FileSpec {
+                throttle_bytes_per_sec: Some(100_000),
+                ..FileSpec::new(vec![7u8; 5_000_000])
+            },
+        );
+        let base = tempfile::tempdir().unwrap();
+        let data = data_dir_with_settings(base.path(), r#", "confirmBeforeDownload": false"#);
+        let mut app = App::start(data.path(), 0);
+        let port = app.port.expect("the app prints its port");
+        let (status, _) = post_download(
+            port,
+            serde_json::json!({"url": server.url("/slow.bin"), "source": "intercept"}),
+        )
+        .await;
+        assert_eq!(status, 202);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.bytes_sent() < 1000 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(server.bytes_sent() >= 1000, "the download never started");
+
+        let sent = Command::new("kill")
+            .args(["-s", signal, &app.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let exit = loop {
+            if let Some(exit) = app.child.try_wait().unwrap() {
+                break exit;
+            }
+            assert!(Instant::now() < deadline, "SIG{signal}: still running");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(exit.code(), Some(0), "SIG{signal}: {}", app.stderr_text());
+        assert!(
+            !data.path().join(turbodl_app::instance::PID_FILE).exists(),
+            "SIG{signal}: the pid file stayed"
+        );
+        assert_eq!(
+            read_statuses(&data.path().join("state.json")),
+            ["queued"],
+            "SIG{signal}"
+        );
+        server.close().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn busy_port_reports_bridge_error() {
     let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

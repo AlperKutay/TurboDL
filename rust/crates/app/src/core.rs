@@ -499,7 +499,7 @@ pub struct AppCore {
     documents_dir: PathBuf,
     extension_dir: PathBuf,
     cli_install: Option<CliDeps>,
-    /// Cancelled when the after-all action is to quit the app (see [`AppCore::quit_request`]).
+    /// Cancelled when something asks the app to quit ([`AppCore::request_quit`]).
     quit_request: CancellationToken,
     events: broadcast::Sender<CoreEvent>,
     waker: Mutex<Option<Waker>>,
@@ -1384,31 +1384,35 @@ impl AppCore {
         self.scheduler.cancel_countdown();
     }
 
-    /// True once the scheduler's after-all action asked the app to quit.
+    /// True once something asked the app to quit ([`AppCore::request_quit`]).
     pub fn quit_requested(&self) -> bool {
         self.quit_request.is_cancelled()
     }
 
-    /// Completes when the scheduler's after-all action asks the app to quit (TS `ui.quit()`):
-    /// the window then quits as through the tray's Quit, a `--headless` run as on Ctrl-C. The
-    /// waker runs too, so a window hidden in the tray sees it.
+    /// Completes when something asks the app to quit ([`AppCore::request_quit`]): the window
+    /// then quits as through the tray's Quit, a `--headless` run as on Ctrl-C.
     pub fn quit_request(&self) -> impl Future<Output = ()> + Send + 'static {
         self.quit_request.clone().cancelled_owned()
     }
 
     /// The after-all action, once its countdown ended: sleep and shutdown go to the power runner,
-    /// quit to [`AppCore::quit_request`].
+    /// quit to [`AppCore::request_quit`].
     fn run_after_all(&self, action: AfterAllAction) {
         if self.quitting.is_cancelled() {
             return;
         }
         match PowerAction::from_after_all(action) {
             Some(power) => self.power.run(power),
-            None => {
-                self.quit_request.cancel();
-                self.wake();
-            }
+            None => self.request_quit(),
         }
+    }
+
+    /// Asks the app to quit as the tray's Quit does (TS `ui.quit()`): the scheduler's after-all quit,
+    /// or a signal that ends the process (SIGTERM, a closed console). The waker runs too, so a window
+    /// hidden in the tray sees it.
+    pub fn request_quit(&self) {
+        self.quit_request.cancel();
+        self.wake();
     }
 
     /// TS `noteOwnClipboardText`: text TurboDL puts on the clipboard itself ("Copy link") must

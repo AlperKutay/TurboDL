@@ -931,6 +931,32 @@ async fn quit_flushes_state() {
     server.close().await;
 }
 
+/// A signal that ends the process (SIGTERM, a closed console) asks to quit as the scheduler's after-all quit does:
+/// the quit request completes and the waker runs, so a window hidden in the tray quits too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quit_request_reaches_the_window_and_a_headless_run() {
+    let f = start(json!({})).await;
+    let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    f.core.set_waker({
+        let woken = woken.clone();
+        move || {
+            woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let quit = f.core.quit_request();
+    assert!(!f.core.quit_requested());
+    f.core.request_quit();
+    tokio::time::timeout(Duration::from_secs(10), quit)
+        .await
+        .expect("no quit request");
+    assert!(f.core.quit_requested());
+    assert!(woken.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    // twice is the same
+    f.core.request_quit();
+    assert!(f.core.quit_requested());
+    f.core.shutdown().await.unwrap();
+}
+
 /// A first start (no settings.json) takes core's defaults as the Electron app does: downloads in
 /// `<Downloads>/TurboDL`, the clipboard watched.
 #[tokio::test(flavor = "multi_thread")]
