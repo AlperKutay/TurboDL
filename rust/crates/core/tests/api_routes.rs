@@ -2,9 +2,7 @@
 //! own cases are in `api.rs`). The fake app keeps real job records, so a stream's followers are the records' own and
 //! `followed()` can be watched.
 //!
-//! Adapted from the TS: the Telegram routes answer 404 behind the token (the bot is postponed), so the TS telegram
-//! cases became `answers_404_for_every_telegram_route_behind_the_token` and `the_telegram_routes_need_the_token`;
-//! "streams a job's events" drives a real record, whose end tells `state` before `end`.
+//! Adapted from the TS: "streams a job's events" drives a real record, whose end tells `state` before `end`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,6 +23,9 @@ use turbodl_core::jobs::job_record::{JobListener, JobOutcome, JobRecord, Unsubsc
 use turbodl_core::jobs::model::{Job, JobKind, JobProgress, JobReason, JobRequest, JobState};
 use turbodl_core::jobs::profile_lists::{STOP_FIRST, UNFINISHED};
 use turbodl_core::model::{BridgeConfig, DownloadRequest, DownloadResponse, MediaRequest};
+use turbodl_core::telegram::types::{
+    TelegramPairResult, TelegramPairing, TelegramState, TelegramStatus, TokenChangeError,
+};
 
 const TOKEN: &str = "secret-token-0123456789";
 const WEBSITE: &str = "https://site.example";
@@ -66,6 +67,12 @@ struct Fake {
     start_refusal: Mutex<Option<String>>,
     login_error: Mutex<Option<String>>,
     info_panics: AtomicBool,
+    /// None: off, no token, no chat.
+    telegram: Mutex<Option<TelegramStatus>>,
+    telegram_calls: Mutex<Vec<Value>>,
+    telegram_refusal: Mutex<Option<String>>,
+    /// Set: a token change fails (TS: its promise rejects) with it.
+    token_failure: Mutex<Option<String>>,
 }
 
 impl Fake {
@@ -86,6 +93,43 @@ impl Fake {
         }
         self.jobs.lock().unwrap().push(r.clone());
         r
+    }
+
+    fn telegram(&self) -> TelegramStatus {
+        self.telegram
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(TelegramStatus {
+                state: TelegramState::Off,
+                token_set: false,
+                bot: None,
+                chat_id: None,
+                enabled: false,
+                pairing: None,
+                paired_at: None,
+                error: None,
+            })
+    }
+
+    /// Records the call; the refusal set, or `change` to the status.
+    fn telegram_call(
+        &self,
+        call: Value,
+        change: impl FnOnce(&mut TelegramStatus),
+    ) -> Result<(), String> {
+        self.telegram_calls.lock().unwrap().push(call);
+        if let Some(refusal) = self.telegram_refusal.lock().unwrap().clone() {
+            return Err(refusal);
+        }
+        let mut status = self.telegram();
+        change(&mut status);
+        *self.telegram.lock().unwrap() = Some(status);
+        Ok(())
+    }
+
+    fn telegram_calls(&self) -> Vec<Value> {
+        self.telegram_calls.lock().unwrap().clone()
     }
 
     /// TS `liveListeners()`.
@@ -221,6 +265,43 @@ impl ApiHandlers for Fake {
         }
         *list = None;
         Ok(())
+    }
+    fn telegram_status(&self) -> TelegramStatus {
+        self.telegram()
+    }
+    async fn telegram_set_token(&self, token: Option<String>) -> Result<(), TokenChangeError> {
+        if let Some(failure) = self.token_failure.lock().unwrap().clone() {
+            return Err(TokenChangeError::Failed(failure));
+        }
+        self.telegram_call(json!(["token", token]), |s| {
+            s.token_set = token.is_some();
+            s.state = if token.is_some() {
+                TelegramState::Connecting
+            } else {
+                TelegramState::NoToken
+            };
+        })
+        .map_err(TokenChangeError::Refused)
+    }
+    async fn telegram_set_chat(&self, chat_id: Option<i64>) -> Result<(), String> {
+        self.telegram_call(json!(["chat", chat_id]), |s| {
+            s.chat_id = chat_id.map(|id| id as u64);
+        })
+    }
+    async fn telegram_set_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.telegram_call(json!(["enabled", enabled]), |s| s.enabled = enabled)
+    }
+    async fn telegram_pair(&self) -> TelegramPairResult {
+        match self.telegram_call(json!(["pair"]), |_| {}) {
+            Err(error) => TelegramPairResult::Refused { error },
+            Ok(()) => TelegramPairResult::Paired {
+                bot: Some("turbo_bot".into()),
+                pairing: TelegramPairing {
+                    code: "123456".into(),
+                    expires_at: 1_700_000_600_000,
+                },
+            },
+        }
     }
 }
 
@@ -1731,35 +1812,217 @@ async fn answers_404_for_other_lists_routes_and_methods() {
 }
 
 #[test]
-fn lists_are_a_feature_clients_can_look_for_and_telegram_is_not_yet() {
-    let features = api_features(false);
+fn lists_and_telegram_are_features_clients_can_look_for() {
+    let features = api_features(true);
     assert!(features.contains(&"lists".to_string()));
-    assert!(!features.contains(&"telegram".to_string()));
+    assert_eq!(features.last().map(String::as_str), Some("telegram"));
+    assert!(!api_features(false).contains(&"telegram".to_string()));
 }
 
-// --- telegram (postponed: 404 behind the token) ---
+// --- telegram ---
 
 #[tokio::test]
-async fn answers_404_for_every_telegram_route_behind_the_token() {
+async fn get_telegram_returns_the_status() {
     let f = fixture().await;
-    let get = f.get("/v1/telegram").await;
-    assert_eq!((get.status, get.json), (404, json!({"error": "not found"})));
-    for (path, body) in [
-        ("/v1/telegram/token", json!({"token": "123:abc"})),
-        ("/v1/telegram/chat", json!({"chatId": 42})),
-        ("/v1/telegram/enabled", json!({"enabled": true})),
-        ("/v1/telegram/pair", json!({})),
-        ("/v1/telegram", json!({})),
-        ("/v1/telegram/nope", json!({})),
+    let r = f.get("/v1/telegram").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.json,
+        json!({"telegram": {"state": "off", "tokenSet": false, "chatId": null, "enabled": false}})
+    );
+}
+
+#[tokio::test]
+async fn post_token_chat_and_enabled_call_the_handlers_and_return_the_status() {
+    let f = fixture().await;
+    let token = f
+        .post("/v1/telegram/token", json!({"token": "123:abc"}))
+        .await;
+    assert_eq!(token.status, 200);
+    assert_eq!(
+        token.json,
+        json!({"telegram": {"state": "connecting", "tokenSet": true, "chatId": null, "enabled": false}})
+    );
+    let chat = f.post("/v1/telegram/chat", json!({"chatId": 42})).await;
+    assert_eq!(chat.json["telegram"]["chatId"], 42);
+    let enabled = f
+        .post("/v1/telegram/enabled", json!({"enabled": true}))
+        .await;
+    assert_eq!(enabled.json["telegram"]["enabled"], true);
+    let unbound = f.post("/v1/telegram/chat", json!({"chatId": null})).await;
+    assert_eq!(unbound.json["telegram"]["chatId"], Value::Null);
+    let removed = f.post("/v1/telegram/token", json!({"token": null})).await;
+    assert_eq!(removed.json["telegram"]["tokenSet"], false);
+    // a whole number written another way is still the id
+    let written = f.post("/v1/telegram/chat", json!({"chatId": 1e3})).await;
+    assert_eq!(written.json["telegram"]["chatId"], 1000);
+    assert_eq!(
+        f.fake().telegram_calls(),
+        vec![
+            json!(["token", "123:abc"]),
+            json!(["chat", 42]),
+            json!(["enabled", true]),
+            json!(["chat", null]),
+            json!(["token", null]),
+            json!(["chat", 1000]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn answers_a_bad_telegram_body_with_400_and_calls_nothing() {
+    let f = fixture().await;
+    for (path, body, error) in [
+        ("/v1/telegram/token", json!({"token": 5}), "token"),
+        ("/v1/telegram/token", json!({}), "token"),
+        (
+            "/v1/telegram/chat",
+            json!({"chatId": "42"}),
+            "A chat id is a whole number above 0.",
+        ),
+        (
+            "/v1/telegram/chat",
+            json!({"chatId": 0}),
+            "A chat id is a whole number above 0.",
+        ),
+        (
+            "/v1/telegram/chat",
+            json!({"chatId": 1.5}),
+            "A chat id is a whole number above 0.",
+        ),
+        (
+            "/v1/telegram/chat",
+            json!({"chatId": -5}),
+            "A chat id is a whole number above 0.",
+        ),
+        (
+            "/v1/telegram/chat",
+            json!({}),
+            "A chat id is a whole number above 0.",
+        ),
+        ("/v1/telegram/enabled", json!({"enabled": "yes"}), "enabled"),
+        ("/v1/telegram/enabled", json!([true]), "body"),
+        ("/v1/telegram/token", json!(null), "body"),
     ] {
-        let res = f.post(path, body).await;
+        let r = f.post(path, body.clone()).await;
         assert_eq!(
-            (res.status, res.json),
-            (404, json!({"error": "not found"})),
-            "{path}"
+            (r.status, r.json),
+            (400, json!({"error": error})),
+            "{path} {body}"
         );
     }
-    assert_eq!(f.get("/v1/telegram/token").await.status, 404);
+    let not_json = f
+        .call(
+            "/v1/telegram/enabled",
+            Call {
+                method: Some("POST"),
+                body: Some("{nope".into()),
+                ..Call::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        (not_json.status, not_json.json),
+        (400, json!({"error": "json"}))
+    );
+    assert_eq!(f.fake().telegram_calls(), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn answers_the_apps_telegram_refusal_with_400_and_its_message() {
+    let f = fixture().await;
+    *f.fake().telegram_refusal.lock().unwrap() = Some("Telegram refused that token.".into());
+    let r = f
+        .post("/v1/telegram/token", json!({"token": "123:abc"}))
+        .await;
+    assert_eq!(
+        (r.status, r.json),
+        (400, json!({"error": "Telegram refused that token."}))
+    );
+    let pair = f.post("/v1/telegram/pair", json!({})).await;
+    assert_eq!(
+        (pair.status, pair.json),
+        (400, json!({"error": "Telegram refused that token."}))
+    );
+}
+
+#[tokio::test]
+async fn answers_a_failed_token_change_with_500_and_its_text() {
+    let f = fixture().await;
+    *f.fake().token_failure.lock().unwrap() = Some("the keyring broke".into());
+    let r = f
+        .post("/v1/telegram/token", json!({"token": "123:abc"}))
+        .await;
+    assert_eq!(
+        (r.status, r.json),
+        (500, json!({"error": "the keyring broke"}))
+    );
+}
+
+#[tokio::test]
+async fn pair_returns_the_code() {
+    let f = fixture().await;
+    let r = f.post("/v1/telegram/pair", json!({})).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.json,
+        json!({"code": "123456", "bot": "turbo_bot", "expiresAt": 1_700_000_600_000_i64})
+    );
+    // no body at all, or one that isn't JSON: the pairing never reads it
+    let bare = f
+        .call(
+            "/v1/telegram/pair",
+            Call {
+                method: Some("POST"),
+                ..Call::default()
+            },
+        )
+        .await;
+    assert_eq!(bare.status, 200);
+    let odd = f
+        .call(
+            "/v1/telegram/pair",
+            Call {
+                method: Some("POST"),
+                body: Some("{nope".into()),
+                content_type: Some("text/plain"),
+                ..Call::default()
+            },
+        )
+        .await;
+    assert_eq!(odd.status, 200);
+}
+
+#[tokio::test]
+async fn knows_only_its_own_telegram_routes_and_methods() {
+    let f = fixture().await;
+    for res in [
+        f.get("/v1/telegram/nope").await,
+        f.get("/v1/telegram/token").await,
+        f.post("/v1/telegram", json!({})).await,
+        f.post("/v1/telegram/nope", json!({})).await,
+    ] {
+        assert_eq!((res.status, res.json), (404, json!({"error": "not found"})));
+    }
+    assert_eq!(f.fake().telegram_calls(), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn never_echoes_the_telegram_token() {
+    let f = fixture().await;
+    let secret = "987654321:SECRET-token-value";
+    let mut seen = vec![
+        f.post("/v1/telegram/token", json!({"token": secret})).await,
+        f.get("/v1/telegram").await,
+        f.post("/v1/telegram/token", json!({"token": 5})).await,
+        f.post("/v1/telegram/chat", json!({"chatId": 7})).await,
+        f.post("/v1/telegram/pair", json!({})).await,
+    ];
+    *f.fake().telegram_refusal.lock().unwrap() = Some("nope".into());
+    seen.push(f.post("/v1/telegram/token", json!({"token": secret})).await);
+    for r in seen {
+        assert!(!r.json.to_string().contains("SECRET"), "{}", r.json);
+    }
 }
 
 #[tokio::test]
@@ -1787,6 +2050,7 @@ async fn the_telegram_routes_need_the_token() {
             "{path}"
         );
     }
+    assert_eq!(f.fake().telegram_calls(), Vec::<Value>::new());
 }
 
 // --- events ---

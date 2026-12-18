@@ -622,16 +622,16 @@ impl AppCore {
     }
 
     /// The profile list changed (called with the list's lock released, in order; may read or stop the list, never
-    /// start, continue or close it): the windows are told. The Telegram bot's `listChanged` belongs here too (its
-    /// slice).
+    /// start, continue or close it): the windows are told, and the Telegram bot (which only takes it in here).
     fn profile_list_changed(&self, list: Option<&ProfileListView>) {
+        self.telegram.list_changed(list.cloned());
         self.emit(CoreEvent::ProfileList(list.cloned().map(Box::new)));
     }
 
     /// The list finished, or stopped by itself (same rules as `profile_list_changed`): the notify module shows it
-    /// (never here: this runs under the list's tell lock). The Telegram bot's `listNotice` belongs here too (its
-    /// slice).
+    /// (never here: this runs under the list's tell lock), and the Telegram bot tells its chat.
     fn profile_list_notice(&self, text: &str) {
+        self.telegram.list_notice(text);
         self.emit(CoreEvent::ListNotice(text.to_string()));
     }
 }

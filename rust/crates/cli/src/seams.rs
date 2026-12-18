@@ -1,13 +1,15 @@
-//! What the command takes from the process it runs in, so tests can stand in for it (TS `CliIo`): the clock, Ctrl+C
-//! and starting the app.
+//! What the command takes from the process it runs in, so tests can stand in for it (TS `CliIo`): the clock, Ctrl+C,
+//! starting the app and reading a secret.
 
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use turbodl_core::api::ApiLaunch;
+
+use crate::secret::SecretError;
 
 /// Starts the app from `api.json`'s `launch`, detached; an `io::ErrorKind::NotFound` means its program is gone.
 pub type Spawn = dyn Fn(&ApiLaunch) -> io::Result<()> + Send + Sync;
@@ -15,10 +17,16 @@ pub type Spawn = dyn Fn(&ApiLaunch) -> io::Result<()> + Send + Sync;
 /// Reads a text file (UTF-8).
 pub type ReadFile = dyn Fn(&std::path::Path) -> io::Result<String> + Send + Sync;
 
+/// Reads a secret (TS `CliIo.readSecret`): on a terminal it asks with the prompt on stderr and reads a line without
+/// echoing it; piped, it reads stdin to its end. [`SecretError::Interrupted`] on Ctrl+C while typing.
+pub type ReadSecret = dyn Fn(&str) -> BoxFuture<'static, Result<String, SecretError>> + Send + Sync;
+
 /// The command's clock.
 pub trait Clock: Send + Sync {
     /// Milliseconds; only differences count.
     fn now(&self) -> u64;
+    /// Milliseconds since 1970 by the system's clock: what the app's own times (a pairing code's end) compare with.
+    fn epoch_ms(&self) -> i64;
     /// Waits `ms`.
     fn sleep(&self, ms: u64) -> BoxFuture<'static, ()>;
 }
@@ -45,6 +53,14 @@ impl Default for SystemClock {
 impl Clock for SystemClock {
     fn now(&self) -> u64 {
         u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn epoch_ms(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| {
+                i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+            })
     }
 
     fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {

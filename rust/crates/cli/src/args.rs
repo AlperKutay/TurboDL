@@ -1,8 +1,5 @@
 //! The command line (TS `cli/args.ts`): every command and option, the `--help` text, and the usage mistakes in the
 //! TS words.
-//!
-//! The Telegram bot is postponed (D6): `telegram …` is still a command, so it isn't "unknown", but whatever follows
-//! it is one [`Command::Telegram`], which the run answers without asking the app; the help leaves its lines out.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -47,8 +44,9 @@ pub enum Command {
         action: InstagramAction,
         json: bool,
     },
-    /// Any `telegram …` command: this TurboDL has no bot yet.
+    /// `telegram status|token|chat <id>|pair|unpair|on|off`.
     Telegram {
+        action: TelegramAction,
         json: bool,
     },
     Help,
@@ -67,7 +65,7 @@ impl Command {
             | Self::Wait { json, .. }
             | Self::Cancel { json, .. }
             | Self::Instagram { json, .. }
-            | Self::Telegram { json } => *json,
+            | Self::Telegram { json, .. } => *json,
             Self::Help | Self::Version => false,
         }
     }
@@ -102,11 +100,26 @@ pub enum InstagramAction {
     Status,
 }
 
+/// What `telegram` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelegramAction {
+    Status,
+    Token,
+    /// Binds this chat id: a whole number from 1 to 2^53 - 1.
+    Chat(u64),
+    Pair,
+    Unpair,
+    On,
+    Off,
+}
+
+/// The largest chat id JavaScript reads exactly (TS `chatIdProblem`: a safe integer).
+const MAX_CHAT_ID: u64 = (1 << 53) - 1;
+
 const TAGGED_LINE: &str =
     "  --tagged               Include the posts the profile is tagged in (needs a sign-in)\n";
 
-/// The `--help` text: every command and option (`--tagged` only while tagged posts are available: `tagged`). The
-/// TS text without its Telegram lines.
+/// The `--help` text: every command and option (`--tagged` only while tagged posts are available: `tagged`).
 pub fn help_text(tagged: bool) -> String {
     let tagged_line = if tagged { TAGGED_LINE } else { "" };
     format!(
@@ -123,6 +136,12 @@ Commands:
   instagram login        Sign in to Instagram
   instagram logout       Sign out of Instagram
   instagram status       Show the Instagram sign-in state
+  telegram status        Show the Telegram bot's state
+  telegram token         Set the bot token (typed, or piped on stdin)
+  telegram chat <id>     Bind the bot to this chat id
+  telegram pair          Show a code to send the bot, and wait until it's paired
+  telegram unpair        Unbind the chat
+  telegram on|off        Turn the bot on or off
   help                   Show this text
 
 Options (get and add):
@@ -468,7 +487,9 @@ pub fn parse_args_with(
             };
             return Ok(Command::Instagram { action, json });
         }
-        "telegram" => return Ok(Command::Telegram { json }),
+        "telegram" => {
+            return telegram_command(rest).map(|action| Command::Telegram { action, json });
+        }
         _ => {}
     }
 
@@ -547,6 +568,38 @@ pub fn parse_args_with(
     } else {
         Command::Add(jobs)
     })
+}
+
+/// `telegram <action>`; `chat` takes an id, `/^[1-9]\d{0,15}$/` that is a chat id (at most 2^53 - 1).
+fn telegram_command(rest: &[String]) -> Result<TelegramAction, String> {
+    let (action, more) = match rest.split_first() {
+        Some((action, more)) => (action.as_str(), more),
+        None => ("", rest),
+    };
+    if action == "chat" {
+        return match more {
+            [id] if whole_from_1(id) && id.len() <= 16 => id
+                .parse::<u64>()
+                .ok()
+                .filter(|id| *id <= MAX_CHAT_ID)
+                .map(TelegramAction::Chat),
+            _ => None,
+        }
+        .ok_or_else(|| "telegram chat needs a chat id (a whole number)".to_string());
+    }
+    let action = match action {
+        "status" => Some(TelegramAction::Status),
+        "token" => Some(TelegramAction::Token),
+        "pair" => Some(TelegramAction::Pair),
+        "unpair" => Some(TelegramAction::Unpair),
+        "on" => Some(TelegramAction::On),
+        "off" => Some(TelegramAction::Off),
+        _ => None,
+    };
+    match action {
+        Some(action) if more.is_empty() => Ok(action),
+        _ => Err("telegram needs status, token, chat, unpair, pair, on or off".into()),
+    }
 }
 
 /// `posts <link> [--since] [--limit]`.

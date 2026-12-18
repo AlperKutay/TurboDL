@@ -50,16 +50,16 @@ fn answers_a_usage_mistake_with_code_2_on_stderr() {
 }
 
 #[test]
-fn says_there_is_no_telegram_bot_yet() {
-    let out = turbodl(&["telegram", "status", "--json"]);
-    assert_eq!(out.status.code(), Some(1));
+fn answers_a_telegram_usage_mistake_with_code_2_without_the_app() {
+    let out = turbodl(&["telegram", "chat", "abc", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
     assert_eq!(
         text(&out.stdout),
-        "{\"type\":\"error\",\"message\":\"This TurboDL has no Telegram bot yet.\"}\n"
+        "{\"type\":\"error\",\"message\":\"telegram chat needs a chat id (a whole number)\"}\n"
     );
     assert_eq!(
         text(&out.stderr),
-        "turbodl: This TurboDL has no Telegram bot yet.\n"
+        "turbodl: telegram chat needs a chat id (a whole number)\nRun turbodl --help.\n"
     );
 }
 

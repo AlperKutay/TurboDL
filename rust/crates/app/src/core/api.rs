@@ -201,7 +201,7 @@ impl AppCore {
     }
 
     /// `GET /v1/info`: the app, its API, the Instagram account as far as the app already knows it, and what this
-    /// version can do (no Telegram bot yet).
+    /// version can do.
     pub async fn api_info(&self) -> ApiInfo {
         let signed_in = read(&self.instagram.session).signed_in();
         let username = if signed_in {
@@ -223,7 +223,7 @@ impl AppCore {
                 signed_in,
                 username,
             },
-            features: api_features(false),
+            features: api_features(true),
         }
     }
 

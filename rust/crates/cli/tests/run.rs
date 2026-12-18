@@ -1,9 +1,8 @@
 //! Whole command lines against the stand-in app (port of `apps/desktop/test/cli/main.test.ts`), with in-memory
 //! streams and a clock that only moves when the command waits.
 //!
-//! Adapted from the TS: the Telegram cases are left out (D6: the bot is postponed); in their place
-//! `says_there_is_no_telegram_bot_yet_without_turbodl`. Beyond the TS: starting a closed app, its program gone, a closed
-//! stdout.
+//! Beyond the TS: starting a closed app, its program gone, a closed stdout; a chat id above 2^32; Ctrl+C while a
+//! piped token is read.
 
 mod common;
 
@@ -14,13 +13,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{FakeApi, FakeClock, OnSleep, PATIENCE, list_step, make_job, steps};
+use common::{
+    FakeApi, FakeClock, FakeState, OnSleep, PATIENCE, each_sleep, list_step, make_job, steps,
+};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use turbodl_cli::args::help;
 use turbodl_cli::run::{Cli, run};
 use turbodl_cli::seams::{Clock, Interrupts, SystemClock};
+use turbodl_cli::secret::SecretError;
 use turbodl_core::api::{ApiLaunch, InstagramLoginResult};
 use turbodl_core::instagram::media::InstagramMediaKind;
 use turbodl_core::instagram::options::{JobOptions, ProfileSaveOptions};
@@ -30,6 +32,7 @@ use turbodl_core::jobs::model::{
     Job, JobEventBody, JobKind, JobProgress, JobReason, JobRequest, JobState,
 };
 use turbodl_core::jobs::profile_lists::UNFINISHED;
+use turbodl_core::telegram::types::{TelegramState, TelegramStatus};
 
 #[derive(Clone, Default)]
 struct Sink(Arc<Mutex<Vec<u8>>>);
@@ -78,6 +81,9 @@ struct Opts {
     spawn_error: Option<io::ErrorKind>,
     /// stdout's reader closed early.
     closed_stdout: bool,
+    /// What reading a secret gives, or "interrupt" for Ctrl+C, or "hang" for a read that never ends; without it the
+    /// command can't read one.
+    secret: Option<&'static str>,
 }
 
 struct Running {
@@ -86,6 +92,8 @@ struct Running {
     spawned: Arc<Mutex<Vec<ApiLaunch>>>,
     clock: Arc<FakeClock>,
     interrupts: Interrupts,
+    /// The prompts a secret was asked with.
+    prompts: Arc<Mutex<Vec<String>>>,
     done: JoinHandle<i32>,
 }
 
@@ -128,6 +136,22 @@ fn cli(fake: &FakeApi, argv: &[&str], o: Opts) -> Running {
     let seen = spawned.clone();
     let spawn_error = o.spawn_error;
     let files = o.files;
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let read_secret = o.secret.map(|secret| {
+        let prompts = prompts.clone();
+        let reader: Arc<turbodl_cli::seams::ReadSecret> = Arc::new(move |prompt: &str| {
+            prompts.lock().unwrap().push(prompt.to_string());
+            async move {
+                match secret {
+                    "interrupt" => Err(SecretError::Interrupted),
+                    "hang" => futures_util::future::pending().await,
+                    _ => Ok(secret.to_string()),
+                }
+            }
+            .boxed()
+        });
+        reader
+    });
     let used_clock: Arc<dyn Clock> = if o.real_clock {
         Arc::new(SystemClock::new())
     } else {
@@ -163,6 +187,7 @@ fn cli(fake: &FakeApi, argv: &[&str], o: Opts) -> Running {
                 )
             })
         }),
+        read_secret,
     };
     Running {
         stdout,
@@ -170,6 +195,7 @@ fn cli(fake: &FakeApi, argv: &[&str], o: Opts) -> Running {
         spawned,
         clock,
         interrupts,
+        prompts,
         done: tokio::spawn(run(io)),
     }
 }
@@ -1006,25 +1032,578 @@ async fn prints_help_and_the_version_without_turbodl() {
     }
 }
 
-#[tokio::test]
-async fn says_there_is_no_telegram_bot_yet_without_turbodl() {
-    let fake = FakeApi::start().await;
-    fake.stop().await;
-    let mut status = cli(&fake, &["telegram", "status"], Opts::default());
-    assert_eq!(status.done().await, 1);
-    assert_eq!(status.stdout(), "");
-    assert_eq!(
-        status.stderr(),
-        "turbodl: This TurboDL has no Telegram bot yet.\n"
-    );
-    assert_eq!(status.spawned(), []);
+// --- turbodl telegram ---
 
-    let mut json = cli(&fake, &["telegram", "pair", "--json"], Opts::default());
-    assert_eq!(json.done().await, 1);
+const TOKEN_TEXT: &str = "987654321:SECRET-token-value";
+
+/// A status with no bot name, pairing or error.
+fn telegram_status(
+    state: TelegramState,
+    token_set: bool,
+    chat_id: Option<u64>,
+    enabled: bool,
+) -> TelegramStatus {
+    TelegramStatus {
+        state,
+        token_set,
+        bot: None,
+        chat_id,
+        enabled,
+        pairing: None,
+        paired_at: None,
+        error: None,
+    }
+}
+
+fn set_telegram(fake: &FakeApi, status: TelegramStatus) {
+    fake.state().telegram = status;
+}
+
+fn telegram_calls(fake: &FakeApi) -> Vec<Value> {
+    fake.state().telegram_calls.clone()
+}
+
+fn secret(text: &'static str) -> Opts {
+    Opts {
+        secret: Some(text),
+        ..Opts::default()
+    }
+}
+
+fn sleeping(on_sleep: OnSleep) -> Opts {
+    Opts {
+        on_sleep: Some(on_sleep),
+        ..Opts::default()
+    }
+}
+
+/// On every wait, once the status was read `reads` times (or more, with `at_least`), `change` it.
+fn after_reads(
+    fake: &Arc<FakeApi>,
+    reads: u32,
+    at_least: bool,
+    change: impl Fn(&mut TelegramStatus) + Send + Sync + 'static,
+) -> OnSleep {
+    each_sleep(fake, move |s: &mut FakeState| {
+        if s.telegram_reads == reads || (at_least && s.telegram_reads > reads) {
+            change(&mut s.telegram);
+        }
+    })
+}
+
+#[tokio::test]
+async fn telegram_status_prints_the_bot_its_state_the_chat_and_whether_it_is_on() {
+    let fake = FakeApi::start().await;
+    fake.state().telegram.chat_id = Some(42);
+    let mut bound = cli(&fake, &["telegram", "status"], Opts::default());
+    assert_eq!(bound.done().await, 0);
     assert_eq!(
-        json.stdout(),
-        "{\"type\":\"error\",\"message\":\"This TurboDL has no Telegram bot yet.\"}\n"
+        bound.stdout(),
+        "Bot: @turbo_bot\nState: connected\nChat: 42\nOn: yes\n"
     );
+
+    set_telegram(
+        &fake,
+        telegram_status(TelegramState::NoToken, false, None, false),
+    );
+    let mut none = cli(&fake, &["telegram", "status"], Opts::default());
+    assert_eq!(none.done().await, 0);
+    assert_eq!(none.stdout(), "State: no token\nChat: not bound\nOn: no\n");
+}
+
+#[tokio::test]
+async fn telegram_status_json_prints_the_status_object() {
+    let fake = FakeApi::start().await;
+    fake.state().telegram.chat_id = Some(42);
+    let mut c = cli(&fake, &["telegram", "status", "--json"], Opts::default());
+    assert_eq!(c.done().await, 0);
+    assert_eq!(
+        lines(&c.stdout()),
+        [
+            json!({"state": "ok", "tokenSet": true, "bot": "turbo_bot", "chatId": 42, "enabled": true})
+        ]
+    );
+}
+
+#[tokio::test]
+async fn telegram_token_reads_the_secret_waits_while_it_connects_and_prints_the_status() {
+    let fake = FakeApi::start().await;
+    set_telegram(
+        &fake,
+        telegram_status(TelegramState::NoToken, false, None, true),
+    );
+    let mut c = cli(
+        &fake,
+        &["telegram", "token"],
+        Opts {
+            // the call that set the token read the status once; the first poll is the second read
+            on_sleep: Some(after_reads(&fake, 2, true, |t| {
+                t.state = TelegramState::Ok;
+                t.bot = Some("turbo_bot".into());
+            })),
+            ..secret(TOKEN_TEXT)
+        },
+    );
+    assert_eq!(c.done().await, 0);
+    assert_eq!(telegram_calls(&fake), [json!(["token", TOKEN_TEXT])]);
+    assert_eq!(c.clock.sleeps(), [500, 500]);
+    assert_eq!(*c.prompts.lock().unwrap(), ["Bot token: "]);
+    assert_eq!(
+        c.stdout(),
+        "Bot: @turbo_bot\nState: connected\nChat: not bound\nOn: yes\n"
+    );
+    assert!(!format!("{}{}", c.stdout(), c.stderr()).contains("SECRET"));
+}
+
+#[tokio::test]
+async fn telegram_token_stops_waiting_after_15_s_and_exits_1_when_the_state_is_not_ok() {
+    let fake = FakeApi::start().await;
+    set_telegram(
+        &fake,
+        telegram_status(TelegramState::NoToken, false, None, true),
+    );
+    let mut c = cli(&fake, &["telegram", "token"], secret(TOKEN_TEXT));
+    assert_eq!(c.done().await, 1);
+    assert_eq!(c.clock.sleeps().iter().sum::<u64>(), 15_000);
+    assert!(c.stdout().contains("State: connecting\n"), "{}", c.stdout());
+
+    set_telegram(
+        &fake,
+        telegram_status(TelegramState::NoToken, false, None, true),
+    );
+    let mut rejected = cli(
+        &fake,
+        &["telegram", "token"],
+        Opts {
+            on_sleep: Some(each_sleep(&fake, |s| {
+                s.telegram.state = TelegramState::TokenRejected;
+                s.telegram.error = Some("Telegram refused the token.".into());
+            })),
+            ..secret(TOKEN_TEXT)
+        },
+    );
+    assert_eq!(rejected.done().await, 1);
+    assert!(rejected.stdout().contains("State: token rejected\n"));
+    assert!(!format!("{}{}", rejected.stdout(), rejected.stderr()).contains("SECRET"));
+}
+
+#[tokio::test]
+async fn an_empty_telegram_token_exits_2_and_sets_nothing() {
+    let fake = FakeApi::start().await;
+    for text in ["", "  "] {
+        let mut c = cli(&fake, &["telegram", "token"], secret(text));
+        assert_eq!(c.done().await, 2);
+        assert_eq!(c.stderr(), "turbodl: No token given.\n");
+    }
+    assert_eq!(telegram_calls(&fake), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn telegram_token_without_a_way_to_read_it_and_ctrl_c_while_typing_it() {
+    let fake = FakeApi::start().await;
+    let mut none = cli(&fake, &["telegram", "token"], Opts::default());
+    assert_eq!(none.done().await, 2);
+    assert_eq!(
+        none.stderr(),
+        "turbodl: This terminal can't ask for the token. Pipe it on stdin.\n"
+    );
+    assert_eq!(telegram_calls(&fake), Vec::<Value>::new());
+    let mut typed = cli(&fake, &["telegram", "token"], secret("interrupt"));
+    assert_eq!(typed.done().await, 130);
+    assert_eq!(telegram_calls(&fake), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn ctrl_c_while_a_piped_telegram_token_is_read_exits_130() {
+    let fake = FakeApi::start().await;
+    let mut c = cli(&fake, &["telegram", "token"], secret("hang"));
+    let asked = tokio::time::timeout(PATIENCE, async {
+        while c.prompts.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    asked.await.expect("the token was never asked for");
+    c.interrupt();
+    assert_eq!(c.done().await, 130);
+    assert_eq!(telegram_calls(&fake), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn a_refused_telegram_token_exits_1_with_the_apps_message_and_never_shows_the_token() {
+    let fake = FakeApi::start().await;
+    fake.state().telegram_refusal = Some("That doesn't look like a bot token.".into());
+    let mut c = cli(&fake, &["telegram", "token"], secret(TOKEN_TEXT));
+    assert_eq!(c.done().await, 1);
+    assert_eq!(c.stderr(), "turbodl: That doesn't look like a bot token.\n");
+    assert!(!format!("{}{}", c.stdout(), c.stderr()).contains("SECRET"));
+}
+
+#[tokio::test]
+async fn telegram_pair_prints_the_code_and_exits_0_once_a_chat_is_bound() {
+    let fake = FakeApi::start().await;
+    let mut c = cli(
+        &fake,
+        &["telegram", "pair"],
+        sleeping(after_reads(&fake, 1, true, |t| {
+            t.pairing = None;
+            t.chat_id = Some(77);
+            t.paired_at = Some(1);
+        })),
+    );
+    assert_eq!(c.done().await, 0);
+    assert_eq!(telegram_calls(&fake), [json!(["pair"])]);
+    assert_eq!(
+        c.stdout(),
+        "Send this to @turbo_bot in Telegram: /start 123456\nhttps://t.me/turbo_bot?start=123456\n"
+    );
+    assert_eq!(c.stderr(), "Paired with chat 77.\n");
+    assert_eq!(c.clock.sleeps(), [2000, 2000]);
+}
+
+#[tokio::test]
+async fn telegram_pair_from_the_chat_bound_already_waits_for_the_pairing_to_end_not_for_a_new_id() {
+    let fake = FakeApi::start().await;
+    fake.state().telegram.chat_id = Some(77);
+    let mut c = cli(
+        &fake,
+        &["telegram", "pair"],
+        sleeping(after_reads(&fake, 1, true, |t| {
+            t.pairing = None;
+            t.paired_at = Some(1);
+        })),
+    );
+    assert_eq!(c.done().await, 0);
+    assert_eq!(c.clock.sleeps(), [2000, 2000]);
+    assert_eq!(c.stderr(), "Paired with chat 77.\n");
+}
+
+#[tokio::test]
+async fn telegram_pair_exits_1_when_the_pairing_is_gone_without_a_newer_pairing() {
+    // restart, new token, bot off, another code: issued at 600000 - 10 min = 0, so a stamp before that is an
+    // earlier pairing
+    let fake = FakeApi::start().await;
+    for paired_at in [None, Some(-5)] {
+        {
+            let mut s = fake.state();
+            s.telegram.chat_id = Some(77);
+            s.telegram.paired_at = paired_at;
+        }
+        let mut c = cli(
+            &fake,
+            &["telegram", "pair"],
+            sleeping(each_sleep(&fake, |s| s.telegram.pairing = None)),
+        );
+        assert_eq!(c.done().await, 1);
+        assert_eq!(c.stderr(), "turbodl: The pairing was cancelled.\n");
+    }
+}
+
+#[tokio::test]
+async fn telegram_token_on_a_fresh_profile_says_to_pair_next() {
+    let fake = FakeApi::start().await;
+    set_telegram(
+        &fake,
+        telegram_status(TelegramState::Off, false, None, false),
+    );
+    let mut c = cli(
+        &fake,
+        &["telegram", "token"],
+        Opts {
+            on_sleep: Some(each_sleep(&fake, |s| s.telegram.state = TelegramState::Off)),
+            ..secret(TOKEN_TEXT)
+        },
+    );
+    assert_eq!(c.done().await, 1);
+    assert!(c.stdout().contains("State: off\n"), "{}", c.stdout());
+    assert_eq!(
+        c.stderr(),
+        "Token saved. Pair your chat with: turbodl telegram pair\n"
+    );
+}
+
+#[tokio::test]
+async fn telegram_token_with_a_chat_bound_but_the_bot_off_says_to_turn_it_on() {
+    let fake = FakeApi::start().await;
+    set_telegram(
+        &fake,
+        telegram_status(TelegramState::Off, false, Some(42), false),
+    );
+    let mut c = cli(
+        &fake,
+        &["telegram", "token"],
+        Opts {
+            on_sleep: Some(each_sleep(&fake, |s| s.telegram.state = TelegramState::Off)),
+            ..secret(TOKEN_TEXT)
+        },
+    );
+    assert_eq!(c.done().await, 1);
+    assert!(
+        c.stdout().contains("State: off\nChat: 42\n"),
+        "{}",
+        c.stdout()
+    );
+    assert_eq!(
+        c.stderr(),
+        "Token saved; the bot is off. Turn it on with: turbodl telegram on\n"
+    );
+}
+
+/// A change to the status once it was read so many times.
+type AfterReads = (u32, fn(&mut TelegramStatus));
+
+/// The status changing as the reads go on (a bot that was off starts for the pairing and learns its name from
+/// Telegram a little later).
+fn named_later(fake: &Arc<FakeApi>, steps: Vec<AfterReads>) -> OnSleep {
+    each_sleep(fake, move |s: &mut FakeState| {
+        for (reads, change) in &steps {
+            if s.telegram_reads == *reads {
+                change(&mut s.telegram);
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn telegram_pair_prints_the_bots_name_and_link_once_as_soon_as_the_bot_that_started_for_it_knows_it()
+ {
+    let fake = FakeApi::start().await;
+    set_telegram(
+        &fake,
+        telegram_status(TelegramState::Off, true, None, false),
+    );
+    let on_sleep = named_later(
+        &fake,
+        vec![
+            (1, |t| t.state = TelegramState::Connecting),
+            (2, |t| {
+                t.state = TelegramState::Ok;
+                t.bot = Some("turbo_bot".into());
+            }),
+            (4, |t| {
+                t.pairing = None;
+                t.chat_id = Some(77);
+                t.enabled = true;
+                t.paired_at = Some(1);
+            }),
+        ],
+    );
+    let mut c = cli(&fake, &["telegram", "pair"], sleeping(on_sleep));
+    assert_eq!(c.done().await, 0);
+    assert_eq!(
+        c.stdout(),
+        "Send this to your bot in Telegram: /start 123456\nSend this to @turbo_bot in Telegram: /start 123456\nhttps://t.me/turbo_bot?start=123456\n"
+    );
+    assert_eq!(c.stderr(), "Paired with chat 77.\n");
+    assert_eq!(c.clock.sleeps(), [2000, 2000, 2000, 2000, 2000]);
+}
+
+#[tokio::test]
+async fn telegram_pair_json_adds_a_pairing_line_with_the_bot_once_its_name_is_known() {
+    let fake = FakeApi::start().await;
+    set_telegram(
+        &fake,
+        telegram_status(TelegramState::Off, true, None, false),
+    );
+    let on_sleep = named_later(
+        &fake,
+        vec![
+            (1, |t| {
+                t.state = TelegramState::Ok;
+                t.bot = Some("turbo_bot".into());
+            }),
+            (3, |t| {
+                t.pairing = None;
+                t.chat_id = Some(5);
+                t.paired_at = Some(1);
+            }),
+        ],
+    );
+    let mut c = cli(&fake, &["telegram", "pair", "--json"], sleeping(on_sleep));
+    assert_eq!(c.done().await, 0);
+    let lines = lines(&c.stdout());
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(
+        lines[0],
+        json!({"type": "pairing", "code": "123456", "expiresAt": 600_000})
+    );
+    assert_eq!(
+        lines[1],
+        json!({"type": "pairing", "bot": "turbo_bot", "code": "123456", "expiresAt": 600_000})
+    );
+    assert_eq!(lines[2]["chatId"], 5);
+}
+
+#[tokio::test]
+async fn telegram_pair_ends_with_exit_1_and_the_status_when_the_token_is_rejected_or_unreadable() {
+    for (state, words) in [
+        (TelegramState::TokenRejected, "token rejected"),
+        (TelegramState::TokenUnreadable, "token unreadable"),
+    ] {
+        let fake = FakeApi::start().await;
+        set_telegram(
+            &fake,
+            telegram_status(TelegramState::Off, true, None, false),
+        );
+        // the pairing is still open: only the token's state ends the wait
+        let mut c = cli(
+            &fake,
+            &["telegram", "pair"],
+            sleeping(after_reads(&fake, 1, false, move |t| {
+                t.state = state;
+                t.error = Some("Telegram refused the token.".into());
+            })),
+        );
+        assert_eq!(c.done().await, 1);
+        assert!(fake.state().telegram.pairing.is_some());
+        assert_eq!(
+            c.stdout(),
+            format!(
+                "Send this to your bot in Telegram: /start 123456\nState: {words}\nError: Telegram refused the token.\nChat: not bound\nOn: no\n"
+            )
+        );
+        assert_eq!(c.stderr(), "");
+        assert_eq!(c.clock.sleeps(), [2000, 2000]);
+    }
+}
+
+#[tokio::test]
+async fn telegram_pair_keeps_waiting_through_a_conflict_or_a_lost_connection() {
+    let fake = FakeApi::start().await;
+    let on_sleep = named_later(
+        &fake,
+        vec![
+            (1, |t| {
+                t.state = TelegramState::Conflict;
+                t.error = Some("Conflict".into());
+            }),
+            (2, |t| {
+                t.state = TelegramState::Offline;
+                t.error = Some("fetch failed".into());
+            }),
+            (3, |t| {
+                t.state = TelegramState::Ok;
+                t.error = None;
+                t.pairing = None;
+                t.chat_id = Some(77);
+                t.paired_at = Some(1);
+            }),
+        ],
+    );
+    let mut c = cli(&fake, &["telegram", "pair"], sleeping(on_sleep));
+    assert_eq!(c.done().await, 0);
+    assert_eq!(c.stderr(), "Paired with chat 77.\n");
+    assert_eq!(c.clock.sleeps(), [2000, 2000, 2000, 2000]);
+}
+
+#[tokio::test]
+async fn telegram_pair_exits_1_when_the_code_runs_out() {
+    let fake = FakeApi::start().await;
+    fake.state().pair_expires_at = 5000;
+    let mut c = cli(&fake, &["telegram", "pair"], Opts::default());
+    assert_eq!(c.done().await, 1);
+    assert_eq!(c.stderr(), "turbodl: The code ran out.\n");
+    assert_eq!(c.clock.sleeps(), [2000, 2000, 2000]);
+}
+
+#[tokio::test]
+async fn telegram_pair_exits_130_on_ctrl_c() {
+    let fake = FakeApi::start().await;
+    let interrupts = Interrupts::default();
+    let press = interrupts.clone();
+    let mut c = cli(
+        &fake,
+        &["telegram", "pair"],
+        Opts {
+            interrupts: Some(interrupts),
+            on_sleep: Some(Arc::new(move || {
+                assert!(press.press(), "no Ctrl+C handler");
+                async {}.boxed()
+            })),
+            ..Opts::default()
+        },
+    );
+    assert_eq!(c.done().await, 130);
+}
+
+#[tokio::test]
+async fn telegram_pair_without_a_token_exits_1_with_the_apps_message() {
+    let fake = FakeApi::start().await;
+    fake.state().telegram_refusal = Some("Set a bot token first.".into());
+    let mut c = cli(&fake, &["telegram", "pair"], Opts::default());
+    assert_eq!(c.done().await, 1);
+    assert_eq!(c.stderr(), "turbodl: Set a bot token first.\n");
+}
+
+#[tokio::test]
+async fn telegram_pair_json_prints_the_code_and_the_end_as_json_lines() {
+    let fake = FakeApi::start().await;
+    let mut c = cli(
+        &fake,
+        &["telegram", "pair", "--json"],
+        sleeping(each_sleep(&fake, |s| {
+            s.telegram.pairing = None;
+            s.telegram.chat_id = Some(5);
+            s.telegram.paired_at = Some(1);
+        })),
+    );
+    assert_eq!(c.done().await, 0);
+    let lines = lines(&c.stdout());
+    assert_eq!(
+        lines[0],
+        json!({"type": "pairing", "bot": "turbo_bot", "code": "123456", "expiresAt": 600_000})
+    );
+    assert_eq!(lines[1]["chatId"], 5);
+}
+
+#[tokio::test]
+async fn telegram_chat_unpair_on_and_off_change_the_settings_and_print_the_status() {
+    let fake = FakeApi::start().await;
+    let mut chat = cli(&fake, &["telegram", "chat", "42"], Opts::default());
+    assert_eq!(chat.done().await, 0);
+    assert!(chat.stdout().contains("Chat: 42\n"));
+    let mut off = cli(&fake, &["telegram", "off"], Opts::default());
+    assert_eq!(off.done().await, 0);
+    assert!(off.stdout().contains("On: no\n"));
+    let mut on = cli(&fake, &["telegram", "on"], Opts::default());
+    assert_eq!(on.done().await, 0);
+    assert!(on.stdout().contains("On: yes\n"));
+    let mut unpair = cli(&fake, &["telegram", "unpair"], Opts::default());
+    assert_eq!(unpair.done().await, 0);
+    assert!(unpair.stdout().contains("Chat: not bound\n"));
+    assert_eq!(
+        telegram_calls(&fake),
+        [
+            json!(["chat", 42]),
+            json!(["enabled", false]),
+            json!(["enabled", true]),
+            json!(["chat", null])
+        ]
+    );
+}
+
+#[tokio::test]
+async fn telegram_chat_takes_an_id_past_32_bits() {
+    let fake = FakeApi::start().await;
+    let mut chat = cli(
+        &fake,
+        &["telegram", "chat", "9007199254740991"],
+        Opts::default(),
+    );
+    assert_eq!(chat.done().await, 0);
+    assert!(chat.stdout().contains("Chat: 9007199254740991\n"));
+    assert_eq!(
+        telegram_calls(&fake),
+        [json!(["chat", 9_007_199_254_740_991_i64])]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_telegram_change_exits_1_with_the_apps_message() {
+    let fake = FakeApi::start().await;
+    fake.state().telegram_refusal = Some("No.".into());
+    let mut c = cli(&fake, &["telegram", "on"], Opts::default());
+    assert_eq!(c.done().await, 1);
+    assert_eq!(c.stderr(), "turbodl: No.\n");
 }
 
 // --- turbodl posts ---

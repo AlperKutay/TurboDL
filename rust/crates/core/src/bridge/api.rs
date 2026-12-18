@@ -9,7 +9,8 @@
 //!   job's events per open stream (progress at most every 250 ms, a post list's posts up to its limit). A client
 //!   that keeps its connection open and never reads never takes its `end` either, so it holds the follow, and a post
 //!   list counts as followed, until it hangs up or the bridge closes, as in the TS.
-//! - The Telegram routes answer 404 behind the token: the bot is postponed.
+//! - The Telegram routes (`handle_telegram`, TS `handleTelegram`): the status, the token, the chat, on and off, and a
+//!   pairing code. Nothing there ever answers with the token.
 //! - An answer the app's values can't be written as fails with 500 (the bridge's answer), not a 200 of `null`.
 //!
 //! Bodies serde_json can't read where `JSON.parse` can answer `"json"`, where the TS reads on: a number past f64
@@ -38,9 +39,12 @@ use crate::instagram::profile_list::ProfileListView;
 use crate::jobs::job_record::{JobListener, Unsubscribe};
 use crate::jobs::model::{Job, JobEvent, JobEventBody, JobRequest};
 use crate::jobs::profile_lists::UNFINISHED;
+use crate::telegram::types::{
+    CHAT_ID_PROBLEM, TelegramPairResult, TelegramStatus, TokenChangeError, chat_id_problem,
+};
 
-/// What the bridge needs from the app to serve the jobs API (TS `ApiHandlers`, without Telegram for now). An `Err`
-/// from a call that has no refusal of its own answers 500 with its text, as a TS handler that throws.
+/// What the bridge needs from the app to serve the jobs API (TS `ApiHandlers`). An `Err` from a call that has no
+/// refusal of its own answers 500 with its text, as a TS handler that throws.
 #[async_trait]
 pub trait ApiHandlers: Send + Sync {
     /// The token clients must send; an empty one lets nobody in.
@@ -66,6 +70,15 @@ pub trait ApiHandlers: Send + Sync {
     async fn stop_list(&self);
     async fn continue_list(&self) -> Result<(), String>;
     async fn close_list(&self) -> Result<(), String>;
+    /// The Telegram bot's status; never the token.
+    fn telegram_status(&self) -> TelegramStatus;
+    /// Saves the bot token (None removes it); a refusal answers 400, a failure 500.
+    async fn telegram_set_token(&self, token: Option<String>) -> Result<(), TokenChangeError>;
+    /// Binds the chat (None unbinds it); the id was checked already.
+    async fn telegram_set_chat(&self, chat_id: Option<i64>) -> Result<(), String>;
+    async fn telegram_set_enabled(&self, enabled: bool) -> Result<(), String>;
+    /// A pairing code, or why not.
+    async fn telegram_pair(&self) -> TelegramPairResult;
 }
 
 /// The API's routes: /v1/info, /v1/jobs…, /v1/lists…, /v1/instagram/…, /v1/telegram…
@@ -206,8 +219,94 @@ pub(super) async fn handle_api(req: Request, path: &str, api: Arc<dyn ApiHandler
         api.instagram_logout().await?;
         return send_json(StatusCode::OK, &json!({ "signedIn": false }));
     }
-    // the Telegram routes too, while the app has no bot
+    if path == "/v1/telegram" || path.starts_with("/v1/telegram/") {
+        return handle_telegram(req, path, api.as_ref()).await;
+    }
     Ok(not_found())
+}
+
+/// The Telegram routes: the status, the token, the chat, on and off, and a pairing code. Nothing here ever answers
+/// with the token.
+async fn handle_telegram(req: Request, path: &str, api: &dyn ApiHandlers) -> Answer {
+    let status =
+        |api: &dyn ApiHandlers| send_field(StatusCode::OK, "telegram", &api.telegram_status());
+    if req.method() == Method::GET && path == "/v1/telegram" {
+        return status(api);
+    }
+    if req.method() != Method::POST {
+        return Ok(not_found());
+    }
+    if path == "/v1/telegram/pair" {
+        return match api.telegram_pair().await {
+            TelegramPairResult::Refused { error: refused } => {
+                Ok(error(StatusCode::BAD_REQUEST, &refused))
+            }
+            TelegramPairResult::Paired { bot, pairing } => {
+                let mut body = json!({ "code": pairing.code });
+                // TS `bot: undefined` is left out of the JSON
+                if let Some(bot) = bot {
+                    body["bot"] = json!(bot);
+                }
+                body["expiresAt"] = json!(pairing.expires_at);
+                send_json(StatusCode::OK, &body)
+            }
+        };
+    }
+    if !matches!(
+        path,
+        "/v1/telegram/token" | "/v1/telegram/chat" | "/v1/telegram/enabled"
+    ) {
+        return Ok(not_found());
+    }
+    let json = match read_json(req).await {
+        Ok(json) => json,
+        Err(refused) => return Ok(refused),
+    };
+    let Some(body) = json.as_object() else {
+        return Ok(error(StatusCode::BAD_REQUEST, "body"));
+    };
+    let result = match path {
+        "/v1/telegram/token" => {
+            let token = match body.get("token") {
+                Some(Value::Null) => None,
+                Some(Value::String(token)) => Some(token.clone()),
+                _ => return Ok(error(StatusCode::BAD_REQUEST, "token")),
+            };
+            match api.telegram_set_token(token).await {
+                Ok(()) => Ok(()),
+                Err(TokenChangeError::Refused(refused)) => Err(refused),
+                // TS: the handler throws, and the bridge answers 500 with its message
+                Err(TokenChangeError::Failed(failed)) => return Err(failed),
+            }
+        }
+        "/v1/telegram/chat" => {
+            let chat_id = match body.get("chatId") {
+                Some(Value::Null) => None,
+                // TS `chatIdProblem(undefined)`
+                None => return Ok(error(StatusCode::BAD_REQUEST, CHAT_ID_PROBLEM)),
+                Some(value) => {
+                    if let Some(problem) = chat_id_problem(value) {
+                        return Ok(error(StatusCode::BAD_REQUEST, problem));
+                    }
+                    // a whole number in 1..=2^53-1, maybe written as `1e3` or `42.0`
+                    Some(
+                        value
+                            .as_i64()
+                            .unwrap_or_else(|| value.as_f64().unwrap_or(0.0) as i64),
+                    )
+                }
+            };
+            api.telegram_set_chat(chat_id).await
+        }
+        _ => match body.get("enabled") {
+            Some(Value::Bool(enabled)) => api.telegram_set_enabled(*enabled).await,
+            _ => return Ok(error(StatusCode::BAD_REQUEST, "enabled")),
+        },
+    };
+    match result {
+        Ok(()) => status(api),
+        Err(refused) => Ok(error(StatusCode::BAD_REQUEST, &refused)),
+    }
 }
 
 /// The list routes: start it, read it, stop it, continue it, close it.

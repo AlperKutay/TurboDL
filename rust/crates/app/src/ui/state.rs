@@ -8,6 +8,7 @@ use turbodl_core::jobs::screen_job::ScreenBackupView;
 use turbodl_core::manager::DownloadView;
 use turbodl_core::model::CountdownState;
 use turbodl_core::settings::Settings;
+use turbodl_core::telegram::types::TelegramStatus;
 
 use crate::core::{BridgeStatus, CoreEvent, Snapshot};
 use crate::instagram::view::InstagramState;
@@ -32,6 +33,8 @@ pub struct UiState {
     pub screen_backup: Option<ScreenBackupView>,
     /// The profile list.
     pub profile_list: Option<ProfileListView>,
+    /// The Telegram bot's status (never its token).
+    pub telegram: TelegramStatus,
     /// Confirmations whose window is still to be opened, oldest first.
     pending: Vec<String>,
     /// A link asked for an Instagram screen: the main window is to show itself.
@@ -54,6 +57,7 @@ impl UiState {
             instagram_backup: snapshot.instagram_backup,
             screen_backup: snapshot.screen_backup,
             profile_list: snapshot.profile_list,
+            telegram: snapshot.telegram,
             pending: snapshot.pending,
             // a screen a link asked for before this window (or this state) was there
             show_main: snapshot.open_request.is_some(),
@@ -107,6 +111,8 @@ impl UiState {
             CoreEvent::ProfileList(list) => self.profile_list = list.map(|l| *l),
             // a notification, which the notify module shows
             CoreEvent::ListNotice(_) => {}
+            // the bot's status, which the Settings dialog's Telegram section shows
+            CoreEvent::Telegram(status) => self.telegram = status,
             CoreEvent::PendingOpened(id) => {
                 if !self.pending.contains(&id) {
                     self.pending.push(id);

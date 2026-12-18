@@ -6,6 +6,14 @@
 //!
 //! Only `encrypt` (a sign-in saving the session) ever creates the key. Reading (`available`, `decrypt`) never writes
 //! to the keyring: a missing or unreadable key just makes the stored session unreadable.
+//!
+//! The Telegram bot's token is sealed the same way under a key of its own ([`KeyringCrypt::telegram`], account
+//! [`TELEGRAM_KEY_ACCOUNT`]), so an Instagram sign-out (which forgets the session key) never makes the token
+//! unreadable. Its writes (making or forgetting the key) go through the same process-wide lock as Instagram's calls,
+//! so no two keyring writes of the process ever run at once, whatever their entries; its reads take no lock, so an
+//! Instagram call that hangs never holds up the token's read, and a token read that hangs (the token store gives up
+//! on it after 5 s, leaving the thread behind) holds up nothing (D-T1's own lock, narrowed to the reads: whether the
+//! Credential Manager's lost updates also hit writes to different entries is unknown, so they are kept apart).
 
 use std::io;
 use std::sync::Mutex;
@@ -18,16 +26,19 @@ use turbodl_core::instagram::session::Crypt;
 pub const KEYRING_SERVICE: &str = "TurboDL (Rust preview)";
 /// Keyring account of the session key.
 pub const SESSION_KEY_ACCOUNT: &str = "instagram-session-key";
+/// Keyring account of the Telegram bot token's key.
+pub const TELEGRAM_KEY_ACCOUNT: &str = "telegram-token-key";
 
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 
-/// Every keyring call of the process goes through this lock: Windows Credential Manager loses updates when several
-/// threads write at once.
+/// Every Instagram session keyring call and every keyring write of the process goes through this lock: Windows
+/// Credential Manager loses updates when several threads write at once. Only the Telegram token key's reads go
+/// without it.
 static STORE: Mutex<()> = Mutex::new(());
 
-fn store_lock() -> std::sync::MutexGuard<'static, ()> {
-    STORE.lock().unwrap_or_else(|e| e.into_inner())
+fn take(lock: &'static Mutex<()>) -> std::sync::MutexGuard<'static, ()> {
+    lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn seal(key: &[u8; KEY_LEN], plain: &[u8]) -> io::Result<Vec<u8>> {
@@ -66,6 +77,10 @@ fn keyring_error(err: keyring::Error) -> io::Error {
 pub struct KeyringCrypt {
     service: String,
     account: String,
+    /// Taken by every write to the key.
+    lock: &'static Mutex<()>,
+    /// Reads take the lock too.
+    lock_reads: bool,
 }
 
 impl KeyringCrypt {
@@ -73,11 +88,33 @@ impl KeyringCrypt {
         Self::with_entry(KEYRING_SERVICE, SESSION_KEY_ACCOUNT)
     }
 
+    /// The Instagram session's kind of entry: every call under the process-wide keyring lock.
     pub fn with_entry(service: &str, account: &str) -> Self {
         Self {
             service: service.into(),
             account: account.into(),
+            lock: &STORE,
+            lock_reads: true,
         }
+    }
+
+    /// The Telegram bot token's key: its own account, writes under the process-wide lock, reads without a lock.
+    pub fn telegram() -> Self {
+        Self::telegram_entry(KEYRING_SERVICE, TELEGRAM_KEY_ACCOUNT)
+    }
+
+    fn telegram_entry(service: &str, account: &str) -> Self {
+        Self {
+            service: service.into(),
+            account: account.into(),
+            lock: &STORE,
+            lock_reads: false,
+        }
+    }
+
+    /// The lock a read takes, if any.
+    fn read_lock(&self) -> Option<std::sync::MutexGuard<'static, ()>> {
+        self.lock_reads.then(|| take(self.lock))
     }
 
     fn entry(&self) -> io::Result<keyring::Entry> {
@@ -85,7 +122,7 @@ impl KeyringCrypt {
     }
 
     /// The stored key, read only: `NotFound` when there is none, `InvalidData` when the entry is not a key.
-    /// Call with the store lock held.
+    /// Call with the entry's lock held (or none, for an entry whose reads take none).
     fn read_key(&self) -> io::Result<[u8; KEY_LEN]> {
         match self.entry()?.get_secret() {
             Ok(secret) => <[u8; KEY_LEN]>::try_from(secret.as_slice()).map_err(|_| {
@@ -93,7 +130,7 @@ impl KeyringCrypt {
             }),
             Err(keyring::Error::NoEntry) => Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                "no session key in the system keyring",
+                "no key in the system keyring",
             )),
             Err(err) => Err(keyring_error(err)),
         }
@@ -102,7 +139,7 @@ impl KeyringCrypt {
     /// The key for sealing: the stored one, or a new one when there is none (or the entry is damaged, so nothing
     /// sealed under it could be read anyway). A keyring that can't be read is an error: its key is never replaced.
     fn key_for_writing(&self) -> io::Result<[u8; KEY_LEN]> {
-        let _lock = store_lock();
+        let _lock = take(self.lock);
         match self.read_key() {
             Ok(key) => return Ok(key),
             Err(err)
@@ -122,7 +159,7 @@ impl KeyringCrypt {
     /// (through `Crypt::forget`) so a session file that could not be deleted can never be read again; the next
     /// sign-in makes a new key.
     pub fn forget_key(&self) -> io::Result<()> {
-        let _lock = store_lock();
+        let _lock = take(self.lock);
         match self.entry()?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(err) => Err(keyring_error(err)),
@@ -140,7 +177,7 @@ impl Crypt for KeyringCrypt {
     /// Whether this platform has a keyring store at all (`Entry::new` fails with no default store); touches no
     /// credential. A store that fails later (locked, unreadable) shows up as errors from `encrypt`/`decrypt`.
     fn available(&self) -> bool {
-        let _lock = store_lock();
+        let _lock = self.read_lock();
         self.entry().is_ok()
     }
 
@@ -150,7 +187,7 @@ impl Crypt for KeyringCrypt {
 
     fn decrypt(&self, sealed: &[u8]) -> io::Result<Vec<u8>> {
         let key = {
-            let _lock = store_lock();
+            let _lock = self.read_lock();
             self.read_key()?
         };
         open(&key, sealed)
@@ -177,6 +214,20 @@ mod tests {
     }
 
     #[test]
+    fn the_telegram_key_has_its_own_account_writes_under_the_process_lock_and_reads_take_none() {
+        let telegram = KeyringCrypt::telegram();
+        assert_eq!(telegram.service, KEYRING_SERVICE);
+        assert_eq!(telegram.account, TELEGRAM_KEY_ACCOUNT);
+        assert_ne!(TELEGRAM_KEY_ACCOUNT, SESSION_KEY_ACCOUNT);
+        // every keyring write of the process, the token key's too, one at a time
+        assert!(std::ptr::eq(telegram.lock, &STORE));
+        assert!(std::ptr::eq(KeyringCrypt::new().lock, &STORE));
+        // Instagram's keyring call that hangs holds STORE: the token's reads never wait for it
+        let _hung_instagram_read = take(&STORE);
+        assert!(telegram.read_lock().is_none());
+    }
+
+    #[test]
     fn refuses_a_wrong_key_damaged_or_short_data() {
         let key = [7u8; KEY_LEN];
         let sealed = seal(&key, b"cookies").unwrap();
@@ -189,7 +240,7 @@ mod tests {
         assert!(open(&key, b"not ours, but long enough to have a nonce").is_err());
     }
 
-    /// Opt-in (`#[ignore]`, `TURBODL_REAL_STORE=1`): real Windows Credential Manager entries: three tests, one entry each, one at a time, always cleaned up.
+    /// Opt-in (`#[ignore]`, `TURBODL_REAL_STORE=1`): real Windows Credential Manager entries: four tests, one entry each, one at a time, always cleaned up.
     #[cfg(windows)]
     mod real_keyring {
         use super::*;
@@ -223,12 +274,21 @@ mod tests {
                 }
             }
 
+            /// A throwaway entry of the Telegram token's kind.
+            fn telegram() -> Self {
+                let mut entry = Self::new();
+                let account = format!("{TELEGRAM_KEY_ACCOUNT}-test-{}", uuid::Uuid::new_v4());
+                assert_ne!(account, TELEGRAM_KEY_ACCOUNT);
+                entry.crypt = KeyringCrypt::telegram_entry(KEYRING_SERVICE, &account);
+                entry
+            }
+
             fn another(&self) -> KeyringCrypt {
                 KeyringCrypt::with_entry(KEYRING_SERVICE, &self.crypt.account)
             }
 
             fn is_gone(&self) -> bool {
-                let _lock = store_lock();
+                let _lock = take(&STORE);
                 matches!(
                     self.crypt.entry().unwrap().get_secret(),
                     Err(keyring::Error::NoEntry)
@@ -275,6 +335,39 @@ mod tests {
             let sealed = entry.crypt.encrypt(b"cookies").unwrap();
             // a second instance on the same entry reads the same key from the store
             assert_eq!(entry.another().decrypt(&sealed).unwrap(), b"cookies");
+        }
+
+        #[test]
+        #[ignore = "touches the real OS credential store; run with TURBODL_REAL_STORE=1 cargo test -- --ignored"]
+        fn a_real_credential_manager_entry_keeps_the_telegram_token() {
+            use turbodl_core::telegram::token_store::{LoadedToken, TokenStore};
+            const TOKEN: &str = "123456:not-a-real-token-for-the-store";
+            let entry = TestEntry::telegram();
+            let dir = tempfile::tempdir().unwrap();
+            let sealed = dir.path().join("telegram-token.bin");
+            TokenStore::new(
+                dir.path(),
+                Arc::new(KeyringCrypt::telegram_entry(
+                    KEYRING_SERVICE,
+                    &entry.crypt.account,
+                )),
+            )
+            .save(Some(TOKEN))
+            .unwrap();
+            assert!(sealed.exists());
+            assert!(!dir.path().join("telegram-token").exists());
+            let bytes = std::fs::read(&sealed).unwrap();
+            assert!(!bytes.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()));
+            // a second instance on the same entry reads it back
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let again = TokenStore::new(dir.path(), Arc::new(entry.another()));
+            assert_eq!(
+                runtime.block_on(again.load()),
+                Some(LoadedToken::Token(TOKEN.to_string()))
+            );
         }
 
         #[test]

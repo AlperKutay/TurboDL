@@ -16,6 +16,8 @@ tokio-util.workspace = true
 tokio-rustls = "0.26"
 # its certificate, made in memory for each server (a leaf for 127.0.0.1/localhost, valid for a day)
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+# the fake Telegram Bot API speaks JSON (`fake_telegram`)
+serde_json.workspace = true
 time = "0.3"
 
 [target.'cfg(windows)'.dependencies]
@@ -31,7 +33,6 @@ cbc = "0.2"
 # (tests/media_window.rs); the app's own build picks the features
 eframe = { version = "0.38", default-features = false, features = ["accesskit"] }
 reqwest.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 tokio-util.workspace = true

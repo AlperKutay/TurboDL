@@ -18,6 +18,7 @@ use turbodl_core::model::{
     AfterAllAction, Category, CountdownState, DownloadKind, DownloadRecord, DownloadStatus,
 };
 use turbodl_core::settings::Settings;
+use turbodl_core::telegram::types::{TelegramState, TelegramStatus};
 
 fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
@@ -324,6 +325,16 @@ fn snapshot(downloads: Vec<DownloadView>, pending: Vec<&str>) -> Snapshot {
         instagram_backup: None,
         screen_backup: None,
         profile_list: None,
+        telegram: TelegramStatus {
+            state: TelegramState::Off,
+            token_set: false,
+            bot: None,
+            chat_id: None,
+            enabled: false,
+            pairing: None,
+            paired_at: None,
+            error: None,
+        },
     }
 }
 

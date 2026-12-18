@@ -9,13 +9,14 @@ use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{Method, StatusCode};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use turbodl_core::api::{ApiInfo, InstagramLoginResult, ListRequest};
 use turbodl_core::instagram::profile_list::ProfileListView;
 use turbodl_core::jobs::model::{Job, JobRequest};
+use turbodl_core::telegram::types::TelegramStatus;
 
 use crate::discover::Connection;
 use crate::wire::{EventLine, ListedJob, Received};
@@ -25,6 +26,17 @@ pub const LOST: &str = "Lost the connection to TurboDL.";
 const REFUSED_KEY: &str = "TurboDL refused the key in api.json.";
 /// How long a ping waits for the app's answer.
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A pairing the app started: the code to send the bot, when it stops being valid (the app's clock), and the bot's
+/// @name once the app knows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramPairingAnswer {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<String>,
+    pub expires_at: i64,
+}
 
 /// A failed API call; status 0 means the connection itself failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,6 +256,64 @@ impl ApiClient {
             Some("list"),
         )
         .await
+    }
+
+    /// The Telegram bot's status (never its token).
+    pub async fn telegram(&self) -> Result<Received<TelegramStatus>, ApiError> {
+        self.ok(Method::GET, "/v1/telegram", None::<&()>, Some("telegram"))
+            .await
+    }
+
+    /// Sets the bot token (None forgets it); a refused one answers the app's message. Answers the status.
+    pub async fn set_telegram_token(
+        &self,
+        token: Option<&str>,
+    ) -> Result<Received<TelegramStatus>, ApiError> {
+        let body = serde_json::json!({ "token": token });
+        self.ok(
+            Method::POST,
+            "/v1/telegram/token",
+            Some(&body),
+            Some("telegram"),
+        )
+        .await
+    }
+
+    /// Binds the bot to a chat (None unbinds it). Answers the status.
+    pub async fn set_telegram_chat(
+        &self,
+        chat_id: Option<u64>,
+    ) -> Result<Received<TelegramStatus>, ApiError> {
+        let body = serde_json::json!({ "chatId": chat_id });
+        self.ok(
+            Method::POST,
+            "/v1/telegram/chat",
+            Some(&body),
+            Some("telegram"),
+        )
+        .await
+    }
+
+    /// Turns the bot on or off. Answers the status.
+    pub async fn set_telegram_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<Received<TelegramStatus>, ApiError> {
+        let body = serde_json::json!({ "enabled": enabled });
+        self.ok(
+            Method::POST,
+            "/v1/telegram/enabled",
+            Some(&body),
+            Some("telegram"),
+        )
+        .await
+    }
+
+    /// Starts a pairing: the code to send the bot, and the bot's name once it is known.
+    pub async fn pair_telegram(&self) -> Result<TelegramPairingAnswer, ApiError> {
+        let empty = serde_json::json!({});
+        self.ok(Method::POST, "/v1/telegram/pair", Some(&empty), None)
+            .await
     }
 
     /// Opens Instagram's sign-in in the app and answers the outcome.

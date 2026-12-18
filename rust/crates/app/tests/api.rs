@@ -438,8 +438,7 @@ async fn writes_api_json_when_the_bridge_listens_and_its_token_opens_the_api() {
             "version": "0.0.1",
             "api": 1,
             "instagram": { "signedIn": false },
-            // D6: no "telegram" until the bot is ported
-            "features": ["posts", "profileOptions", "lists", "tagged"],
+            "features": ["posts", "profileOptions", "lists", "tagged", "telegram"],
         })
     );
     // without the token, or with another one, nothing

@@ -210,7 +210,17 @@ pub fn input(
     width: f32,
     name: &str,
 ) -> egui::Response {
-    text_edit(ui, value, hint, width, name, None)
+    text_edit(ui, value, hint, width, name, None, false)
+}
+
+/// A password `input`: what is typed shows as dots, and screen readers get no value.
+pub fn password_input(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    width: f32,
+    name: &str,
+) -> egui::Response {
+    text_edit(ui, value, "", width, name, None, true)
 }
 
 /// The `textarea` of `styles.css`: `input`'s look, `rows` lines high.
@@ -221,10 +231,10 @@ pub fn text_area(
     width: f32,
     name: &str,
 ) -> egui::Response {
-    text_edit(ui, value, "", width, name, Some(rows))
+    text_edit(ui, value, "", width, name, Some(rows), false)
 }
 
-/// An `input` (`rows: None`) or a `textarea` of `rows` lines.
+/// An `input` (`rows: None`) or a `textarea` of `rows` lines; `password` hides what is typed.
 fn text_edit(
     ui: &mut egui::Ui,
     value: &mut String,
@@ -232,6 +242,7 @@ fn text_edit(
     width: f32,
     name: &str,
     rows: Option<usize>,
+    password: bool,
 ) -> egui::Response {
     let p = palette_of(ui);
     let id = ui.make_persistent_id(("field", name));
@@ -254,6 +265,7 @@ fn text_edit(
                 Some(rows) => TextEdit::multiline(value).desired_rows(rows),
             };
             edit.id(id)
+                .password(password)
                 .hint_text(hint)
                 .margin(Margin::symmetric(9, 7))
                 // the whole width, margin included (`width: 100%`)
@@ -264,8 +276,8 @@ fn text_edit(
                 .response
         })
         .inner;
-    // named after its label, for screen readers (and the tests)
-    let text = value.as_str();
+    // named after its label, for screen readers (and the tests); a password's text is no one's to read
+    let text = if password { "" } else { value.as_str() };
     response.widget_info(|| egui::WidgetInfo {
         label: Some(name.to_string()),
         ..egui::WidgetInfo::text_edit(true, text, text, hint)
