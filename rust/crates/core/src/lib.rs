@@ -15,6 +15,7 @@ pub mod js_number;
 pub mod launch;
 pub mod manager;
 pub mod media;
+pub mod migrate;
 pub mod model;
 pub mod scheduler;
 pub mod settings;

@@ -142,6 +142,7 @@ use crate::controller::{
 };
 use crate::instagram::platform::{InstagramPlatform, NoInstagram};
 use crate::instagram::view::{InstagramState, OpenRequest};
+use crate::migrate::{self, ElectronSystem};
 use crate::paths;
 use crate::pending::{DownloadDecision, PendingDownload, PendingList};
 use crate::power::{PowerAction, PowerRunner, RecordingPowerRunner};
@@ -286,6 +287,10 @@ pub struct StartOptions {
     /// the token in a plain file and an address where nothing answers ([`NO_TELEGRAM_API`]); only `main` passes
     /// Telegram's own and the keyring.
     pub telegram: Option<TelegramOptions>,
+    /// Takes over an Electron TurboDL's data folder (`migrate`), and refuses the start while an Electron copy runs on
+    /// it. `None` (the default, every test run and debug build): nothing is adopted or checked; only `main` passes
+    /// the system's, in an installed app.
+    pub migration: Option<Arc<dyn ElectronSystem>>,
 }
 
 impl Default for StartOptions {
@@ -310,6 +315,7 @@ impl Default for StartOptions {
             launch: None,
             cli_install: None,
             telegram: None,
+            migration: None,
         }
     }
 }
@@ -323,6 +329,8 @@ pub enum StartError {
     AlreadyRunning,
     /// `state.json` could be neither read nor copied aside: a save would replace it.
     State(io::Error),
+    /// An Electron TurboDL runs on the data folder.
+    ElectronRunning,
 }
 
 impl fmt::Display for StartError {
@@ -333,6 +341,7 @@ impl fmt::Display for StartError {
                 f.write_str("TurboDL is already running with this data folder.")
             }
             StartError::State(err) => write!(f, "State file problem: {err}"),
+            StartError::ElectronRunning => f.write_str(migrate::STILL_RUNNING),
         }
     }
 }
@@ -591,6 +600,17 @@ impl AppCore {
     /// snapshot's `bridge` says why, as the banner does.
     pub async fn start(paths: AppPaths, options: StartOptions) -> Result<Arc<AppCore>, StartError> {
         let instance_lock = lock_data_dir(&paths.data_dir)?;
+        // before anything reads the folder: an Electron copy on it stops the start, Electron's data is taken over
+        let update_note = match &options.migration {
+            Some(system) => migrate::adopt(
+                &paths.data_dir,
+                &options.version,
+                system.as_ref(),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .map_err(|_| StartError::ElectronRunning)?,
+            None => None,
+        };
         let settings_file = SettingsFile::new(
             &paths.data_dir,
             first_start_settings(&paths.downloads_dir, options.isolated),
@@ -655,7 +675,8 @@ impl AppCore {
         let platform = options.instagram;
         let telegram_options = options.telegram;
         // the kept session, read on the blocking threads (it may ask the keyring); TS reads it in the constructor
-        let session = instagram::load_session(&paths.data_dir, platform.as_ref()).await;
+        let session =
+            instagram::load_session(&paths.data_dir, platform.as_ref(), update_note).await;
         let core = Arc::new_cyclic(|me| AppCore {
             instagram: instagram::Instagram::new(instagram::Wiring {
                 me: me.clone(),

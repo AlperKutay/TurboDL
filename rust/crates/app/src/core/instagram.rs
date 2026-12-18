@@ -85,10 +85,12 @@ fn unsaved_note(err: &io::Error) -> String {
 }
 
 /// Loads the kept session on the blocking threads. A session that can't be read (a lost key, a keyring that
-/// failed for a moment, a damaged file) starts signed out, and says why on stderr.
+/// failed for a moment, a damaged file) starts signed out, and says why on stderr. `update_note`, the note of a
+/// folder just taken over from the Electron app, is shown when nothing is to be said of the session itself.
 pub(crate) async fn load_session(
     data_dir: &Path,
     platform: &dyn InstagramPlatform,
+    update_note: Option<String>,
 ) -> LoadedSession {
     let crypt = platform.crypt();
     let mut session = InstagramSession::new(data_dir.join(SESSION_FILE), crypt.clone());
@@ -100,9 +102,9 @@ pub(crate) async fn load_session(
             note
         });
         LoadedSession {
+            note: note.or(update_note),
             memory_only: !crypt.available(),
             session,
-            note,
         }
     };
     match tokio::task::spawn_blocking(work).await {

@@ -331,7 +331,8 @@ async fn a_hangup_ignored_at_start_stays_ignored() {
 /// manifests (`native-host/`), no copied command (`bin/`), no login item. On Unix the login item and the browsers'
 /// folders live under `$HOME`/`$XDG_CONFIG_HOME`, so a temp home catches a slip there, with launch at login on; on
 /// Windows they would be the real registry, so there it stays off and the gate itself is pinned in
-/// `tests/lifecycle.rs`. CI's `cargo test --release` runs this against the release binary too.
+/// `tests/lifecycle.rs`. CI's `cargo test --release` runs this against the release binary too. A folder an Electron
+/// app used is not taken over either (no marker, its sealed files where they were): only the installed app does that.
 #[test]
 fn a_test_run_reaches_nothing_outside_its_data_folder() {
     let base = tempfile::tempdir().unwrap();
@@ -342,6 +343,9 @@ fn a_test_run_reaches_nothing_outside_its_data_folder() {
         ""
     };
     let data = data_dir_with_settings(base.path(), extra);
+    std::fs::write(data.path().join("Local State"), "{}").unwrap();
+    std::fs::write(data.path().join("instagram-session.bin"), b"v10sealed").unwrap();
+    std::fs::write(data.path().join("telegram-token.bin"), b"v10sealed").unwrap();
     #[allow(unused_mut)]
     let mut command = Command::new(env!("CARGO_BIN_EXE_turbodl-app"));
     #[cfg(unix)]
@@ -351,8 +355,20 @@ fn a_test_run_reaches_nothing_outside_its_data_folder() {
     // every start-up step (login item, native host, command copy) runs before the listening line
     let app = App::start_by(command, data.path(), 0);
     assert!(app.port.is_some(), "{}", app.stderr_text());
-    for name in ["native-host", "bin"] {
+    for name in [
+        "native-host",
+        "bin",
+        "rust-migrated.json",
+        "electron-backup",
+    ] {
         assert!(!data.path().join(name).exists(), "{name} written");
+    }
+    for sealed in ["instagram-session.bin", "telegram-token.bin"] {
+        assert_eq!(
+            std::fs::read(data.path().join(sealed)).unwrap(),
+            b"v10sealed",
+            "{sealed}"
+        );
     }
     let mut found = Vec::new();
     let mut dirs = vec![home.path().to_path_buf()];

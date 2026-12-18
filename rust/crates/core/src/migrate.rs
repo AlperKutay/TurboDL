@@ -1,0 +1,152 @@
+//! The file steps of adopting an Electron TurboDL's data folder in place: the Rust app reads Electron's `settings.json`,
+//! `state.json`, `api.json`, ledgers and other stores as they are (same names, same shapes), so taking the folder over
+//! is only this:
+//!
+//! - [`electron_data`]: Chromium's files at the top of the folder (Electron's `userData` is a Chromium profile) and no
+//!   [`MARKER_FILE`] yet.
+//! - [`back_up`]: the stores Electron last wrote, copied into [`BACKUP_DIR`] (small files), so going back to the
+//!   Electron app has them as it left them.
+//! - [`move_secrets_aside`]: the Instagram session and the bot token sealed by Electron's safeStorage (Chromium's
+//!   `v10`/`v11` blobs) can't be read here; they keep their bytes under another name (`*.electron.bin`), so a later
+//!   Rust save never overwrites them and going back to the Electron app can use them again.
+//! - [`remove_launchers`]: the Electron app's native host and command line launchers, which start the Electron exe
+//!   (the Rust app writes its own manifests and `bin/turbodl` at every installed start).
+//! - [`write_marker`]: done; later starts skip all of this.
+//!
+//! Every step can run again after a run that stopped half-way: nothing already copied or moved aside is replaced.
+//! The steps that reach outside the folder (whether an Electron copy runs on it, its login item) are the app's.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+
+/// Written once the folder was adopted: `{ "from": "electron", "version", "at" }` (epoch ms).
+pub const MARKER_FILE: &str = "rust-migrated.json";
+/// Where the Electron app's last stores are kept.
+pub const BACKUP_DIR: &str = "electron-backup";
+/// Chromium's own files at the top of Electron's `userData`: any of them says an Electron app used the folder.
+const CHROMIUM_FILES: [&str; 3] = ["Local State", "Preferences", "Partitions"];
+/// The stores copied into [`BACKUP_DIR`].
+pub const BACKED_UP: [&str; 6] = [
+    "settings.json",
+    "state.json",
+    "telegram-state.json",
+    "instagram-profiles.json",
+    "instagram-collections.json",
+    "instagram-profile-list.json",
+];
+/// The sealed files, by the stem their copy aside is named after (`<stem>.electron.bin`).
+const SEALED: [(&str, &str); 2] = [
+    ("instagram-session.bin", "instagram-session"),
+    ("telegram-token.bin", "telegram-token"),
+];
+/// The Electron app's launchers: the native host's (`native-host.ts`) and the command line's (`cli-install.ts`).
+pub const LAUNCHERS: [&str; 5] = [
+    "native-host/turbodl-host.bat",
+    "native-host/turbodl-host.sh",
+    "native-host/host.cjs",
+    "bin/turbodl.cfg",
+    "bin/turbodl.cjs",
+];
+
+/// The folder holds an Electron TurboDL's data not adopted yet.
+pub fn electron_data(dir: &Path) -> bool {
+    !dir.join(MARKER_FILE).exists() && CHROMIUM_FILES.iter().any(|name| dir.join(name).exists())
+}
+
+/// Copies each of [`BACKED_UP`] that is there into [`BACKUP_DIR`], unless a copy is there already.
+pub fn back_up(dir: &Path) -> io::Result<()> {
+    let backup = dir.join(BACKUP_DIR);
+    fs::create_dir_all(&backup)?;
+    for name in BACKED_UP {
+        let from = dir.join(name);
+        let to = backup.join(name);
+        if from.is_file() && !to.exists() {
+            copy_new(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies through a temp file, so a copy cut short never stands as the backup.
+fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
+    let mut temp = to.as_os_str().to_owned();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    fs::copy(from, &temp)?;
+    fs::rename(&temp, to)
+}
+
+/// Electron's safeStorage output: Chromium's version prefix, then the sealed bytes. The Rust app's files start with
+/// a random nonce.
+pub fn is_safe_storage_blob(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"v10") || bytes.starts_with(b"v11")
+}
+
+/// Which of the sealed files lie aside with nothing of the Rust app's in their place: the session and the token the
+/// user has to give again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Aside {
+    pub session: bool,
+    pub token: bool,
+}
+
+/// Moves `instagram-session.bin` and `telegram-token.bin` to `<stem>.electron.bin` (or `<stem>.electron-<n>.bin` when
+/// that is taken) when they are Electron's; a file of the Rust app's stays.
+pub fn move_secrets_aside(dir: &Path) -> io::Result<Aside> {
+    let mut aside = [false; 2];
+    for (i, (file, stem)) in SEALED.iter().enumerate() {
+        let file = dir.join(file);
+        let electrons = match fs::read(&file) {
+            Ok(bytes) => is_safe_storage_blob(&bytes),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err),
+        };
+        if electrons {
+            fs::rename(&file, free_name(dir, stem))?;
+        }
+        aside[i] = !file.exists() && dir.join(format!("{stem}.electron.bin")).exists();
+    }
+    Ok(Aside {
+        session: aside[0],
+        token: aside[1],
+    })
+}
+
+/// `<stem>.electron.bin`, or the first `<stem>.electron-<n>.bin` (from 2) not taken.
+fn free_name(dir: &Path, stem: &str) -> PathBuf {
+    let first = dir.join(format!("{stem}.electron.bin"));
+    if !first.exists() {
+        return first;
+    }
+    (2..)
+        .map(|n| dir.join(format!("{stem}.electron-{n}.bin")))
+        .find(|name| !name.exists())
+        .unwrap_or(first)
+}
+
+/// Removes [`LAUNCHERS`]; one that isn't there is fine.
+pub fn remove_launchers(dir: &Path) -> io::Result<()> {
+    for launcher in LAUNCHERS {
+        match fs::remove_file(dir.join(launcher)) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Writes [`MARKER_FILE`]: adopted by the app of `version` at `at` (epoch ms).
+pub fn write_marker(dir: &Path, version: &str, at: i64) -> io::Result<()> {
+    let text =
+        serde_json::to_string_pretty(&json!({ "from": "electron", "version": version, "at": at }))
+            .map_err(io::Error::other)?;
+    let file = dir.join(MARKER_FILE);
+    let mut temp = file.as_os_str().to_owned();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    fs::write(&temp, text)?;
+    fs::rename(&temp, &file)
+}

@@ -8,10 +8,11 @@
 //!
 //! What reaches the system outside the data folder (the browsers' native host registration, the
 //! `turbodl` command in `<data dir>/bin` and Settings' PATH install, launch at login, the real
-//! power runner) is only for an installed app: a release build, not a test run
-//! ([`installed_run`]). Debug builds keep to `TurboDL-dev` (D11) and their own keyring service and
-//! notification identity; every run but the installed app (debug builds and test runs) first
-//! downloads into `<Downloads>/TurboDL-dev` with the clipboard unwatched (`StartOptions::isolated`).
+//! power runner, taking over an Electron TurboDL's folder and its login item) is only for an
+//! installed app: a release build, not a test run ([`installed_run`]). Debug builds keep to
+//! `TurboDL-dev` (D11) and their own keyring service and notification identity; every run but the
+//! installed app (debug builds and test runs) first downloads into `<Downloads>/TurboDL-dev` with
+//! the clipboard unwatched (`StartOptions::isolated`).
 //!
 //! The scheduler's after-all sleep and shutdown run through [`SystemPowerRunner`], which only
 //! this file can build: tests (and the library they link) can't reach it. Debug builds,
@@ -50,6 +51,8 @@ use turbodl_core::launch::{client_launch, system_env};
 
 /// The command line install's real system: only this binary can build it.
 mod system_cli;
+/// The real Electron checks of the data folder's takeover: only this binary can build them.
+mod system_migration;
 
 /// Says why the app stops: on stderr, and in a message box when `alert` (not `--headless`).
 fn report(alert: bool, message: &str) {
@@ -120,6 +123,10 @@ fn main() {
         )),
         cli_install: installed_run().then(|| system_cli::deps(&paths.data_dir)),
         isolated: !installed_run(),
+        migration: installed_run().then(|| {
+            Arc::new(system_migration::SystemElectron)
+                as Arc<dyn turbodl_app::migrate::ElectronSystem>
+        }),
         telegram: telegram_options(test_run(), std::env::var(TELEGRAM_TEST_API_ENV).ok()),
         ..StartOptions::default()
     };

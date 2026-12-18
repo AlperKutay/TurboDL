@@ -1,0 +1,601 @@
+//! The first start over an Electron TurboDL's data folder (`turbodl_app::migrate`, run inside `AppCore::start` right
+//! after the data folder's lock): the folder is read in place, the sealed files go aside with one note, the Electron
+//! launchers and login item go, a marker is written, and a later start changes nothing. A start refuses while an
+//! Electron copy holds the folder.
+//!
+//! The data is a temp copy of `core/tests/golden/electron-0.13.0` (the Electron app's own files). Whatever reaches
+//! outside the folder (is Electron running, its login item) is a fake here; the real checks are tested on temp files
+//! and, on Windows, on a `HKCU\Software\TurboDL-rust-test-<uuid>` key the test makes and deletes. Never the real
+//! folder, the real Run key or any running process.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::Value;
+use turbodl_app::core::{AppCore, AppPaths, NoOpener, StartError, StartOptions};
+use turbodl_app::migrate::electron::{electron_run_values, run_value_exe};
+use turbodl_app::migrate::{ElectronSystem, STILL_RUNNING, update_note};
+use turbodl_core::instagram::profile_list::ListState;
+use turbodl_core::migrate::{Aside, BACKED_UP, BACKUP_DIR, MARKER_FILE};
+
+/// Stands in for the system: whether an Electron copy holds the folder, and its login item.
+#[derive(Default)]
+struct FakeElectron {
+    running: AtomicBool,
+    asked: Mutex<Vec<PathBuf>>,
+    removals: AtomicUsize,
+}
+
+impl ElectronSystem for FakeElectron {
+    fn holds(&self, data_dir: &Path) -> bool {
+        self.asked.lock().unwrap().push(data_dir.to_path_buf());
+        self.running.load(Ordering::SeqCst)
+    }
+
+    fn remove_login_items(&self) -> io::Result<Vec<String>> {
+        self.removals.fetch_add(1, Ordering::SeqCst);
+        Ok(vec!["com.turbodl.app".to_string()])
+    }
+}
+
+fn electron_profile() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/golden/electron-0.13.0")
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else if entry.file_name() != ".gitattributes" {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Every file under `dir` (relative path → bytes).
+fn tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                walk(root, &entry.path(), out);
+            } else {
+                let name = entry
+                    .path()
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(name, fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+fn read_json(file: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap()
+}
+
+/// A temp copy of the Electron profile whose downloads folder is inside the temp folder.
+struct Profile {
+    root: tempfile::TempDir,
+    /// `settings.json` as the start should read it.
+    settings: Value,
+}
+
+impl Profile {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("TurboDL");
+        copy_tree(&electron_profile(), &data);
+        let mut settings = read_json(&data.join("settings.json"));
+        settings["baseDir"] = root
+            .path()
+            .join("Downloads")
+            .join("TurboDL")
+            .to_string_lossy()
+            .into();
+        fs::write(
+            data.join("settings.json"),
+            serde_json::to_string_pretty(&settings).unwrap(),
+        )
+        .unwrap();
+        Profile { root, settings }
+    }
+
+    fn data(&self) -> PathBuf {
+        self.root.path().join("TurboDL")
+    }
+
+    async fn start(
+        &self,
+        migration: Option<Arc<dyn ElectronSystem>>,
+    ) -> Result<Arc<AppCore>, StartError> {
+        AppCore::start(
+            AppPaths {
+                data_dir: self.data(),
+                downloads_dir: self.root.path().join("Downloads"),
+            },
+            StartOptions {
+                port: Some(0),
+                opener: Arc::new(NoOpener),
+                save_debounce: Duration::from_millis(10),
+                documents_dir: Some(self.root.path().join("Documents")),
+                extension_dir: Some(self.root.path().join("extension-src")),
+                migration,
+                ..StartOptions::default()
+            },
+        )
+        .await
+    }
+}
+
+const BOTH_NOTE: &str =
+    "TurboDL was updated. Sign in to Instagram once more and enter the Telegram bot token again.";
+
+#[test]
+fn the_note_says_what_has_to_be_given_again() {
+    assert_eq!(update_note(Aside::default()), None);
+    assert_eq!(
+        update_note(Aside {
+            session: true,
+            token: false
+        })
+        .as_deref(),
+        Some("TurboDL was updated. Sign in to Instagram once more.")
+    );
+    assert_eq!(
+        update_note(Aside {
+            session: false,
+            token: true
+        })
+        .as_deref(),
+        Some("TurboDL was updated. Enter the Telegram bot token again.")
+    );
+    assert_eq!(
+        update_note(Aside {
+            session: true,
+            token: true
+        })
+        .as_deref(),
+        Some(BOTH_NOTE)
+    );
+    assert_eq!(
+        STILL_RUNNING,
+        "The old TurboDL is still running. Quit it (tray → Quit), then start TurboDL again."
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_start_adopts_the_electron_folder_in_place() {
+    let p = Profile::new();
+    let before = tree(&p.data());
+    let electron = Arc::new(FakeElectron::default());
+    let core = p
+        .start(Some(electron.clone()))
+        .await
+        .unwrap_or_else(|err| panic!("start: {err}"));
+    let snap = core.snapshot();
+    // settings and downloads as Electron kept them: nothing dropped
+    assert_eq!(serde_json::to_value(&snap.settings).unwrap(), p.settings);
+    let ids: Vec<String> = snap.downloads.iter().map(|d| d.record.id.clone()).collect();
+    let rows = read_json(&p.data().join("state.json"))["downloads"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let stored: Vec<String> = rows
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, stored);
+    // the unfinished profile list is there, stopped as after any restart
+    let list = snap.profile_list.expect("the list");
+    assert_eq!(
+        (list.name.as_str(), list.rows.len(), list.state),
+        ("friends.txt", 4, ListState::Stopped)
+    );
+    // one note for what has to be given again
+    assert_eq!(snap.instagram.session_note.as_deref(), Some(BOTH_NOTE));
+    assert!(!snap.instagram.signed_in);
+    core.shutdown().await.unwrap();
+    drop(core);
+
+    let after = tree(&p.data());
+    // state.json written back by the Rust app holds the same rows
+    assert_eq!(
+        read_json(&p.data().join("state.json"))["downloads"],
+        Value::Array(rows)
+    );
+    // the sealed files aside, byte for byte
+    assert!(!after.contains_key("instagram-session.bin"));
+    assert!(!after.contains_key("telegram-token.bin"));
+    assert_eq!(
+        after["instagram-session.electron.bin"],
+        before["instagram-session.bin"]
+    );
+    assert_eq!(
+        after["telegram-token.electron.bin"],
+        before["telegram-token.bin"]
+    );
+    // Electron's last stores kept as they were
+    for name in BACKED_UP {
+        assert_eq!(
+            after[&format!("{BACKUP_DIR}/{name}")],
+            before[name],
+            "{name}"
+        );
+    }
+    // its launchers gone, the rest of the folder kept (Chromium's files, the manifests the installed app rewrites)
+    assert!(!after.contains_key("native-host/turbodl-host.bat"));
+    assert!(!after.contains_key("bin/turbodl.cfg"));
+    for kept in [
+        "Local State",
+        "Preferences",
+        "Partitions/instagram/Preferences",
+        "native-host/com.turbodl.host.json",
+        "instagram-backups/profile-51234.json",
+        "instagram-profiles.json",
+        "instagram-collections.json",
+        "telegram-state.json",
+    ] {
+        assert_eq!(after.get(kept), before.get(kept), "{kept}");
+    }
+    // the API's token carries over
+    assert_eq!(
+        read_json(&p.data().join("api.json"))["token"],
+        "5e1f0a9c3b7d2e4f6a8b0c1d3e5f7a9b2c4d6e8f0a1b3c5d7e9f1a2b4c6d8e0f"
+    );
+    // its login item removed once, the folder checked once
+    assert_eq!(electron.removals.load(Ordering::SeqCst), 1);
+    assert_eq!(*electron.asked.lock().unwrap(), vec![p.data()]);
+    let marker = read_json(&p.data().join(MARKER_FILE));
+    assert_eq!(marker["from"], "electron");
+    assert_eq!(marker["version"], env!("CARGO_PKG_VERSION"));
+    assert!(marker["at"].as_i64().unwrap() > 1_700_000_000_000);
+    assert!(!after.contains_key("state.json.bak"));
+    assert!(!p.root.path().join("Downloads").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_start_changes_nothing_of_the_migration_but_still_checks_for_electron() {
+    let p = Profile::new();
+    let electron = Arc::new(FakeElectron::default());
+    let core = p.start(Some(electron.clone())).await.unwrap();
+    core.shutdown().await.unwrap();
+    drop(core);
+    let first = tree(&p.data());
+
+    let core = p.start(Some(electron.clone())).await.unwrap();
+    // nothing to tell any more: no sealed file of Electron's is in the way
+    assert_eq!(core.snapshot().instagram.session_note, None);
+    core.shutdown().await.unwrap();
+    drop(core);
+    let second = tree(&p.data());
+    for (name, bytes) in &first {
+        let migration =
+            name == MARKER_FILE || name.starts_with(BACKUP_DIR) || name.ends_with(".electron.bin");
+        if migration {
+            assert_eq!(second.get(name), Some(bytes), "{name}");
+        }
+    }
+    let new: Vec<&String> = second.keys().filter(|n| !first.contains_key(*n)).collect();
+    assert!(new.is_empty(), "{new:?}");
+    assert_eq!(electron.removals.load(Ordering::SeqCst), 1);
+
+    // D10 on every start: an Electron copy on the adopted folder still refuses the start
+    electron.running.store(true, Ordering::SeqCst);
+    let refused = p.start(Some(electron.clone())).await;
+    assert!(matches!(refused, Err(StartError::ElectronRunning)));
+    assert_eq!(electron.asked.lock().unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_electron_copy_on_the_folder_refuses_the_start_and_leaves_its_files_alone() {
+    let p = Profile::new();
+    let before = tree(&p.data());
+    let electron = Arc::new(FakeElectron::default());
+    electron.running.store(true, Ordering::SeqCst);
+    let Err(err) = p.start(Some(electron.clone())).await else {
+        panic!("started while Electron holds the folder");
+    };
+    assert!(matches!(err, StartError::ElectronRunning));
+    assert_eq!(err.to_string(), STILL_RUNNING);
+    let mut after = tree(&p.data());
+    // only the Rust app's own lock file came
+    assert!(after.remove("turbodl.lock").is_some());
+    assert_eq!(after, before);
+    assert_eq!(electron.removals.load(Ordering::SeqCst), 0);
+
+    // Electron quit: the next start adopts the folder (the refused one let go of the lock)
+    electron.running.store(false, Ordering::SeqCst);
+    let core = p.start(Some(electron.clone())).await.unwrap();
+    core.shutdown().await.unwrap();
+    assert!(p.data().join(MARKER_FILE).is_file());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_electron_never_used_is_left_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("TurboDL");
+    let electron = Arc::new(FakeElectron::default());
+    let core = AppCore::start(
+        AppPaths {
+            data_dir: data.clone(),
+            downloads_dir: root.path().join("Downloads"),
+        },
+        StartOptions {
+            port: Some(0),
+            opener: Arc::new(NoOpener),
+            documents_dir: Some(root.path().join("Documents")),
+            extension_dir: Some(root.path().join("extension-src")),
+            migration: Some(electron.clone()),
+            ..StartOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(core.snapshot().instagram.session_note, None);
+    core.shutdown().await.unwrap();
+    assert!(!data.join(MARKER_FILE).exists());
+    assert!(!data.join(BACKUP_DIR).exists());
+    assert_eq!(electron.removals.load(Ordering::SeqCst), 0);
+    assert_eq!(electron.asked.lock().unwrap().len(), 1);
+}
+
+/// Debug builds and test runs get no migration (`main` passes one only to the installed app): the folder is
+/// read as it is and nothing of the migration happens.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_migration_the_electron_folder_is_not_adopted() {
+    let p = Profile::new();
+    let core = p.start(None).await.unwrap();
+    core.shutdown().await.unwrap();
+    drop(core);
+    let after = tree(&p.data());
+    assert!(!after.contains_key(MARKER_FILE));
+    assert!(after.contains_key("instagram-session.bin"));
+    assert!(after.contains_key("telegram-token.bin"));
+    assert!(after.contains_key("native-host/turbodl-host.bat"));
+    assert!(!after.keys().any(|n| n.starts_with(BACKUP_DIR)));
+}
+
+// the real checks, on temp files and test keys only
+
+#[test]
+fn the_exe_a_run_value_starts() {
+    let exe = |data: &str| run_value_exe(data).map(|p| p.to_string_lossy().into_owned());
+    assert_eq!(
+        exe(r#""C:\Users\o\AppData\Local\Programs\@turbodldesktop\TurboDL.exe" --hidden"#)
+            .as_deref(),
+        Some(r"C:\Users\o\AppData\Local\Programs\@turbodldesktop\TurboDL.exe")
+    );
+    assert_eq!(
+        exe(r"C:\Program Files\TurboDL\TurboDL.exe --hidden").as_deref(),
+        Some(r"C:\Program Files\TurboDL\TurboDL.exe")
+    );
+    assert_eq!(
+        exe(r"C:\Tools\Thing.EXE").as_deref(),
+        Some(r"C:\Tools\Thing.EXE")
+    );
+    assert_eq!(exe(r"C:\tool\run --flag").as_deref(), Some(r"C:\tool\run"));
+    assert_eq!(exe(r#""unclosed"#), None);
+    assert_eq!(exe("  "), None);
+}
+
+#[test]
+fn electrons_run_values_are_found_by_the_exe_they_start_whatever_their_name() {
+    let own = Path::new(r"C:\Users\o\AppData\Local\Programs\TurboDL");
+    let values = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+        list.iter()
+            .map(|(n, d)| (n.to_string(), d.to_string()))
+            .collect()
+    };
+    let found = electron_run_values(
+        &values(&[
+            (
+                "com.turbodl.app",
+                r#""C:\Users\o\AppData\Local\Programs\@turbodldesktop\TurboDL.exe" --hidden"#,
+            ),
+            (
+                "electron.app.TurboDL",
+                r"C:\Users\o\AppData\Local\Programs\@turbodldesktop\turbodl.exe --hidden",
+            ),
+            // ours: this exe's folder, whatever the exe is called
+            (
+                "TurboDL",
+                r#""C:\Users\o\AppData\Local\Programs\TurboDL\turbodl-app.exe" --hidden"#,
+            ),
+            (
+                "Mine too",
+                r#""c:\users\o\appdata\local\programs\turbodl\TurboDL.exe" --hidden"#,
+            ),
+            // other programs
+            (
+                "OneDrive",
+                r#""C:\Program Files\Microsoft OneDrive\OneDrive.exe" /background"#,
+            ),
+            ("Downloader", r#""C:\Apps\TurboDLX.exe""#),
+            ("Broken", r#""unclosed"#),
+        ]),
+        own,
+    );
+    assert_eq!(
+        found,
+        vec![
+            "com.turbodl.app".to_string(),
+            "electron.app.TurboDL".to_string()
+        ]
+    );
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+
+    use super::*;
+    use turbodl_app::migrate::electron::{lockfile_held, remove_electron_run_values};
+
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_DELETE: u32 = 0x4;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+
+    #[test]
+    fn a_lockfile_chromium_holds_open_marks_a_running_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let lockfile = dir.path().join("lockfile");
+        assert!(!lockfile_held(dir.path()));
+        {
+            // Chromium's process singleton: written, readable by others, never writable by them
+            let _held = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&lockfile)
+                .unwrap();
+            assert!(lockfile_held(dir.path()));
+        }
+        // a lockfile left behind by a copy that was killed holds nothing
+        assert!(lockfile.is_file());
+        assert!(!lockfile_held(dir.path()));
+        fs::remove_file(&lockfile).unwrap();
+        {
+            // removed when the copy closes it
+            let _held = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .access_mode(0x4000_0000 | 0x0001_0000)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+                .open(&lockfile)
+                .unwrap();
+            assert!(lockfile_held(dir.path()));
+        }
+        assert!(!lockfile.exists());
+        assert!(!lockfile_held(dir.path()));
+    }
+
+    /// `HKCU\Software\TurboDL-rust-test-<uuid>`, deleted when dropped (a failing test too).
+    struct TempKey(String);
+
+    impl Drop for TempKey {
+        fn drop(&mut self) {
+            let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn electrons_run_value_and_its_startup_twin_go_and_the_rest_stays() {
+        let key = TempKey(format!(
+            r"Software\TurboDL-rust-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let run_key = format!(r"{}\Run", key.0);
+        let approved_key = format!(r"{}\StartupApproved\Run", key.0);
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (run, _) = hkcu.create_subkey(&run_key).unwrap();
+        run.set_value(
+            "com.turbodl.app",
+            &r#""C:\Old\@turbodldesktop\TurboDL.exe" --hidden"#,
+        )
+        .unwrap();
+        run.set_value("TurboDL", &r#""C:\New\TurboDL\turbodl-app.exe" --hidden"#)
+            .unwrap();
+        run.set_value("Other", &r#""C:\Other\other.exe""#).unwrap();
+        let (approved, _) = hkcu.create_subkey(&approved_key).unwrap();
+        let twin = winreg::RegValue {
+            bytes: vec![3u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].into(),
+            vtype: winreg::enums::RegType::REG_BINARY,
+        };
+        approved.set_raw_value("com.turbodl.app", &twin).unwrap();
+        approved.set_raw_value("Other", &twin).unwrap();
+
+        let removed =
+            remove_electron_run_values(&run_key, &approved_key, Path::new(r"C:\New\TurboDL"))
+                .unwrap();
+        assert_eq!(removed, vec!["com.turbodl.app".to_string()]);
+        let names = |k: &RegKey| -> Vec<String> {
+            let mut names: Vec<String> = k.enum_values().map(|v| v.unwrap().0).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            names(&run),
+            vec!["Other".to_string(), "TurboDL".to_string()]
+        );
+        assert_eq!(names(&approved), vec!["Other".to_string()]);
+        // again: nothing left of Electron's
+        assert!(
+            remove_electron_run_values(&run_key, &approved_key, Path::new(r"C:\New\TurboDL"))
+                .unwrap()
+                .is_empty()
+        );
+        // no keys at all: nothing to do
+        drop(run);
+        drop(approved);
+        hkcu.delete_subkey_all(&key.0).unwrap();
+        assert!(
+            remove_electron_run_values(&run_key, &approved_key, Path::new(r"C:\New\TurboDL"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(hkcu.open_subkey(&key.0).is_err(), "the check created a key");
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+    use turbodl_app::migrate::electron::{pid_alive, singleton_lock_held};
+
+    #[test]
+    fn a_singleton_lock_of_a_live_process_on_this_host_marks_a_running_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let alive = |pid: i32| pid == 4242;
+        assert!(!singleton_lock_held(dir.path(), "box", alive));
+        symlink("box-4242", dir.path().join("SingletonLock")).unwrap();
+        assert!(singleton_lock_held(dir.path(), "box", alive));
+        // another machine's lock (a shared home folder), or a process that is gone
+        assert!(!singleton_lock_held(dir.path(), "other", alive));
+        fs::remove_file(dir.path().join("SingletonLock")).unwrap();
+        symlink("box-4243", dir.path().join("SingletonLock")).unwrap();
+        assert!(!singleton_lock_held(dir.path(), "box", alive));
+        // a host name with dashes
+        fs::remove_file(dir.path().join("SingletonLock")).unwrap();
+        symlink("my-box-4242", dir.path().join("SingletonLock")).unwrap();
+        assert!(singleton_lock_held(dir.path(), "my-box", alive));
+        // not a lock Chromium writes
+        fs::remove_file(dir.path().join("SingletonLock")).unwrap();
+        symlink("garbage", dir.path().join("SingletonLock")).unwrap();
+        assert!(!singleton_lock_held(dir.path(), "box", |_| true));
+    }
+
+    #[test]
+    fn this_process_is_alive_and_no_process_or_group_is_ever_signalled() {
+        assert!(pid_alive(std::process::id() as i32));
+        // 0 and negative numbers name process groups: never asked about
+        assert!(!pid_alive(0));
+        assert!(!pid_alive(-1));
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id() as i32;
+        child.wait().unwrap();
+        assert!(!pid_alive(pid));
+    }
+}
