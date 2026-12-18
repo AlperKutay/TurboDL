@@ -1,7 +1,7 @@
 //! The command's exit codes (TS `cli/exit.ts`).
 
 use turbodl_core::instagram::profile_list::{ListRowState, ListState, ProfileListView};
-use turbodl_core::jobs::model::{Job, JobReason, JobState};
+use turbodl_core::jobs::model::Job;
 
 /// The table of exit codes.
 pub struct ExitCodes {
@@ -29,17 +29,49 @@ pub const EXIT: ExitCodes = ExitCodes {
 
 /// A followed job's code; `cancelled_here`: this command cancelled it. A job not ended (the stream closed first) is 5.
 pub fn exit_code_of(job: &Job, cancelled_here: bool) -> i32 {
-    match job.state {
-        JobState::Done if job.limited == Some(true) => EXIT.sign_in,
-        JobState::Done => EXIT.ok,
-        JobState::Failed => match job.reason {
-            Some(JobReason::SignInRequired) => EXIT.sign_in,
-            Some(JobReason::RateLimited) => EXIT.rate_limited,
+    exit_code_of_end(&JobEnd::of(job), cancelled_here)
+}
+
+/// What a job's code is read from, by the names the API writes: a newer app's job this version can't read whole
+/// still gives its code, as the TS reads the fields it knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobEnd {
+    pub state: String,
+    pub reason: Option<String>,
+    pub limited: bool,
+}
+
+impl JobEnd {
+    pub fn of(job: &Job) -> Self {
+        Self {
+            state: wire_name(&job.state),
+            reason: job.reason.as_ref().map(wire_name),
+            limited: job.limited == Some(true),
+        }
+    }
+}
+
+/// A value's name on the wire (`signInRequired`).
+fn wire_name(value: &impl serde::Serialize) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => String::new(),
+    }
+}
+
+/// [`exit_code_of`] on the job's wire names (TS `exitCodeOf`, which switches on the texts).
+pub fn exit_code_of_end(job: &JobEnd, cancelled_here: bool) -> i32 {
+    match job.state.as_str() {
+        "done" if job.limited => EXIT.sign_in,
+        "done" => EXIT.ok,
+        "failed" => match job.reason.as_deref() {
+            Some("signInRequired") => EXIT.sign_in,
+            Some("rateLimited") => EXIT.rate_limited,
             _ => EXIT.failed,
         },
-        JobState::Cancelled if cancelled_here => EXIT.interrupted,
-        JobState::Cancelled => EXIT.stopped,
-        JobState::Queued | JobState::Running => EXIT.unreachable,
+        "cancelled" if cancelled_here => EXIT.interrupted,
+        "cancelled" => EXIT.stopped,
+        _ => EXIT.unreachable,
     }
 }
 

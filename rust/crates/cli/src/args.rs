@@ -282,11 +282,30 @@ fn parse_wait(text: Option<&str>) -> Result<ListWait, String> {
     }
 }
 
-/// Node's `path.resolve(cwd, p)`: `p` joined to `cwd` unless it is absolute itself (on Windows a leading `\` keeps
-/// `cwd`'s drive), with `.` and `..` taken away and the system's separators.
+/// Node's `path.resolve(cwd, p)`: `p` joined to `cwd` unless it is absolute itself (on Windows a leading `\\` keeps
+/// `cwd`'s drive, and a drive-relative `C:foo` is read in `cwd` when `cwd` is on that drive, else at the drive's root),
+/// with `.` and `..` taken away and the system's separators. (Node also reads a drive-relative path in the folder the
+/// shell last used on that drive, `%=C:%`; here that drive's root.)
 pub fn resolve_path(cwd: &Path, p: &str) -> PathBuf {
+    let given = Path::new(p);
+    let joined = match given.components().next() {
+        Some(Component::Prefix(drive)) if !given.has_root() => {
+            let rest: PathBuf = given.components().skip(1).collect();
+            let same_drive = matches!(
+                cwd.components().next(),
+                Some(Component::Prefix(at)) if at.as_os_str().eq_ignore_ascii_case(drive.as_os_str())
+            );
+            let base = if same_drive {
+                cwd.to_path_buf()
+            } else {
+                PathBuf::from(drive.as_os_str()).join(std::path::MAIN_SEPARATOR_STR)
+            };
+            base.join(rest)
+        }
+        _ => cwd.join(p),
+    };
     let mut out = PathBuf::new();
-    for part in cwd.join(p).components() {
+    for part in joined.components() {
         match part {
             Component::Prefix(_) | Component::RootDir | Component::Normal(_) => out.push(part),
             Component::CurDir => {}

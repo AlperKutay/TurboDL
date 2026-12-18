@@ -129,7 +129,7 @@ fn cli(fake: &FakeApi, argv: &[&str], o: Opts) -> Running {
     let spawn_error = o.spawn_error;
     let files = o.files;
     let used_clock: Arc<dyn Clock> = if o.real_clock {
-        Arc::new(SystemClock)
+        Arc::new(SystemClock::new())
     } else {
         clock.clone()
     };
@@ -1513,6 +1513,83 @@ async fn list_exits_130_at_once_on_a_second_ctrl_c() {
     // given up, not ended by the stop's answer (which says "Stopped. Continue the list in TurboDL.")
     assert_eq!(c.stderr(), "");
     assert_eq!(c.stdout(), "");
+    // the stop the first press sent was let finish before the command ended
+    assert_eq!(fake.state().list_stops, 1);
+}
+
+#[tokio::test]
+async fn lets_the_cancels_of_a_first_ctrl_c_finish_when_a_second_gives_up() {
+    let fake = FakeApi::start().await;
+    let mut c = cli(&fake, &["get", "https://example.com/1"], Opts::default());
+    fake.subscribed("job1", 1).await;
+    // both presses before the cancel the first one sent could reach the app
+    c.interrupt();
+    c.interrupt();
+    assert_eq!(c.done().await, 130);
+    assert_eq!(cancelled(&fake), ["job1"]);
+}
+
+/// A newer app: `/v1/info` answers, and the job's events are `lines`, then the stream closes.
+async fn newer_app(lines: &'static str) -> tempfile::TempDir {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head);
+                let (kind, body) = if head.starts_with("GET /v1/info ") {
+                    ("application/json", "{}")
+                } else {
+                    ("application/x-ndjson", lines)
+                };
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let file = json!({
+        "api": 1, "version": "9", "port": port, "token": "tok",
+        "launch": {"file": "turbodl-test-never-started", "args": ["--hidden"]},
+    });
+    std::fs::write(dir.path().join("api.json"), file.to_string()).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn ends_a_job_at_its_end_even_when_a_newer_app_wrote_it() {
+    let fake = FakeApi::start().await;
+    // a kind and a reason this version doesn't know
+    let app = newer_app(concat!(
+        r#"{"type":"job","jobId":"n1","job":{"id":"n1","kind":"instagramReel","state":"running"}}"#,
+        "\n",
+        r#"{"type":"end","jobId":"n1","job":{"id":"n1","kind":"instagramReel","state":"failed","reason":"rateLimited"}}"#,
+        "\n",
+    ))
+    .await;
+    let mut c = cli(
+        &fake,
+        &["wait", "n1"],
+        Opts {
+            dir: Some(app.path().to_path_buf()),
+            ..Opts::default()
+        },
+    );
+    assert_eq!(c.done().await, 4);
+    assert_eq!(c.stderr(), "");
+    assert_eq!(c.clock.sleeps(), Vec::<u64>::new());
 }
 
 #[tokio::test]

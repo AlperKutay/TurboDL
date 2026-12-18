@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use turbodl_cli::output::{Output, OutputOptions};
-use turbodl_cli::wire::{EventLine, Received};
+use turbodl_cli::wire::{EventLine, ListedJob, Received};
 use turbodl_core::api::InstagramLoginResult;
 use turbodl_core::instagram::media::InstagramMediaKind;
 use turbodl_core::instagram::options::ProfileSaveOptions;
@@ -518,17 +518,17 @@ fn prints_an_added_jobs_id_or_its_job_line() {
 #[test]
 fn prints_the_jobs_as_a_table() {
     let jobs = [
-        Received::new(Job {
+        ListedJob::of(&Received::new(Job {
             url: "https://www.instagram.com/p/x/".into(),
             kind: JobKind::InstagramPost,
             reason: Some(JobReason::SignInRequired),
             limited: Some(true),
             ..make_job("b22")
-        }),
-        Received::new(Job {
+        })),
+        ListedJob::of(&Received::new(Job {
             files: vec![file("a.zip")],
             ..ended("a1", JobState::Done)
-        }),
+        })),
     ];
     let p = text();
     p.out.list(&jobs);
@@ -549,6 +549,42 @@ fn prints_the_jobs_as_a_table() {
     let p = text();
     p.out.list(&[]);
     assert_eq!(p.stdout.text(), "");
+}
+
+#[test]
+fn lists_a_newer_apps_job_it_cant_read_whole_by_its_fields() {
+    let raw =
+        r#"{"id":"n1","url":"https://x/","kind":"instagramReel","state":"waiting","extra":1}"#;
+    let job: ListedJob = serde_json::from_str(raw).unwrap();
+    let p = text();
+    p.out.list(std::slice::from_ref(&job));
+    assert_eq!(p.stdout.text(), "n1  waiting  instagramReel  https://x/\n");
+    let p = output(true, false, None);
+    p.out.list(&[job]);
+    assert_eq!(
+        p.stdout.text(),
+        format!("{{\"type\":\"job\",\"jobId\":\"n1\",\"job\":{raw}}}\n")
+    );
+}
+
+#[test]
+fn reads_an_end_line_whose_job_is_a_newer_apps() {
+    let line = EventLine::parse(
+        r#"{"type":"end","jobId":"j","job":{"id":"j","kind":"instagramReel","state":"failed","reason":"newReason","limited":true}}"#,
+    )
+    .unwrap();
+    assert!(line.event.is_none());
+    let end = line.end.unwrap();
+    assert_eq!(
+        (end.state.as_str(), end.reason.as_deref(), end.limited),
+        ("failed", Some("newReason"), true)
+    );
+    assert!(
+        EventLine::parse(r#"{"type":"file","jobId":"j","path":"p"}"#)
+            .unwrap()
+            .end
+            .is_none()
+    );
 }
 
 #[test]

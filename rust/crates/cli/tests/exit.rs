@@ -1,6 +1,8 @@
 //! The command's exit codes (port of `apps/desktop/test/cli/exit.test.ts`).
 
-use turbodl_cli::exit::{EXIT, combine_exit, exit_code_of, list_exit_code};
+use turbodl_cli::exit::{
+    EXIT, JobEnd, combine_exit, exit_code_of, exit_code_of_end, list_exit_code,
+};
 use turbodl_core::instagram::options::ProfileSaveOptions;
 use turbodl_core::instagram::profile_list::{
     ListRowState, ListState, ListWait, ProfileListRow, ProfileListView,
@@ -173,4 +175,24 @@ fn exposes_the_code_table() {
         ],
         [0, 1, 2, 3, 4, 5, 6, 130]
     );
+}
+
+#[test]
+fn gives_a_newer_apps_job_its_code_by_the_names_it_knows() {
+    let end = |state: &str, reason: Option<&str>, limited| JobEnd {
+        state: state.into(),
+        reason: reason.map(String::from),
+        limited,
+    };
+    assert_eq!(
+        exit_code_of_end(&end("failed", Some("newReason"), false), false),
+        1
+    );
+    assert_eq!(
+        exit_code_of_end(&end("failed", Some("rateLimited"), false), false),
+        4
+    );
+    assert_eq!(exit_code_of_end(&end("done", None, true), false), 3);
+    assert_eq!(exit_code_of_end(&end("cancelled", None, false), true), 130);
+    assert_eq!(exit_code_of_end(&end("paused", None, false), false), 5);
 }

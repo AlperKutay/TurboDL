@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use futures_util::FutureExt;
 use futures_util::future::try_join_all;
@@ -23,12 +24,12 @@ use turbodl_core::instagram::options::JobOptions;
 use turbodl_core::instagram::profile_list::{
     ListRowState, ListState, PROFILE_LIST_MAX, ProfileListView, parse_profile_list,
 };
-use turbodl_core::jobs::model::{Job, JobEvent, JobEventBody, JobRequest};
+use turbodl_core::jobs::model::{Job, JobRequest};
 
 use crate::args::{Command, InstagramAction, JobsCommand, ListCommand, help, parse_args};
-use crate::client::{self, ApiClient, ApiError};
+use crate::client::{ApiClient, ApiError, Pinger};
 use crate::discover::{CONNECT_TIMEOUT_MS, ConnectDeps, Connection, Ping, connect, read_api_file};
-use crate::exit::{EXIT, combine_exit, exit_code_of, list_exit_code};
+use crate::exit::{EXIT, JobEnd, combine_exit, exit_code_of_end, list_exit_code};
 use crate::output::{Output, OutputOptions, js_prefix};
 use crate::seams::{Clock, Interrupts, Listening, ReadFile, Spawn};
 use crate::wire::Received;
@@ -68,6 +69,8 @@ const POLL_MS: u64 = 250;
 const LIST_POLL_MS: u64 = 2000;
 /// The most characters the API takes for a list's name.
 const LIST_NAME_MAX: usize = 255;
+/// How long a command that ends waits for the cancels and the stop it sent on their own.
+const SETTLE_MS: u64 = 1000;
 
 /// Why a command stopped short: the API (exit 5) or anything else (exit 1).
 enum Failure {
@@ -93,9 +96,23 @@ struct Ctx {
     interrupts: Interrupts,
     /// Replaced when a followed stream finds the app on another port.
     client: Mutex<ApiClient>,
+    pinger: Arc<Pinger>,
+    /// Cancels sent on their own, which the command lets finish (briefly) before it ends.
+    sends: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Ctx {
+    /// Waits, at most [`SETTLE_MS`], for the cancels still on their way: a command that gives up at a second Ctrl+C
+    /// must not end the process under a cancel the first one sent (the TS ended only once its requests were done).
+    async fn settle(&self) {
+        let sends = std::mem::take(&mut *lock(&self.sends));
+        let _ = tokio::time::timeout(
+            Duration::from_millis(SETTLE_MS),
+            futures_util::future::join_all(sends),
+        )
+        .await;
+    }
+
     fn client(&self) -> ApiClient {
         lock(&self.client).clone()
     }
@@ -116,7 +133,7 @@ async fn find_app(ctx: &Ctx, gave_up: impl Fn() -> bool) -> Option<Connection> {
                 port,
                 token: file.token,
             };
-            if client::ping(&c).await {
+            if ctx.pinger.ping(&c).await {
                 return Some(c);
             }
         }
@@ -145,7 +162,7 @@ struct Following {
 /// How a followed stream ended.
 enum StreamEnd {
     /// The job at its `end`.
-    Ended(Box<Job>),
+    Ended(JobEnd),
     /// The stream closed first.
     Closed,
     /// The app doesn't know the job.
@@ -157,9 +174,10 @@ fn send_cancel(ctx: &Ctx, f: &mut Followed) {
     f.cancelled_here = true;
     let client = ctx.client();
     let id = f.id.clone();
-    tokio::spawn(async move {
+    let send = tokio::spawn(async move {
         let _ = client.cancel(&id).await;
     });
+    lock(&ctx.sends).push(send);
 }
 
 /// Follows jobs to their end together; Ctrl+C cancels them, a second Ctrl+C gives up at once. A stream that closes
@@ -277,7 +295,7 @@ impl Follower {
             }
         }
         if let StreamEnd::Ended(job) = end {
-            return Ok(exit_code_of(&job, self.cancelled_here(id)));
+            return Ok(exit_code_of_end(&job, self.cancelled_here(id)));
         }
         if !self.stop.is_cancelled() {
             let first = !std::mem::replace(&mut lock(&self.state).quit_shown, true);
@@ -299,12 +317,8 @@ impl Follower {
                 return Ok(StreamEnd::Closed);
             }
             self.ctx.out.event(&line);
-            if let Some(JobEvent {
-                body: JobEventBody::End { job },
-                ..
-            }) = line.event
-            {
-                return Ok(StreamEnd::Ended(job));
+            if let Some(end) = line.end {
+                return Ok(StreamEnd::Ended(end));
             }
         }
         Ok(StreamEnd::Closed)
@@ -396,11 +410,17 @@ impl ListFollower {
 
     /// The exit code once the list stopped going on, or 130 at a second Ctrl+C.
     async fn run(&self, request: ListRequest) -> Result<i32, Failure> {
-        tokio::select! {
+        let code = tokio::select! {
             biased;
             () = self.give_up.cancelled() => Ok(EXIT.interrupted),
             code = self.follow(request) => code,
+        };
+        // a stop on its way when the command gave up: let it finish, briefly
+        let stopping = lock(&self.state).stopping.take();
+        if let Some(stopping) = stopping {
+            let _ = tokio::time::timeout(Duration::from_millis(SETTLE_MS), stopping).await;
         }
+        code
     }
 
     async fn follow(&self, request: ListRequest) -> Result<i32, Failure> {
@@ -738,9 +758,11 @@ async fn command(ctx: &Arc<Ctx>, cmd: Command) -> Result<i32, Failure> {
                 Ok(EXIT.ok)
             }
         },
-        // answered before the app is looked for
+        // answered before the app is looked for: reaching here is a mistake of this program, said out loud
         Command::ProfileList(_) | Command::Telegram { .. } | Command::Help | Command::Version => {
-            Ok(EXIT.ok)
+            Err(Failure::Other(format!(
+                "turbodl can't run {cmd:?} as an app command."
+            )))
         }
     }
 }
@@ -764,7 +786,14 @@ async fn connected(world: World, out: &Arc<Output>, cmd: Command) -> Result<i32,
         },
         _ => Vec::new(),
     };
-    let ping: Box<Ping> = Box::new(|c| async move { client::ping(&c).await }.boxed());
+    let pinger = Arc::new(Pinger::new());
+    let ping: Box<Ping> = Box::new({
+        let pinger = pinger.clone();
+        move |c| {
+            let pinger = pinger.clone();
+            async move { pinger.ping(&c).await }.boxed()
+        }
+    });
     let conn = connect(ConnectDeps {
         dir: &world.user_data,
         spawn: &*world.spawn,
@@ -786,13 +815,19 @@ async fn connected(world: World, out: &Arc<Output>, cmd: Command) -> Result<i32,
         clock: world.clock,
         interrupts: world.interrupts,
         client: Mutex::new(ApiClient::new(conn)),
+        pinger,
+        sends: Mutex::new(Vec::new()),
     });
-    if let Command::ProfileList(list) = &cmd {
-        return ListFollower::new(ctx)
-            .run(list_request(list, profiles))
-            .await;
-    }
-    command(&ctx, cmd).await
+    let code = match &cmd {
+        Command::ProfileList(list) => {
+            ListFollower::new(ctx.clone())
+                .run(list_request(list, profiles))
+                .await
+        }
+        _ => command(&ctx, cmd).await,
+    };
+    ctx.settle().await;
+    code
 }
 
 /// Runs one command line and gives its exit code.

@@ -187,6 +187,39 @@ fn resolves_dir_as_node_path_resolve_does() {
     assert_eq!(jobs(parse(&["get", "u", "--dir", &given])).dir, Some(given));
 }
 
+#[cfg(windows)]
+#[test]
+fn resolves_a_drive_relative_dir_as_node_path_resolve_does() {
+    use std::path::{Component, Path};
+    let cwd = cwd();
+    let Some(Component::Prefix(drive)) = cwd.components().next() else {
+        panic!("no drive in {cwd:?}");
+    };
+    let drive = drive.as_os_str().to_string_lossy().into_owned();
+    // on cwd's drive: read in cwd, any case
+    for d in [drive.to_uppercase(), drive.to_lowercase()] {
+        assert_eq!(
+            jobs(parse(&["get", "u", "--dir", &format!("{d}foo")])).dir,
+            Some(resolved(&["foo"]))
+        );
+    }
+    // another drive: at its root
+    let other = if drive.starts_with('Q') { "R:" } else { "Q:" };
+    assert_eq!(
+        jobs(parse(&["get", "u", "--dir", &format!("{other}foo\\bar")])).dir,
+        Some(
+            Path::new(&format!("{other}\\foo\\bar"))
+                .to_string_lossy()
+                .into_owned()
+        )
+    );
+    // a leading backslash keeps cwd's drive
+    assert_eq!(
+        jobs(parse(&["get", "u", "--dir", "\\top"])).dir,
+        Some(format!("{drive}\\top"))
+    );
+}
+
 #[test]
 fn reads_job_options() {
     assert_eq!(

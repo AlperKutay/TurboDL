@@ -329,12 +329,12 @@ pub struct FakeApi {
 
 /// A port that takes connections and drops them at once, answering nothing. A closed port would do as well, but
 /// Windows takes about 2 s to refuse a connection to one, and the command pings 20 times while it looks for an app
-/// that quit.
-fn dead_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+/// that quit. A task of the test's runtime: it ends with the test.
+async fn dead_port() -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for connection in listener.incoming() {
+    tokio::spawn(async move {
+        while let Ok((connection, _)) = listener.accept().await {
             drop(connection);
         }
     });
@@ -369,7 +369,7 @@ impl FakeApi {
             dir: tempfile::tempdir().unwrap(),
             shared,
             servers: tokio::sync::Mutex::new(vec![]),
-            dead_port: dead_port(),
+            dead_port: dead_port().await,
         };
         fake.restart().await;
         Arc::new(fake)

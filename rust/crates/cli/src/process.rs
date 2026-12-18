@@ -44,11 +44,14 @@ pub fn main() -> i32 {
     };
     let interrupts = Interrupts::default();
     // Ctrl+C goes to whoever follows something; with nobody (still looking for the app, or a command that only
-    // asks) the command stops at once
+    // asks) the command stops at once. One listener for the whole run, so no press falls between two.
     runtime.spawn({
         let interrupts = interrupts.clone();
         async move {
-            while tokio::signal::ctrl_c().await.is_ok() {
+            let Ok(mut presses) = CtrlC::listen() else {
+                return;
+            };
+            while presses.next().await {
                 if !interrupts.press() {
                     std::process::exit(EXIT.interrupted);
                 }
@@ -65,12 +68,35 @@ pub fn main() -> i32 {
         version: VERSION.to_string(),
         user_data: user_data_dir(),
         spawn: Box::new(|launch| SystemSpawner.spawn(launch, &launch_env(&system_env()))),
-        clock: Arc::new(SystemClock),
+        clock: Arc::new(SystemClock::new()),
         interrupts,
         read_file: Box::new(|file| {
             std::fs::read(file).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         }),
     }))
+}
+
+/// Ctrl+C presses, from one listener kept for the whole run.
+struct CtrlC {
+    #[cfg(windows)]
+    inner: tokio::signal::windows::CtrlC,
+    #[cfg(unix)]
+    inner: tokio::signal::unix::Signal,
+}
+
+impl CtrlC {
+    fn listen() -> std::io::Result<Self> {
+        #[cfg(windows)]
+        let inner = tokio::signal::windows::ctrl_c()?;
+        #[cfg(unix)]
+        let inner = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        Ok(Self { inner })
+    }
+
+    /// The next press; false once no more can come.
+    async fn next(&mut self) -> bool {
+        self.inner.recv().await.is_some()
+    }
 }
 
 /// The width of the terminal stderr writes to, when it says.

@@ -32,3 +32,4 @@ libc = "0.2"
 [dev-dependencies]
 async-trait = "0.1"
 tempfile.workspace = true
+tokio = { workspace = true, features = ["net"] }

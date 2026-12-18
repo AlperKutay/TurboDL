@@ -18,7 +18,7 @@ use turbodl_core::instagram::profile_list::ProfileListView;
 use turbodl_core::jobs::model::{Job, JobRequest};
 
 use crate::discover::Connection;
-use crate::wire::{EventLine, Received};
+use crate::wire::{EventLine, ListedJob, Received};
 
 /// What a call that couldn't reach the app says.
 pub const LOST: &str = "Lost the connection to TurboDL.";
@@ -77,12 +77,14 @@ fn component(id: &str) -> String {
     utf8_percent_encode(id, COMPONENT).to_string()
 }
 
-fn http_client(timeout: Option<Duration>) -> reqwest::Client {
+/// A plain HTTP client, never through a proxy; None when it can't be built (the calls then answer as if the app
+/// were unreachable).
+fn http_client(timeout: Option<Duration>) -> Option<reqwest::Client> {
     let mut builder = reqwest::Client::builder().no_proxy();
     if let Some(timeout) = timeout {
         builder = builder.timeout(timeout);
     }
-    builder.build().unwrap_or_default()
+    builder.build().ok()
 }
 
 fn is_ok(status: u16) -> bool {
@@ -92,7 +94,7 @@ fn is_ok(status: u16) -> bool {
 /// A client for the local jobs API.
 #[derive(Clone)]
 pub struct ApiClient {
-    http: reqwest::Client,
+    http: Option<reqwest::Client>,
     c: Connection,
 }
 
@@ -115,8 +117,8 @@ impl ApiClient {
         path: &str,
         body: Option<&(impl Serialize + ?Sized)>,
     ) -> Result<(u16, Vec<u8>), ApiError> {
-        let mut req = self
-            .http
+        let http = self.http.as_ref().ok_or_else(ApiError::lost)?;
+        let mut req = http
             .request(method, self.url(path))
             .bearer_auth(&self.c.token);
         if let Some(body) = body {
@@ -173,8 +175,8 @@ impl ApiClient {
             .await
     }
 
-    /// All jobs the app knows about, newest first.
-    pub async fn jobs(&self) -> Result<Vec<Received<Job>>, ApiError> {
+    /// All jobs the app knows about, newest first, each by the fields the job list shows.
+    pub async fn jobs(&self) -> Result<Vec<ListedJob>, ApiError> {
         self.ok(Method::GET, "/v1/jobs", None::<&()>, Some("jobs"))
             .await
     }
@@ -194,8 +196,8 @@ impl ApiClient {
     /// The job's events: the job as it is, then every event until its end.
     pub async fn events(&self, id: &str) -> Result<EventStream, ApiError> {
         let path = format!("/v1/jobs/{}/events", component(id));
-        let res = self
-            .http
+        let http = self.http.as_ref().ok_or_else(ApiError::lost)?;
+        let res = http
             .get(self.url(&path))
             .bearer_auth(&self.c.token)
             .send()
@@ -318,13 +320,32 @@ impl EventStream {
     }
 }
 
-/// `GET /v1/info` answered 200 within 2 s.
+/// Asks whether the app answers, with one client for every ask (the command asks every 250 ms while it waits).
+pub struct Pinger(Option<reqwest::Client>);
+
+impl Pinger {
+    pub fn new() -> Self {
+        Self(http_client(Some(PING_TIMEOUT)))
+    }
+
+    /// `GET /v1/info` answered 200 within 2 s.
+    pub async fn ping(&self, c: &Connection) -> bool {
+        let Some(http) = &self.0 else {
+            return false;
+        };
+        let url = format!("http://127.0.0.1:{}/v1/info", c.port);
+        let res = http.get(url).bearer_auth(&c.token).send().await;
+        matches!(res, Ok(res) if res.status() == StatusCode::OK)
+    }
+}
+
+impl Default for Pinger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `GET /v1/info` answered 200 within 2 s (one ask).
 pub async fn ping(c: &Connection) -> bool {
-    let url = format!("http://127.0.0.1:{}/v1/info", c.port);
-    let res = http_client(Some(PING_TIMEOUT))
-        .get(url)
-        .bearer_auth(&c.token)
-        .send()
-        .await;
-    matches!(res, Ok(res) if res.status() == StatusCode::OK)
+    Pinger::new().ping(c).await
 }

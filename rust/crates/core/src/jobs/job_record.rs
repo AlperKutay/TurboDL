@@ -83,7 +83,9 @@ impl JobOutcome {
 pub struct Unsubscribe(Option<Box<dyn FnOnce() + Send + Sync>>);
 
 impl Unsubscribe {
-    /// Stops a following by calling `f` (what a stand-in app hands the bridge).
+    /// Stops a following by calling `f` (what a stand-in app hands the bridge; the app's own come from
+    /// [`JobRecord::follow`]).
+    #[doc(hidden)]
     pub fn new(f: impl FnOnce() + Send + Sync + 'static) -> Self {
         Self(Some(Box::new(f)))
     }

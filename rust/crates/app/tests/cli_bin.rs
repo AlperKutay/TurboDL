@@ -76,6 +76,30 @@ fn looks_for_the_app_in_turbodl_user_data_and_says_when_it_was_never_opened() {
 }
 
 #[test]
+fn says_turbodl_is_not_installed_any_more_when_the_program_api_json_starts_is_gone() {
+    let data = tempfile::tempdir().unwrap();
+    let gone = data.path().join("gone").join("turbodl-app.exe");
+    let api = serde_json::json!({
+        "api": 1,
+        "version": "1",
+        "port": null,
+        "token": "tok",
+        "launch": {"file": gone.to_string_lossy(), "args": ["--hidden"]},
+    });
+    std::fs::write(data.path().join("api.json"), api.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_turbodl"))
+        .arg("list")
+        .env("TURBODL_USER_DATA", data.path())
+        .output()
+        .expect("run turbodl");
+    assert_eq!(out.status.code(), Some(5));
+    assert_eq!(
+        text(&out.stderr),
+        "turbodl: TurboDL is not installed any more.\n"
+    );
+}
+
+#[test]
 fn takes_arguments_with_shell_characters_and_non_ascii_letters_intact() {
     // passed straight to the program (no shell): what arrives is what was sent
     let link = "https://x.example/?a=1&b=2%25^ç";

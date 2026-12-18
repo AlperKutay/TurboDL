@@ -22,7 +22,7 @@ use turbodl_core::instagram::profile_list::{
 };
 use turbodl_core::jobs::model::{Job, JobEventBody, JobProgress};
 
-use crate::wire::{EventLine, Received};
+use crate::wire::{EventLine, ListedJob, Received};
 
 /// How the command prints.
 #[derive(Debug, Clone, Copy)]
@@ -415,24 +415,20 @@ impl Output {
     }
 
     /// The jobs, for `list`.
-    pub fn list(&self, jobs: &[Received<Job>]) {
+    pub fn list(&self, jobs: &[ListedJob]) {
         if self.o.json {
             for job in jobs {
-                self.job_line(job);
+                self.line(&JobLine {
+                    kind: "job",
+                    job_id: &job.id,
+                    job: &job.raw,
+                });
             }
             return;
         }
         let rows: Vec<[String; 4]> = jobs
             .iter()
-            .map(|j| {
-                let j = &j.value;
-                [
-                    j.id.clone(),
-                    wire_name(&j.state),
-                    wire_name(&j.kind),
-                    j.url.clone(),
-                ]
-            })
+            .map(|j| [j.id.clone(), j.state.clone(), j.kind.clone(), j.url.clone()])
             .collect();
         let width = |i: usize| rows.iter().map(|r| js_len(&r[i])).max().unwrap_or(0);
         let (id, state, kind) = (width(0), width(1), width(2));

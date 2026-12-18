@@ -63,13 +63,7 @@ async fn creates_lists_reads_and_cancels_jobs() {
         .await
         .unwrap();
     assert_eq!(job.value.id, "job1");
-    let ids: Vec<String> = c
-        .jobs()
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|j| j.value.id)
-        .collect();
+    let ids: Vec<String> = c.jobs().await.unwrap().into_iter().map(|j| j.id).collect();
     assert_eq!(ids, ["job1"]);
     assert_eq!(c.job("job1").await.unwrap().unwrap().value.id, "job1");
     assert_eq!(c.cancel("job1").await.unwrap().unwrap().value.id, "job1");
@@ -190,7 +184,12 @@ async fn reports_a_wrong_token_as_403() {
 #[tokio::test]
 async fn reports_a_closed_port_as_a_lost_connection() {
     let port = closed_port();
-    let err = ApiClient::new(conn(port, TOKEN)).info().await.unwrap_err();
+    // not the stand-in app's key: should another test's app take the port meanwhile, this fails loudly instead of
+    // passing
+    let err = ApiClient::new(conn(port, "no-app-has-this-key"))
+        .info()
+        .await
+        .unwrap_err();
     assert_eq!(
         err,
         ApiError {
@@ -199,7 +198,7 @@ async fn reports_a_closed_port_as_a_lost_connection() {
         }
     );
     assert_eq!(LOST, "Lost the connection to TurboDL.");
-    assert!(!ping(&conn(port, TOKEN)).await);
+    assert!(!ping(&conn(port, "no-app-has-this-key")).await);
 }
 
 #[tokio::test]
