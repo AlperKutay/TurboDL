@@ -443,6 +443,16 @@ impl<T> Reply<T> {
         self.rx.try_recv().ok()
     }
 
+    /// `Some(answer)` once it is there, `Some(None)` once it never will be (the command panicked, or never ran);
+    /// `None` while it runs.
+    pub fn try_settle(&mut self) -> Option<Option<T>> {
+        match self.rx.try_recv() {
+            Ok(answer) => Some(Some(answer)),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(oneshot::error::TryRecvError::Closed) => Some(None),
+        }
+    }
+
     /// Blocks until the answer comes. Not for the UI thread, nor inside the runtime.
     pub fn wait(self) -> Option<T> {
         self.rx.blocking_recv().ok()

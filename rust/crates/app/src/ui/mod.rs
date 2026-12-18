@@ -23,6 +23,7 @@ pub mod sidebar;
 pub mod state;
 pub mod status_bar;
 pub mod table;
+pub mod telegram_section;
 pub mod theme;
 pub mod toolbar;
 pub mod tray;
@@ -50,7 +51,9 @@ use settings::{SaveRequest, SettingsAction, SettingsForm};
 use sidebar::{Choice, Section};
 use state::UiState;
 use table::{OpenAction, Shortcut, TableInput, TableRows, open_action};
+use telegram_section::{TelegramAnswer, TelegramCall};
 use toolbar::ToolbarAction;
+use turbodl_core::telegram::types::{TelegramPairResult, TokenChangeError};
 
 /// The main window's title (`document.title`).
 pub const TITLE: &str = "TurboDL";
@@ -146,6 +149,8 @@ enum Modal {
         cli: Option<Reply<CliStatus>>,
         /// Its install or remove, running; then the status afterwards.
         cli_change: Option<Reply<(Result<(), String>, CliStatus)>>,
+        /// The Telegram section's call, running.
+        telegram: Option<Reply<TelegramAnswer>>,
     },
 }
 
@@ -446,6 +451,7 @@ impl MainWindow {
             install: None,
             cli: Some(self.core.spawn(|c| async move { c.cli_status().await })),
             cli_change: None,
+            telegram: None,
         });
     }
 
@@ -484,7 +490,14 @@ impl MainWindow {
                 install,
                 cli,
                 cli_change,
+                telegram,
             }) => {
+                // a call that will never answer (it panicked) failed
+                if let Some(answer) = telegram.as_mut().and_then(Reply::try_settle) {
+                    *telegram = None;
+                    form.telegram
+                        .answered(answer.unwrap_or(TelegramAnswer::Failed));
+                }
                 if let Some(result) = install.as_mut().and_then(Reply::try_take) {
                     *install = None;
                     form.installed(result);
@@ -568,9 +581,10 @@ impl MainWindow {
                 pick,
                 install,
                 cli_change,
+                telegram,
                 ..
             }) => {
-                let shown = settings::show(ctx, form, &self.state.version);
+                let shown = settings::show(ctx, form, &self.state.version, &self.state.telegram);
                 let mut unchanged = false;
                 match shown.action {
                     Some(SettingsAction::Save) => match form.save() {
@@ -607,6 +621,10 @@ impl MainWindow {
                     }
                     Some(SettingsAction::RemoveCli) => {
                         start_cli_change(core, form, cli_change, false)
+                    }
+                    Some(SettingsAction::Telegram(call)) => {
+                        *telegram =
+                            Some(core.spawn(move |c| async move { telegram_call(&c, call).await }));
                     }
                     None => {}
                 }
@@ -817,6 +835,27 @@ impl MainWindow {
         {
             self.core.cancel_countdown();
         }
+    }
+}
+
+/// The Telegram section's call (TS `run`): the app's refusal is shown, a failure says the bot couldn't change.
+async fn telegram_call(core: &AppCore, call: TelegramCall) -> TelegramAnswer {
+    let refused = |result: Result<(), String>| match result {
+        Ok(()) => TelegramAnswer::Done,
+        Err(error) => TelegramAnswer::Refused(error),
+    };
+    match call {
+        TelegramCall::Enabled(on) => refused(core.telegram_set_enabled(on).await),
+        TelegramCall::Chat(chat_id) => refused(core.telegram_set_chat(chat_id).await),
+        TelegramCall::Token(token) => match core.telegram_set_token(token).await {
+            Ok(()) => TelegramAnswer::Done,
+            Err(TokenChangeError::Refused(error)) => TelegramAnswer::Refused(error),
+            Err(TokenChangeError::Failed(_)) => TelegramAnswer::Failed,
+        },
+        TelegramCall::Pair => match core.telegram_pair().await {
+            TelegramPairResult::Paired { .. } => TelegramAnswer::Done,
+            TelegramPairResult::Refused { error } => TelegramAnswer::Refused(error),
+        },
     }
 }
 

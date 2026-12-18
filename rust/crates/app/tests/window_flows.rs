@@ -3,7 +3,8 @@
 //! (the test thread has none, like the UI thread). Covers Add URL (clipboard pre-fill and paste),
 //! the confirmation window opening once per pending download, the Delete dialog closing and
 //! clearing the selection, a selection that a filter hides but keeps (`MainWindow.tsx`), and
-//! Settings saving its draft (`SettingsModal.tsx`), closing to the tray, the tray's commands
+//! Settings saving its draft (`SettingsModal.tsx`) and its Telegram section against the fake Telegram
+//! (`TelegramSection.tsx`, e2e "shows the Telegram section in Settings"), closing to the tray, the tray's commands
 //! and a hidden start (`windows.ts`, `tray.ts`), and the scheduler: its dialog
 //! (`SchedulerModal.tsx`), the countdown (`CountdownOverlay.tsx`) and the after-all quit, with a
 //! fake clock and a power runner that only records.
@@ -22,11 +23,14 @@ use eframe::egui::{
     pos2,
 };
 use serde_json::json;
-use turbodl_app::core::{AppCore, AppPaths, NoOpener, StartOptions};
+use turbodl_app::core::{AppCore, AppPaths, NoOpener, StartOptions, TelegramOptions};
+use turbodl_app::instagram::platform::MemoryCrypt;
 use turbodl_app::power::{PowerAction, RecordingPowerRunner};
 use turbodl_app::ui::{ClipboardReader, MainWindow, WindowCommand, countdown};
 use turbodl_core::model::DownloadStatus;
 use turbodl_core::settings::AfterAll;
+use turbodl_core::telegram::types::TelegramState;
+use turbodl_testkit::fake_telegram::{FAKE_BOT_NAME, FAKE_TOKEN, FakeTelegram};
 use turbodl_testkit::{FileSpec, TestServer};
 
 struct Shell {
@@ -40,6 +44,8 @@ struct Shell {
     time: f64,
     clipboard: Arc<Mutex<Option<String>>>,
     scheduled: Option<Scheduled>,
+    /// The Telegram stand-in the bot talks to ([`Shell::start_telegram`]).
+    telegram: Option<FakeTelegram>,
 }
 
 impl Shell {
@@ -55,6 +61,15 @@ impl Shell {
     /// With `scheduler` in settings.json, its clock at 01:59 in `clock` (checked every 30 ms) and
     /// a countdown of `countdown` seconds whose power actions `power` records.
     fn start_scheduled(hidden: bool, tray: bool, scheduler: Option<Scheduled>) -> Shell {
+        Shell::start_full(hidden, tray, scheduler, false)
+    }
+
+    /// The bot pointed at a fake Telegram of its own (`s.telegram`), its token kept in a plain file.
+    fn start_telegram() -> Shell {
+        Shell::start_full(false, false, None, true)
+    }
+
+    fn start_full(hidden: bool, tray: bool, scheduler: Option<Scheduled>, telegram: bool) -> Shell {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -81,6 +96,11 @@ impl Shell {
             options.power = s.power.clone();
         }
         std::fs::write(data.join("settings.json"), settings.to_string()).unwrap();
+        let telegram = telegram.then(|| rt.block_on(FakeTelegram::start()));
+        options.telegram = telegram.as_ref().map(|fake| TelegramOptions {
+            crypt: Arc::new(MemoryCrypt),
+            api_base: fake.url().to_string(),
+        });
         let server = rt.block_on(async {
             let server = TestServer::start().await;
             for (path, mime) in [
@@ -135,6 +155,7 @@ impl Shell {
             time: 0.0,
             clipboard,
             scheduled: scheduler,
+            telegram,
         }
     }
 
@@ -265,10 +286,14 @@ impl Drop for Shell {
     fn drop(&mut self) {
         let core = self.core.clone();
         let server = self.server.take();
+        let telegram = self.telegram.take();
         self.rt.block_on(async move {
             core.shutdown().await.unwrap();
             if let Some(server) = server {
                 server.close().await;
+            }
+            if let Some(telegram) = telegram {
+                telegram.close().await;
             }
         });
         let _ = &self.root;
@@ -570,8 +595,7 @@ fn a_selection_hidden_by_a_filter_comes_back_with_it() {
 const FOLDER: &str = "Download folder (files are sorted into subfolders by type)";
 const TRAY: &str = "Keep running in the system tray when the window is closed";
 
-/// `SettingsModal.tsx`: Save sends the draft and closes once it is applied; Cancel drops it. The
-/// sections of features this build lacks are not there.
+/// `SettingsModal.tsx`: Save sends the draft and closes once it is applied; Cancel drops it.
 #[test]
 fn settings_save_the_draft_and_cancel_drops_it() {
     let mut s = Shell::start();
@@ -597,7 +621,6 @@ fn settings_save_the_draft_and_cancel_drops_it() {
     );
     let browse = top(&out, "Browse…").rect;
     assert!((browse.min.x - field.rect.max.x - 8.0).abs() < 1.0);
-    assert!(!has(&out, "Telegram"));
 
     // Cancel: nothing changes
     s.click(top(&out, "Notify when a download finishes").rect.center());
@@ -1152,4 +1175,176 @@ fn the_after_all_quit_closes_the_window_like_the_trays_quit() {
         "{commands:?}"
     );
     assert!(s.scheduled.as_ref().unwrap().power.actions().is_empty());
+}
+
+// ---- the Telegram section ----
+
+const TELEGRAM_ON: &str = "Enable the Telegram bot";
+const OWNER: i64 = 42;
+
+/// Every label and value a screen reader gets in this frame.
+fn every_text(output: &FullOutput) -> Vec<String> {
+    let Some(update) = output.platform_output.accesskit_update.as_ref() else {
+        return Vec::new();
+    };
+    update
+        .nodes
+        .iter()
+        .flat_map(|(_, n)| [n.label(), n.value()])
+        .flatten()
+        .map(str::to_string)
+        .collect()
+}
+
+/// The input named `name` (not its label).
+fn input_node(output: &FullOutput, name: &str) -> Node {
+    nodes(output, name)
+        .into_iter()
+        .find(|n| n.value.as_deref() != Some(name) && n.value.is_some())
+        .unwrap_or_else(|| panic!("no input {name:?}"))
+}
+
+/// `TelegramSection.tsx` in the window, against the fake Telegram: the token typed and saved (never shown again),
+/// a pairing that binds the owner's chat and turns the bot on, the dialog's Save leaving that alone, then off,
+/// unpair and remove; every change through the section's own calls.
+#[test]
+fn the_telegram_section_saves_the_token_pairs_and_unpairs_through_its_own_calls() {
+    let mut s = Shell::start_telegram();
+    let out = s.frame(vec![]);
+    s.click(top(&out, "Settings").rect.center());
+    s.frame(vec![]);
+    let out = scroll_settings_to(&mut s, "Bot token");
+    // between the Instagram and the Command line sections
+    let heading = top(&out, "Telegram");
+    assert!(top(&out, BY_ACCOUNT).rect.max.y < heading.rect.min.y);
+    assert!(heading.rect.max.y < top(&out, TELEGRAM_ON).rect.min.y);
+    assert!(has(
+        &out,
+        "Create a bot with @BotFather in Telegram, paste its token here, then pair your chat."
+    ));
+    assert!(has(&out, turbodl_app::ui::telegram_section::PREVIEW_NOTE));
+    assert_eq!(top(&out, TELEGRAM_ON).toggled, Some(false));
+    let out = s.until("no token yet", |out, _| has(out, "No bot token yet."));
+    assert!(bottom(&out, "Pair").disabled);
+    assert!(top(&out, "Save token").disabled, "nothing typed");
+
+    // the token: typed, hidden, saved; the field empties as it goes
+    s.click(input_node(&out, "Bot token").rect.center());
+    s.frame(vec![Event::Text(FAKE_TOKEN.into())]);
+    let out = s.frame(vec![]);
+    assert!(
+        every_text(&out).iter().all(|t| !t.contains(FAKE_TOKEN)),
+        "the token is shown"
+    );
+    s.click(top(&out, "Save token").rect.center());
+    let out = s.until("saved", |out, core| {
+        // ("Saved" alone is also the sidebar's Instagram section)
+        core.snapshot().telegram.token_set && has(out, "Replace") && has(out, "Off.")
+    });
+    assert!(!has(&out, "Save token"), "the field went");
+    assert!(!bottom(&out, "Pair").disabled);
+
+    // Pair: the bot starts for the code and learns its name
+    s.click(bottom(&out, "Pair").rect.center());
+    let code = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            s.frame(vec![]);
+            if let Some(pairing) = s.core.snapshot().telegram.pairing {
+                break pairing.code;
+            }
+            assert!(Instant::now() < deadline, "no pairing");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let line = format!("Send /start {code} to @{FAKE_BOT_NAME} in Telegram.");
+    s.until("the code to send", |out, _| has(out, &line));
+    s.telegram
+        .as_ref()
+        .unwrap()
+        .text(OWNER, &format!("/start {code}"));
+    let connected = format!("Connected as @{FAKE_BOT_NAME}.");
+    let out = s.until("paired", |out, _| {
+        has(out, "Bound to 42") && has(out, &connected)
+    });
+    assert!(has(&out, &format!("Saved (@{FAKE_BOT_NAME})")));
+    assert_eq!(top(&out, TELEGRAM_ON).toggled, Some(true));
+    assert!(!has(&out, &line), "the code is used up");
+    assert!(every_text(&out).iter().all(|t| !t.contains(FAKE_TOKEN)));
+
+    // off, then Unpair, then Remove
+    s.click(top(&out, TELEGRAM_ON).rect.center());
+    let out = s.until("off", |out, core| {
+        !core.snapshot().settings.telegram.enabled && has(out, "Off.")
+    });
+    assert_eq!(top(&out, TELEGRAM_ON).toggled, Some(false));
+    s.click(top(&out, "Unpair").rect.center());
+    let out = s.until("unpaired", |out, core| {
+        core.snapshot().settings.telegram.chat_id.is_none() && !has(out, "Bound to 42")
+    });
+    assert!(input_node(&out, "Chat").value.as_deref() == Some(""));
+    s.click(top(&out, "Remove").rect.center());
+    let out = s.until("removed", |out, core| {
+        !core.snapshot().telegram.token_set && has(out, "No bot token yet.")
+    });
+    assert!(has(&out, "Save token"));
+}
+
+/// The chat field: a bad id is said at once, a good one binds the chat and empties the field; Replace brings the
+/// token field back with Cancel. The dialog's Save sends no Telegram field, so a chat bound while it is open stays.
+#[test]
+fn the_telegram_section_binds_a_chat_and_the_dialogs_save_leaves_the_bot_alone() {
+    let mut s = Shell::start_telegram();
+    let before = s.core.snapshot().settings;
+    let out = s.frame(vec![]);
+    s.click(top(&out, "Settings").rect.center());
+    s.frame(vec![]);
+    let out = scroll_settings_to(&mut s, "Chat");
+
+    s.click(input_node(&out, "Chat").rect.center());
+    s.frame(vec![Event::Text("1.5".into())]);
+    let out = s.frame(vec![]);
+    s.click(top(&out, "Bind").rect.center());
+    let out = s.frame(vec![]);
+    assert!(has(&out, "A chat id is a whole number above 0."));
+    assert_eq!(s.core.snapshot().settings.telegram.chat_id, None);
+
+    s.click(input_node(&out, "Chat").rect.center());
+    for _ in 0..3 {
+        s.key(Key::Backspace);
+    }
+    s.frame(vec![Event::Text("42".into())]);
+    let out = s.frame(vec![]);
+    s.click(top(&out, "Bind").rect.center());
+    let out = s.until("bound", |out, core| {
+        core.snapshot().settings.telegram.chat_id == Some(42) && has(out, "Bound to 42")
+    });
+    assert!(!has(&out, "A chat id is a whole number above 0."));
+
+    // a token saved through the app: Replace shows the field again, Cancel hides it
+    let core = s.core.clone();
+    assert_eq!(
+        s.rt.block_on(async move { core.telegram_set_token(Some(FAKE_TOKEN.into())).await }),
+        Ok(())
+    );
+    let out = s.until("saved", |out, _| has(out, "Replace"));
+    s.click(top(&out, "Replace").rect.center());
+    let out = s.frame(vec![]);
+    assert!(has(&out, "Save token"));
+    s.click(nodes(&out, "Cancel")[0].rect.center());
+    let out = s.frame(vec![]);
+    assert!(!has(&out, "Save token"));
+
+    // a change for Save to send
+    let out = scroll_settings_to(&mut s, TRAY);
+    s.click(top(&out, TRAY).rect.center());
+    let out = s.frame(vec![]);
+    s.click(bottom(&out, "Save").rect.center());
+    s.until("saved and closed", |out, core| {
+        core.snapshot().settings.close_to_tray != before.close_to_tray && !has(out, FOLDER)
+    });
+    let after = s.core.snapshot();
+    assert_eq!(after.settings.telegram.chat_id, Some(42));
+    assert!(after.telegram.token_set);
+    assert_ne!(after.telegram.state, TelegramState::NoToken);
 }

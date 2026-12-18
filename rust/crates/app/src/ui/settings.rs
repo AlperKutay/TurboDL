@@ -1,6 +1,6 @@
 //! Settings (`SettingsModal.tsx`): the Downloads, Browser (with the extension install box),
-//! Instagram, Command line and System sections. The Telegram section is not in this build. Until cutover the
-//! Command line section says the command comes after the switch from the Electron app
+//! Instagram, Telegram ([`super::telegram_section`], which saves through its own calls), Command line and System
+//! sections. Until cutover the Command line section says the command comes after the switch from the Electron app
 //! ([`crate::cli_install::INSTALL_CLI_COMMAND`]).
 //!
 //! As in the TSX the dialog edits a draft of the settings it opened with, and Save sends it to
@@ -15,12 +15,14 @@ use std::path::PathBuf;
 use eframe::egui::{self, Align, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, vec2};
 use serde_json::{Map, Value};
 use turbodl_core::settings::Settings;
+use turbodl_core::telegram::types::TelegramStatus;
 
 use super::fonts;
 use super::modals::{
     self, ButtonKind, Shown, button, check, error_text, field_label, input, link_button, text_area,
     two_columns,
 };
+use super::telegram_section::{self, TelegramCall, TelegramForm};
 use super::theme::palette_of;
 use crate::cli_install::{self, CliStatus};
 
@@ -116,6 +118,8 @@ pub struct SettingsForm {
     cli: Option<CliStatus>,
     cli_error: String,
     cli_busy: bool,
+    /// The Telegram section (never part of Save's patch).
+    pub telegram: TelegramForm,
 }
 
 /// `Math.round(bytes / 1024)`.
@@ -169,6 +173,7 @@ impl SettingsForm {
             cli: None,
             cli_error: String::new(),
             cli_busy: false,
+            telegram: TelegramForm::new(),
         }
     }
 
@@ -343,7 +348,7 @@ impl SettingsForm {
 }
 
 /// What a click asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsAction {
     Save,
     Browse,
@@ -357,9 +362,16 @@ pub enum SettingsAction {
     InstallCli,
     /// The command line tool's Remove.
     RemoveCli,
+    /// The Telegram section's call.
+    Telegram(TelegramCall),
 }
 
-pub fn show(ctx: &egui::Context, form: &mut SettingsForm, version: &str) -> Shown<SettingsAction> {
+pub fn show(
+    ctx: &egui::Context,
+    form: &mut SettingsForm,
+    version: &str,
+    telegram: &TelegramStatus,
+) -> Shown<SettingsAction> {
     modals::show_sized(
         ctx,
         TITLE,
@@ -373,7 +385,7 @@ pub fn show(ctx: &egui::Context, form: &mut SettingsForm, version: &str) -> Show
             ScrollArea::vertical()
                 .max_height(height)
                 .auto_shrink([false, true])
-                .show(ui, |ui| body(ui, form))
+                .show(ui, |ui| body(ui, form, telegram))
                 .inner
         },
         |ui, form| {
@@ -569,7 +581,11 @@ fn cli_box(ui: &mut egui::Ui, form: &SettingsForm) -> Option<SettingsAction> {
     action
 }
 
-fn body(ui: &mut egui::Ui, form: &mut SettingsForm) -> Option<SettingsAction> {
+fn body(
+    ui: &mut egui::Ui,
+    form: &mut SettingsForm,
+    telegram: &TelegramStatus,
+) -> Option<SettingsAction> {
     let mut action = None;
     ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
 
@@ -655,6 +671,11 @@ fn body(ui: &mut egui::Ui, form: &mut SettingsForm) -> Option<SettingsAction> {
         "Instagram › account (its highlights in Instagram › account › Highlights). Off: single \
          links and Saved picks go to Instagram.",
     );
+
+    heading(ui, telegram_section::HEADING);
+    if let Some(call) = telegram_section::section(ui, &mut form.telegram, telegram) {
+        action = Some(SettingsAction::Telegram(call));
+    }
 
     heading(ui, "Command line");
     if let Some(cli) = cli_box(ui, form) {
