@@ -3,6 +3,10 @@ name: Packaging spike
 # Throwaway packages of the Rust app (cutover Task 6): run by hand only, never on tags; nothing is published.
 on:
   workflow_dispatch:
+  # one run of this echo-only job registers the workflow (a dispatch needs it registered); removed with the real jobs
+  push:
+    branches: [feat/rust-cutover]
+    paths: [.github/workflows/packaging-spike.yml]
 
 jobs:
   hello:
