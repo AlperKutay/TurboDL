@@ -46,13 +46,21 @@ fn random_bytes(n: usize) -> Vec<u8> {
 struct Profile {
     root: tempfile::TempDir,
     bridge_port: u16,
+    /// Holds `bridge_port` until an app is to take it ([`Profile::release_bridge_port`]): no other test's server or
+    /// app gets it meanwhile.
+    reserved: std::cell::RefCell<Option<std::net::TcpListener>>,
 }
 
 impl Profile {
     fn new() -> Profile {
         let root = tempfile::tempdir().unwrap();
-        let bridge_port = free_port();
-        let profile = Profile { root, bridge_port };
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bridge_port = reserved.local_addr().unwrap().port();
+        let profile = Profile {
+            root,
+            bridge_port,
+            reserved: std::cell::RefCell::new(Some(reserved)),
+        };
         std::fs::create_dir_all(profile.data()).unwrap();
         // the whole settings, written from the type: a misspelt key can't fall back to port 47123
         let settings = Settings {
@@ -73,6 +81,11 @@ impl Profile {
         self.root.path().join("user")
     }
 
+    /// Lets an app the command starts bind the settings' port.
+    fn release_bridge_port(&self) {
+        self.reserved.borrow_mut().take();
+    }
+
     fn base_dir(&self) -> PathBuf {
         self.root.path().join("dl")
     }
@@ -85,14 +98,6 @@ impl Profile {
     fn api_port(&self) -> Option<u64> {
         self.api_file()?["port"].as_u64()
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// The test server with the demo's pictures (`<base>/ig/<n>.png`).
@@ -144,8 +149,11 @@ impl App {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         child_env(&mut command, profile, server, extra);
-        let mut child = command.spawn().expect("spawn turbodl-app");
-        let stdout = child.stdout.take().unwrap();
+        // killed on drop from here on, whatever fails below
+        let mut app = App {
+            child: command.spawn().expect("spawn turbodl-app"),
+        };
+        let stdout = app.child.stdout.take().unwrap();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -164,7 +172,7 @@ impl App {
         };
         // api.json is written before the line (the command finds the app through it)
         assert_eq!(profile.api_port(), Some(port));
-        App { child }
+        app
     }
 
     fn pid(&self) -> u32 {
@@ -185,10 +193,10 @@ impl Drop for App {
 
 /// Runs a program to its end (at most `limit`, then it is killed and the test fails) and collects its output.
 fn run_to_end(command: Command, limit: Duration) -> Ran {
-    try_run_to_end(command, limit).expect("spawn")
+    try_run_to_end(command, limit).unwrap_or_else(|err| panic!("{err}"))
 }
 
-/// [`run_to_end`], with a program that can't start as an error.
+/// [`run_to_end`], with a program that can't start, or still runs after `limit` (then killed), as an error.
 fn try_run_to_end(mut command: Command, limit: Duration) -> std::io::Result<Ran> {
     command
         .stdin(Stdio::null())
@@ -214,10 +222,13 @@ fn try_run_to_end(mut command: Command, limit: Duration) -> std::io::Result<Ran>
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!(
-                "still running after {limit:?}: {:?}",
-                stderr.recv_timeout(Duration::from_secs(1))
-            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "still running after {limit:?}: {:?}",
+                    stderr.recv_timeout(Duration::from_secs(1))
+                ),
+            ));
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -299,7 +310,8 @@ async fn gets_a_file_and_prints_its_path() {
     let printed = lines(&r.stdout);
     assert_eq!(printed.len(), 1, "{r:?}");
     assert_eq!(std::fs::read(printed[0]).unwrap(), data);
-    // a test run (`TURBODL_USER_DATA`) never copies the command for the PATH
+    // no `bin` folder. This shows only that a test run never copies the command: `TURBODL_USER_DATA` makes this a
+    // test run, so it holds whatever `INSTALL_CLI_COMMAND` says. The gate itself is pinned in `tests/cli_install.rs`.
     assert!(!profile.data().join("bin").exists());
 }
 
@@ -605,24 +617,35 @@ impl Drop for Started<'_> {
 #[tokio::test(flavor = "multi_thread")]
 async fn starts_turbodl_when_it_is_closed() {
     let server = demo_server().await;
-    let profile = Profile::new();
-    let mut app = App::start(&profile, &server, &[]);
-    let first = app.pid();
     server.set_file("/files/boot.bin", octet(random_bytes(20_000)));
-    // closed: api.json still names the port nobody listens on any more
-    app.stop();
-    let started = Started {
-        profile: &profile,
-        first,
-        stopped: Default::default(),
-    };
-    let r = turbodl(&profile, &server, &["get", &server.url("/files/boot.bin")]).await;
-    let port = profile.api_port();
-    started.stop().await;
-    assert_eq!(r.code, Some(0), "{r:?}");
-    assert!(Path::new(lines(&r.stdout)[0]).exists(), "{r:?}");
-    // the app it started took the port of its settings, never 47123
-    assert_eq!(port, Some(u64::from(profile.bridge_port)));
+    // the seeded port is free only from its release to the started app's bind: once more with another if something
+    // else took it in that instant
+    for attempt in 0..2 {
+        let profile = Profile::new();
+        let mut app = App::start(&profile, &server, &[]);
+        let first = app.pid();
+        // closed: api.json still names the port nobody listens on any more
+        app.stop();
+        let started = Started {
+            profile: &profile,
+            first,
+            stopped: Default::default(),
+        };
+        profile.release_bridge_port();
+        let r = turbodl(&profile, &server, &["get", &server.url("/files/boot.bin")]).await;
+        if attempt == 0 && r.code == Some(5) && r.stderr.contains("is used by another program") {
+            // `started`'s drop stops the app that couldn't bind
+            continue;
+        }
+        let port = profile.api_port();
+        started.stop().await;
+        assert_eq!(r.code, Some(0), "{r:?}");
+        assert!(Path::new(lines(&r.stdout)[0]).exists(), "{r:?}");
+        // the app it started took the port of its settings, never 47123
+        assert_eq!(port, Some(u64::from(profile.bridge_port)));
+        return;
+    }
+    unreachable!("the second attempt returns");
 }
 
 // ---- e2e/python-client.spec.ts ----

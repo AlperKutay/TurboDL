@@ -95,27 +95,37 @@ fn keeps_working_when_the_old_command_cannot_be_replaced() {
 }
 
 /// A running `turbodl` can be replaced: writing into it fails with "text file busy" on the kernels that still refuse
-/// it, so the new copy is renamed over it, and nothing is left beside it.
+/// it, so the new copy is renamed over it, and nothing is left beside it. (`/bin/sleep` and `/bin/echo` are at the
+/// same path on Linux and macOS.)
 #[cfg(unix)]
 #[test]
 fn replaces_a_running_command() {
+    /// Kills the running copy however the test ends.
+    struct Running(std::process::Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let source = dir.path().join("src-turbodl");
     std::fs::copy("/bin/sleep", &source).unwrap();
     let command = write_cli_command(&source, &data).unwrap().command;
-    let mut running = std::process::Command::new(&command)
-        .arg("30")
-        .spawn()
-        .unwrap();
-    std::fs::copy("/bin/true", &source).unwrap();
+    let running = Running(
+        std::process::Command::new(&command)
+            .arg("30")
+            .spawn()
+            .unwrap(),
+    );
+    std::fs::copy("/bin/echo", &source).unwrap();
     let replaced = write_cli_command(&source, &data);
-    let _ = running.kill();
-    let _ = running.wait();
+    drop(running);
     replaced.unwrap();
     assert_eq!(
         std::fs::read(&command).unwrap(),
-        std::fs::read("/bin/true").unwrap()
+        std::fs::read("/bin/echo").unwrap()
     );
     assert_eq!(read_dir_names(&data.join("bin")), [COMMAND_FILE]);
 }
