@@ -62,30 +62,50 @@ pub struct CliCommand {
 }
 
 /// TS `writeCliLauncher`: `<user_data_dir>/bin/turbodl(.exe)`, a copy of `source`, written only when its bytes
-/// differ. A copy refused while an old one is there (a running `turbodl.exe` keeps its file locked: what Node reads
-/// as `EBUSY`/`EPERM`) keeps the old one. Executable on macOS and Linux.
+/// differ. Windows: a copy refused while an old one is there (a running `turbodl.exe` keeps its file locked: what
+/// Node reads as `EBUSY`/`EPERM`) keeps the old one. macOS and Linux: the copy goes to a temp file in the folder,
+/// made executable, then renamed over the command, which works while the old one runs (writing into a running
+/// program fails with `ETXTBSY`).
 pub fn write_cli_command(source: &Path, user_data_dir: &Path) -> io::Result<CliCommand> {
     let bin_dir = user_data_dir.join("bin");
     std::fs::create_dir_all(&bin_dir)?;
     let command = bin_dir.join(COMMAND_FILE);
     let wanted = std::fs::read(source)?;
     let current = std::fs::read(&command).ok();
-    if current.as_deref() != Some(wanted.as_slice())
-        && let Err(err) = std::fs::copy(source, &command)
-    {
-        let held = err
-            .raw_os_error()
-            .is_some_and(|code| turbodl_core::api::file::held_code(code, cfg!(windows)));
-        if !(held && command.exists()) {
-            return Err(err);
-        }
-    }
-    #[cfg(unix)]
-    if command.is_file() {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755))?;
+    if current.as_deref() != Some(wanted.as_slice()) {
+        replace_command(source, &command)?;
     }
     Ok(CliCommand { bin_dir, command })
+}
+
+#[cfg(windows)]
+fn replace_command(source: &Path, command: &Path) -> io::Result<()> {
+    match std::fs::copy(source, command) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let held = err
+                .raw_os_error()
+                .is_some_and(|code| turbodl_core::api::file::held_code(code, true));
+            if held && command.exists() {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn replace_command(source: &Path, command: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = command.with_file_name(format!(".{COMMAND_FILE}.{}.tmp", std::process::id()));
+    let written = std::fs::copy(source, &temp)
+        .and_then(|_| std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)))
+        .and_then(|()| std::fs::rename(&temp, command));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }
 
 /// The type of the user PATH value.
