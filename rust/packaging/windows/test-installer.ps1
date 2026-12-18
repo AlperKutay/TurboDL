@@ -25,8 +25,12 @@ function Wait-For([scriptblock] $condition, [int] $seconds) {
   }
   return [bool](& $condition)
 }
+# waits for the program itself, not for what it starts (Start-Process -Wait would wait for the app the installer
+# starts, too); fails a run that takes more than 5 minutes
 function Run-Setup([string] $file, [string[]] $arguments) {
-  $p = Start-Process -FilePath $file -ArgumentList $arguments -Wait -PassThru
+  $p = Start-Process -FilePath $file -ArgumentList $arguments -PassThru
+  $null = $p.Handle # keeps the exit code readable after the process ends
+  if (-not $p.WaitForExit(300000)) { Write-Host "  $file is still running after 5 minutes"; return -1 }
   return $p.ExitCode
 }
 function Processes-In([string] $dir, [string] $name) {
