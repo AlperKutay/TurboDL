@@ -185,7 +185,7 @@ fn cancel_stops_reading_the_highlights_and_opens_no_picker() {
     let out = s.frame(vec![]);
     s.ig.finder.gate.hold();
     s.click_on(&out, "Next (1)");
-    let out = s.until("the read", |out| has_text(out, "Loading highlight 1 of 1…"));
+    s.until("the read", |out| has_text(out, "Loading highlight 1 of 1…"));
     // the line shows before the read reaches the finder: wait until it is held there
     let deadline = Instant::now() + Duration::from_secs(10);
     while s.ig.finder.looked.lock().unwrap().is_empty() {
