@@ -107,6 +107,8 @@ impl UiState {
             CoreEvent::ProfileList(list) => self.profile_list = list.map(|l| *l),
             // a notification, which the notify module shows
             CoreEvent::ListNotice(_) => {}
+            // the Settings section's (it reads the core's status when it opens)
+            CoreEvent::Telegram(_) => {}
             CoreEvent::PendingOpened(id) => {
                 if !self.pending.contains(&id) {
                     self.pending.push(id);

@@ -22,8 +22,8 @@
 //! `tests/scheduler.rs`.
 //!
 //! The Instagram cases are `tests/instagram.rs`; the jobs API's (`api.json` at every bind, the
-//! handlers, `runJob`) are `tests/api.rs`. Skipped (not in this slice: extension install,
-//! Telegram): "copies the extension to Documents" and `describe("Telegram")`.
+//! handlers, `runJob`) are `tests/api.rs`; `describe("Telegram")` is `tests/telegram.rs`. Skipped
+//! (not in this slice: extension install): "copies the extension to Documents".
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -1264,9 +1264,14 @@ async fn offers_a_copied_download_link_in_the_confirmation_window_even_when_conf
     let pending = f.core.get_pending(&id).unwrap();
     assert_eq!(pending.source, CaptureSource::Clipboard);
     assert_eq!(pending.item.filename, "a.zip");
-    // waiting for confirmation: not offered a second time
+    // waiting for confirmation: not offered a second time (the Telegram bot's first status comes in its own time
+    // after the start)
     f.core.handle_clipboard_text(&url).await;
-    assert_eq!(f.drain().len(), 0);
+    let told = f.drain();
+    assert!(
+        told.iter().all(|e| matches!(e, CoreEvent::Telegram(_))),
+        "{told:?}"
+    );
     f.core
         .confirm_download(
             &id,

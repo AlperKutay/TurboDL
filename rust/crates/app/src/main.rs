@@ -32,7 +32,7 @@ use std::time::Duration;
 use eframe::egui;
 use turbodl_app::autostart::{self, Autostart, LaunchAtLogin};
 use turbodl_app::cli_install::{self, INSTALL_CLI_COMMAND, SystemCli};
-use turbodl_app::core::{AppCore, AppPaths, StartError, StartOptions};
+use turbodl_app::core::{AppCore, AppPaths, StartError, StartOptions, TelegramOptions};
 use turbodl_app::instance::{self, ShowServer};
 use turbodl_app::native_host::{
     self,
@@ -134,6 +134,7 @@ fn main() {
             args.headless,
         )),
         cli_install: install_cli_command().then(|| SystemCli::deps(&paths.data_dir, true)),
+        telegram: telegram_options(test_run(), std::env::var(TELEGRAM_TEST_API_ENV).ok()),
         ..StartOptions::default()
     };
     let data_dir = paths.data_dir.clone();
@@ -353,6 +354,27 @@ fn write_cli_command(data_dir: &std::path::Path) {
 
 /// A run with a data folder of its own (`TURBODL_USER_DATA` naming another folder than the preview's): tests and dev
 /// runs. The variable naming the preview's own folder (an API client started the app with it) is the normal app.
+/// A local stand-in for Telegram's Bot API, for the black-box tests (TS `TURBODL_TELEGRAM_API`).
+const TELEGRAM_TEST_API_ENV: &str = "TURBODL_TELEGRAM_API";
+
+/// How the bot reaches Telegram: Telegram's own address and the keyring, except in test runs (`TURBODL_USER_DATA`),
+/// which keep the token in a plain file and reach only the stand-in they name (TS `index.ts`: the stand-in is
+/// honoured only with an isolated profile, never where the real token goes); with none named, nothing (the default).
+fn telegram_options(test_run: bool, test_api: Option<String>) -> Option<TelegramOptions> {
+    if !test_run {
+        return Some(TelegramOptions {
+            crypt: Arc::new(turbodl_app::session_crypt::KeyringCrypt::telegram()),
+            api_base: turbodl_core::telegram::bot_api::TELEGRAM_API.to_string(),
+        });
+    }
+    test_api
+        .filter(|base| !base.is_empty())
+        .map(|api_base| TelegramOptions {
+            api_base,
+            ..TelegramOptions::default()
+        })
+}
+
 fn test_run() -> bool {
     turbodl_core::user_data::other_user_data(
         std::env::var_os(turbodl_core::user_data::USER_DATA_ENV),
@@ -461,4 +483,25 @@ fn run_window(
             Ok(Box::new(window))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::telegram_options;
+
+    #[test]
+    fn only_a_real_run_reaches_telegram_and_a_test_run_only_its_stand_in() {
+        let real = telegram_options(false, Some("http://127.0.0.1:5/".into())).unwrap();
+        assert!(
+            real.api_base.starts_with("https://api."),
+            "{}",
+            real.api_base
+        );
+        assert!(telegram_options(true, None).is_none());
+        assert!(telegram_options(true, Some(String::new())).is_none());
+        let stand_in = telegram_options(true, Some("http://127.0.0.1:5".into())).unwrap();
+        assert_eq!(stand_in.api_base, "http://127.0.0.1:5");
+        // a test run keeps the token in a plain file: never the keyring
+        assert!(!stand_in.crypt.available());
+    }
 }

@@ -14,6 +14,7 @@ use turbodl_app::ui::table::{OpenAction, TableRows, open_action};
 use turbodl_core::manager::DownloadView;
 use turbodl_core::model::{Category, DownloadKind, DownloadRecord, DownloadStatus};
 use turbodl_core::settings::Settings;
+use turbodl_core::telegram::types::{TelegramState, TelegramStatus};
 
 fn view(id: &str, status: DownloadStatus, created_at: i64) -> DownloadView {
     DownloadView {
@@ -65,6 +66,16 @@ fn snapshot(downloads: Vec<DownloadView>) -> Snapshot {
         instagram_backup: None,
         screen_backup: None,
         profile_list: None,
+        telegram: TelegramStatus {
+            state: TelegramState::Off,
+            token_set: false,
+            bot: None,
+            chat_id: None,
+            enabled: false,
+            pairing: None,
+            paired_at: None,
+            error: None,
+        },
     }
 }
 

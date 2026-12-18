@@ -709,15 +709,15 @@ fn files_matching(pattern: &regex::Regex) -> Vec<String> {
     naming
 }
 
-/// Where the real Telegram may be named: the client, which only defines it. The app's start (Task 8) joins this list
-/// when it passes the const to the bot; no test, example or other module ever may.
-const MAY_NAME_THE_REAL_TELEGRAM: [&str; 1] = ["core/src/telegram/bot_api.rs"];
+/// Where the real Telegram may be named: the client, which only defines it (the only file with its host), and the
+/// app's start, which passes the const to the bot outside test runs; no test, example or other module ever may.
+const MAY_NAME_THE_REAL_TELEGRAM: [&str; 2] = ["app/src/main.rs", "core/src/telegram/bot_api.rs"];
 
 #[test]
 fn only_the_api_client_names_the_real_telegram() {
     // the host
     let host = regex::Regex::new(concat!("api", r"\.", "telegram", r"\.", "org")).unwrap();
-    assert_eq!(files_matching(&host), MAY_NAME_THE_REAL_TELEGRAM);
+    assert_eq!(files_matching(&host), ["core/src/telegram/bot_api.rs"]);
     // and the const that holds it (a whole word: `TURBODL_TELEGRAM_API`, the test hook's variable, is another name)
     let constant = regex::Regex::new(&format!(r"\b{}\b", concat!("TELEGRAM", "_API"))).unwrap();
     assert_eq!(files_matching(&constant), MAY_NAME_THE_REAL_TELEGRAM);

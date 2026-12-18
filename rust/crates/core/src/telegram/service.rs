@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use tokio::runtime::Handle;
@@ -386,13 +387,24 @@ impl TelegramService {
         }
     }
 
-    /// Stops the bot for good (the app quits); nothing starts after it. The stop goes on even if the caller stops
-    /// waiting.
+    /// Stops the bot for good (the app quits); nothing starts after it. The running bot lets go of the app at once
+    /// (its jobs, its outbox, its poll), even while a lifecycle change is still running: the quit that goes on right
+    /// after (and ends the running jobs) never reaches it. Its stop then takes its turn in the serial section, and goes
+    /// on even if the caller stops waiting.
     pub async fn stop(&self) {
         let s = &self.shared;
         s.closed.store(true, Ordering::SeqCst);
         s.end_pairing();
-        s.serial(|s| async move { s.stop_bot().await }).await;
+        if let Some(bot) = s.bot() {
+            // the stop's first steps happen as it is first polled; the rest is the serial section's stop below
+            let _ = bot.stop().now_or_never();
+        }
+        let s = s.clone();
+        let stop = s
+            .handle
+            .clone()
+            .spawn(async move { s.serial(|s| async move { s.stop_bot().await }).await });
+        let _ = stop.await;
     }
 }
 
@@ -663,8 +675,10 @@ impl Shared {
             self.stop_bot().await;
         }
         let idle = self.state().bot.is_none();
+        // a quit that began meanwhile (it may have let go of the old bot already) starts nothing
         if let Some(token) = token
             && idle
+            && !self.is_closed()
         {
             self.start_bot(token);
         }

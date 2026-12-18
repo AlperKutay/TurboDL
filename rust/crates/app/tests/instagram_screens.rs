@@ -1987,7 +1987,12 @@ async fn refuses_a_list_with_a_bad_wait_or_nothing_to_save() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let snapshot = app.core.snapshot();
     assert_eq!(snapshot.profile_list, None);
-    assert!(app.drain().is_empty());
+    // (the Telegram bot's first status comes in its own time after the start)
+    let told = app.drain();
+    assert!(
+        told.iter().all(|e| matches!(e, CoreEvent::Telegram(_))),
+        "{told:?}"
+    );
     assert!(app.core.jobs().is_empty());
     assert!(app.studio.pages.opened().is_empty());
     assert!(!list_file(&app).exists());

@@ -124,6 +124,48 @@ impl Crypt for Keyring {
     }
 }
 
+/// The system encrypts, but a save hangs in the keyring until the test lets it go; reads decrypt.
+struct HungSave {
+    saving: AtomicBool,
+    release: Mutex<mpsc::Receiver<()>>,
+    let_go: Mutex<mpsc::Sender<()>>,
+}
+
+impl HungSave {
+    fn new() -> Arc<Self> {
+        let (let_go, release) = mpsc::channel();
+        Arc::new(Self {
+            saving: AtomicBool::new(false),
+            release: Mutex::new(release),
+            let_go: Mutex::new(let_go),
+        })
+    }
+
+    fn let_go(&self) {
+        let _ = self.let_go.lock().unwrap().send(());
+    }
+}
+
+impl Crypt for HungSave {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn encrypt(&self, _: &[u8]) -> io::Result<Vec<u8>> {
+        self.saving.store(true, Ordering::SeqCst);
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30));
+        Err(io::Error::other("the keyring gave up"))
+    }
+
+    fn decrypt(&self, sealed: &[u8]) -> io::Result<Vec<u8>> {
+        Ok(sealed[4..].to_vec())
+    }
+}
+
 // ---- the app ------------------------------------------------------------------------------------------------------
 
 /// The app's side: its settings, what the service told it, and how it saves (merged at once, as the controller does;
@@ -1042,6 +1084,40 @@ async fn the_quit_stops_the_bot_and_nothing_starts_after_it() {
     let calls = rig.fake.calls().len();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(rig.fake.calls().len(), calls);
+    assert_eq!(service.status().state, TelegramState::Off);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn the_quit_lets_go_of_the_bot_at_once_while_a_lifecycle_change_hangs() {
+    let rig = Rig::new().await;
+    rig.save_token(TOKEN_A, Keyring::encrypting());
+    let crypt = HungSave::new();
+    let service = rig.service_with(|o| o.crypt = crypt.clone());
+    service.start().await;
+    rig.fake.wait_for(|f| f.open_polls() == 1, WAIT).await;
+    // a new token's save hangs in the keyring, holding the lifecycle up
+    let saving = tokio::spawn({
+        let service = service.clone();
+        async move { service.set_token(Some(TOKEN_B)).await }
+    });
+    until("saving", || crypt.saving.load(Ordering::SeqCst)).await;
+    // the app's quit gives up waiting for the bot after a moment, and goes on
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), service.stop())
+            .await
+            .is_err()
+    );
+    // the bot let go at once: it polls no more (a poll the fake held would have ended within a second)
+    let polls = rig.polls();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(rig.polls(), polls);
+    crypt.let_go();
+    let saved = tokio::time::timeout(WAIT, saving).await.unwrap().unwrap();
+    assert_eq!(
+        saved,
+        Err("TurboDL couldn't save the token: the keyring gave up".to_string())
+    );
     assert_eq!(service.status().state, TelegramState::Off);
     rig.finish().await;
 }

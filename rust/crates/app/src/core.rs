@@ -69,6 +69,10 @@
 //! bridge rebind) holds the quit no longer than `quit_wait` either. After that, commands do
 //! nothing: `add_url` and extension requests answer `TurboDL is quitting.`, settings are neither
 //! changed nor saved, the bridge never binds again.
+//!
+//! The Telegram bot (`core/telegram.rs`) stops first, before anything else of the quit (for at most 3 s, as TS): the
+//! jobs the quit ends and the list it stops must not reach it, so its state file keeps them as going on, and the
+//! next start tells the chat of the restart.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -117,6 +121,8 @@ use turbodl_core::model::{
 use turbodl_core::scheduler::{self, Clock, Scheduler, SchedulerOptions};
 use turbodl_core::settings::{Settings, merge_settings};
 use turbodl_core::store::JsonStore;
+use turbodl_core::telegram::service::TelegramService;
+use turbodl_core::telegram::types::TelegramStatus;
 
 mod api;
 pub(crate) use api::quitting_job;
@@ -126,6 +132,8 @@ mod instagram_picker;
 mod instagram_pictures;
 mod instagram_profiles;
 mod instagram_saved;
+mod telegram;
+pub use telegram::{NO_TELEGRAM_API, TelegramOptions};
 
 use crate::autostart::LaunchAtLogin;
 use crate::cli_install::{self, CliDeps, CliStatus};
@@ -155,6 +163,8 @@ const EXTENSION_NOT_FOUND: &str =
     "Extension files not found. Build the extension first with `pnpm build`.";
 /// `RELEASES_URL`.
 pub const RELEASES_URL: &str = "https://github.com/AlperKutay/TurboDL/releases/latest";
+/// TS `shutdown`: how long the quit waits for the Telegram bot to stop.
+const TELEGRAM_QUIT: Duration = Duration::from_secs(3);
 /// TS `updateIfStale`'s default: yt-dlp is updated when it is older than a week.
 const TOOLS_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -250,6 +260,10 @@ pub struct StartOptions {
     /// the command comes later: only `main` passes the system's, in an installed app once
     /// [`crate::cli_install::INSTALL_CLI_COMMAND`] is on.
     pub cli_install: Option<CliDeps>,
+    /// How the Telegram bot reaches Telegram and keeps its token (TS `telegram`). `None` (the default, every test):
+    /// the token in a plain file and an address where nothing answers ([`NO_TELEGRAM_API`]); only `main` passes
+    /// Telegram's own and the keyring.
+    pub telegram: Option<TelegramOptions>,
 }
 
 impl Default for StartOptions {
@@ -272,6 +286,7 @@ impl Default for StartOptions {
             instagram: Arc::new(NoInstagram),
             launch: None,
             cli_install: None,
+            telegram: None,
         }
     }
 }
@@ -334,6 +349,8 @@ pub struct Snapshot {
     /// A list's first profile starts on the list's own task an instant after it was started or
     /// continued: a snapshot taken right then shows that row still waiting, with no job yet.
     pub profile_list: Option<ProfileListView>,
+    /// The Telegram bot's status (TS `telegram`); never the token.
+    pub telegram: TelegramStatus,
 }
 
 /// What changed (TS `AppEvent`, this slice's part, plus `openPending`).
@@ -367,6 +384,8 @@ pub enum CoreEvent {
     /// The profile list finished, or stopped by itself: a notification's text, its title before
     /// the first `": "` (TS `notifyListFinished`). The notify module shows it.
     ListNotice(String),
+    /// The Telegram bot's status changed (TS `telegram`).
+    Telegram(TelegramStatus),
     /// Events were missed: this state replaces what the UI holds.
     Resync(Box<Snapshot>),
 }
@@ -483,6 +502,8 @@ pub struct AppCore {
     instance_lock: Mutex<Option<File>>,
     /// Instagram's session, services, jobs and profile list (`core/instagram.rs`).
     instagram: instagram::Instagram,
+    /// The Telegram bot, its token and its pairing (`core/telegram.rs`); never awaited by the start.
+    telegram: Arc<TelegramService>,
     /// Where `api.json` goes.
     data_dir: PathBuf,
     /// The token `api.json` holds, which the API asks for; there before the bridge first listens.
@@ -599,6 +620,7 @@ impl AppCore {
         let countdown_seconds = options.countdown_seconds;
         let scheduler_interval = options.scheduler_interval;
         let platform = options.instagram;
+        let telegram_options = options.telegram;
         // the kept session, read on the blocking threads (it may ask the keyring); TS reads it in the constructor
         let session = instagram::load_session(&paths.data_dir, platform.as_ref()).await;
         let core = Arc::new_cyclic(|me| AppCore {
@@ -618,6 +640,7 @@ impl AppCore {
                 scheduler_clock,
                 countdown_seconds,
             ),
+            telegram: telegram::new_service(me.clone(), &paths.data_dir, telegram_options),
             handle: Handle::current(),
             version: options.version,
             settings,
@@ -691,6 +714,11 @@ impl AppCore {
             let enabled = lock(&core.settings).launch_at_login;
             core.apply_launch_at_login(enabled).await;
         }
+        // in the background: reading the token may wait on a keyring, and the bot on Telegram
+        tokio::spawn({
+            let telegram = core.telegram.clone();
+            async move { telegram.start().await }
+        });
         Ok(core)
     }
 
@@ -707,6 +735,7 @@ impl AppCore {
             instagram_backup: self.instagram.backups.view(),
             screen_backup: self.instagram.screen.view(),
             profile_list: self.instagram.lists.view(),
+            telegram: self.telegram.status(),
         }
     }
 
@@ -995,6 +1024,10 @@ impl AppCore {
         }
         self.manager.poke();
         self.emit(CoreEvent::Settings(next.clone()));
+        // the bot as the settings now want it (on, off, another chat)
+        if previous.telegram != next.telegram {
+            self.telegram.apply().await;
+        }
         next
     }
 
@@ -1496,6 +1529,9 @@ impl AppCore {
         if !self.commands.close() {
             return Ok(());
         }
+        // TS: the bot first, before the quit ends its jobs and the list stops: its state file keeps them as going on
+        // (for the notices after the restart), and it sends no "Stopped" for them
+        let _ = tokio::time::timeout(TELEGRAM_QUIT, self.telegram.stop()).await;
         self.quitting.cancel();
         // no after-all action while the app quits
         self.scheduler.stop();

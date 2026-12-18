@@ -18,6 +18,7 @@ use turbodl_core::jobs::model::{Job, JobRequest};
 use turbodl_core::model::{
     BridgeConfig, Category, DownloadRequest, DownloadResponse, MediaRequest,
 };
+use turbodl_core::telegram::types::{TelegramPairResult, TelegramState, TelegramStatus};
 
 use crate::core::{AppCore, QUITTING};
 
@@ -178,7 +179,7 @@ impl ApiHandlers for BridgeAdapter {
                     signed_in: false,
                     username: None,
                 },
-                features: api_features(false),
+                features: api_features(true),
             },
         }
     }
@@ -246,6 +247,49 @@ impl ApiHandlers for BridgeAdapter {
         self.command(|core| async move { core.close_profile_list().await })
             .await
             .unwrap_or_else(|| Err(QUITTING.to_string()))
+    }
+
+    fn telegram_status(&self) -> TelegramStatus {
+        match self.core.upgrade() {
+            Some(core) => core.telegram_status(),
+            // the app is gone: no bot runs
+            None => TelegramStatus {
+                state: TelegramState::Off,
+                token_set: false,
+                bot: None,
+                chat_id: None,
+                enabled: false,
+                pairing: None,
+                paired_at: None,
+                error: None,
+            },
+        }
+    }
+
+    async fn telegram_set_token(&self, token: Option<String>) -> Result<(), String> {
+        self.command(|core| async move { core.telegram_set_token(token).await })
+            .await
+            .unwrap_or_else(|| Err(QUITTING.to_string()))
+    }
+
+    async fn telegram_set_chat(&self, chat_id: Option<i64>) -> Result<(), String> {
+        self.command(|core| async move { core.telegram_set_chat(chat_id).await })
+            .await
+            .unwrap_or_else(|| Err(QUITTING.to_string()))
+    }
+
+    async fn telegram_set_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.command(|core| async move { core.telegram_set_enabled(enabled).await })
+            .await
+            .unwrap_or_else(|| Err(QUITTING.to_string()))
+    }
+
+    async fn telegram_pair(&self) -> TelegramPairResult {
+        self.command(|core| async move { core.telegram_pair().await })
+            .await
+            .unwrap_or_else(|| TelegramPairResult::Refused {
+                error: QUITTING.to_string(),
+            })
     }
 }
 
