@@ -1,14 +1,10 @@
 //! The command line as `turbodl` reads it (port of `apps/desktop/test/cli/args.test.ts`).
-//!
-//! Adapted from the TS: the Telegram bot is postponed (D6), so `telegram …` parses to one command the run answers
-//! with "This TurboDL has no Telegram bot yet." and the help leaves its lines out; the TS telegram cases became
-//! `reads_any_telegram_command_as_the_postponed_bot` and `leaves_telegram_out_of_the_help`.
 
 use std::path::PathBuf;
 
 use turbodl_cli::args::{
-    Command, InstagramAction, JobsCommand, ListCommand, help, help_text, parse_args,
-    parse_args_with,
+    Command, InstagramAction, JobsCommand, ListCommand, TelegramAction, help, help_text,
+    parse_args, parse_args_with,
 };
 use turbodl_core::instagram::options::{JobOptions, ProfileSaveOptions, TAGGED_AVAILABLE};
 use turbodl_core::instagram::profile_list::ListWait;
@@ -457,7 +453,7 @@ fn lists_every_command_and_option() {
 }
 
 #[test]
-fn is_the_ts_help_without_the_telegram_lines() {
+fn is_the_ts_help() {
     assert_eq!(
         help(),
         "Usage: turbodl <command> [options]
@@ -473,6 +469,12 @@ Commands:
   instagram login        Sign in to Instagram
   instagram logout       Sign out of Instagram
   instagram status       Show the Instagram sign-in state
+  telegram status        Show the Telegram bot's state
+  telegram token         Set the bot token (typed, or piped on stdin)
+  telegram chat <id>     Bind the bot to this chat id
+  telegram pair          Show a code to send the bot, and wait until it's paired
+  telegram unpair        Unbind the chat
+  telegram on|off        Turn the bot on or off
   help                   Show this text
 
 Options (get and add):
@@ -778,35 +780,101 @@ fn lists_posts_in_the_help() {
     assert!(help().contains("--since"));
 }
 
-// --- telegram (postponed, D6) ---
+// --- telegram ---
+
+fn telegram(action: TelegramAction, json: bool) -> Result<Command, String> {
+    Ok(Command::Telegram { action, json })
+}
 
 #[test]
-fn reads_any_telegram_command_as_the_postponed_bot() {
-    for argv in [
-        &["telegram"][..],
-        &["telegram", "status"],
-        &["telegram", "chat", "abc"],
-        &["telegram", "nope", "extra"],
+fn reads_the_telegram_actions() {
+    for (word, action) in [
+        ("status", TelegramAction::Status),
+        ("token", TelegramAction::Token),
+        ("pair", TelegramAction::Pair),
+        ("unpair", TelegramAction::Unpair),
+        ("on", TelegramAction::On),
+        ("off", TelegramAction::Off),
     ] {
         assert_eq!(
-            parse(argv),
-            Ok(Command::Telegram { json: false }),
-            "{argv:?}"
+            parse(&["telegram", word]),
+            telegram(action, false),
+            "{word}"
         );
     }
     assert_eq!(
         parse(&["telegram", "status", "--json"]),
-        Ok(Command::Telegram { json: true })
-    );
-    // the options are still read first
-    assert_eq!(
-        err(&["telegram", "status", "--frob"]),
-        r#"unknown option "--frob""#
+        telegram(TelegramAction::Status, true)
     );
 }
 
 #[test]
-fn leaves_telegram_out_of_the_help() {
-    assert!(!help().contains("telegram"));
-    assert!(!help().contains("Telegram"));
+fn reads_a_chat_id() {
+    assert_eq!(
+        parse(&["telegram", "chat", "123"]),
+        telegram(TelegramAction::Chat(123), false)
+    );
+    assert_eq!(
+        parse(&["telegram", "chat", "123", "--json"]),
+        telegram(TelegramAction::Chat(123), true)
+    );
+    // the largest whole number JavaScript holds exactly
+    assert_eq!(
+        parse(&["telegram", "chat", "9007199254740991"]),
+        telegram(TelegramAction::Chat(9_007_199_254_740_991), false)
+    );
+}
+
+#[test]
+fn rejects_a_chat_id_that_is_not_a_whole_number_above_0() {
+    for bad in [
+        &["chat"][..],
+        &["chat", "abc"],
+        &["chat", "1.5"],
+        &["chat", "0"],
+        &["chat", "12", "13"],
+        &["chat", "99999999999999999999"],
+        // beyond the TS: past 2^53 - 1, digits other than ASCII, a sign, a leading zero
+        &["chat", "9007199254740992"],
+        &["chat", "١٢٣"],
+        &["chat", "+5"],
+        &["chat", "05"],
+    ] {
+        let argv: Vec<&str> = ["telegram"].iter().chain(bad).copied().collect();
+        assert_eq!(
+            err(&argv),
+            "telegram chat needs a chat id (a whole number)",
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_a_missing_or_unknown_telegram_action() {
+    for argv in [
+        &["telegram"][..],
+        &["telegram", "nope"],
+        &["telegram", "status", "extra"],
+    ] {
+        assert_eq!(
+            err(argv),
+            "telegram needs status, token, chat, unpair, pair, on or off",
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn has_telegram_in_the_help_text() {
+    let help = help();
+    for line in [
+        "  telegram status        Show the Telegram bot's state\n",
+        "  telegram token         Set the bot token (typed, or piped on stdin)\n",
+        "  telegram chat <id>     Bind the bot to this chat id\n",
+        "  telegram pair          Show a code to send the bot, and wait until it's paired\n",
+        "  telegram unpair        Unbind the chat\n",
+        "  telegram on|off        Turn the bot on or off\n",
+    ] {
+        assert!(help.contains(line), "{line}");
+    }
 }

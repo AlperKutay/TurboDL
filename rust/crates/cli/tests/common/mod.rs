@@ -28,7 +28,7 @@ use turbodl_core::jobs::model::{
 };
 use turbodl_core::model::{BridgeConfig, DownloadRequest, DownloadResponse, MediaRequest};
 use turbodl_core::telegram::types::{
-    TelegramPairResult, TelegramState, TelegramStatus, TokenChangeError,
+    TelegramPairResult, TelegramPairing, TelegramState, TelegramStatus, TokenChangeError,
 };
 
 pub const TOKEN: &str = "secret-token-0123456789";
@@ -72,6 +72,16 @@ pub struct FakeState {
     pub list_refusal: Option<String>,
     pub list_stops: u32,
     pub list_reads: u32,
+    /// The Telegram status the API answers.
+    pub telegram: TelegramStatus,
+    /// The Telegram calls made, in order: `["token", value]`, `["chat", id]`, `["enabled", flag]`, `["pair"]`.
+    pub telegram_calls: Vec<serde_json::Value>,
+    /// How many times the status was read.
+    pub telegram_reads: u32,
+    /// When the code the fake hands out stops being valid.
+    pub pair_expires_at: i64,
+    /// Set: every Telegram change is refused with it.
+    pub telegram_refusal: Option<String>,
     listeners: HashMap<String, Vec<(u64, JobListener)>>,
     subscriptions: HashMap<String, u32>,
     next_listener: u64,
@@ -112,6 +122,27 @@ impl Shared {
 
     fn notify(&self) {
         self.changed.notify_waiters();
+    }
+
+    /// Records a Telegram call; the refusal set, or `change` to the status.
+    fn telegram_call(
+        &self,
+        call: serde_json::Value,
+        change: impl FnOnce(&mut TelegramStatus),
+    ) -> Result<(), String> {
+        let refused = {
+            let mut s = self.state();
+            s.telegram_calls.push(call);
+            match s.telegram_refusal.clone() {
+                Some(refusal) => Some(refusal),
+                None => {
+                    change(&mut s.telegram);
+                    None
+                }
+            }
+        };
+        self.notify();
+        refused.map_or(Ok(()), Err)
     }
 
     /// Sends an event to the job's followers (outside the lock: a follower may call back).
@@ -292,31 +323,51 @@ impl ApiHandlers for Handlers {
     async fn close_list(&self) -> Result<(), String> {
         Err("not in the fake".into())
     }
-    // the telegram commands come with the CLI's telegram slice: off, and nothing changes
     fn telegram_status(&self) -> TelegramStatus {
-        TelegramStatus {
-            state: TelegramState::Off,
-            token_set: false,
-            bot: None,
-            chat_id: None,
-            enabled: false,
-            pairing: None,
-            paired_at: None,
-            error: None,
-        }
+        let status = {
+            let mut s = self.0.state();
+            s.telegram_reads += 1;
+            s.telegram.clone()
+        };
+        self.0.notify();
+        status
     }
-    async fn telegram_set_token(&self, _token: Option<String>) -> Result<(), TokenChangeError> {
-        Err(TokenChangeError::Refused("not in the fake".into()))
+    async fn telegram_set_token(&self, token: Option<String>) -> Result<(), TokenChangeError> {
+        self.0
+            .telegram_call(json!(["token", token]), |t| {
+                t.token_set = token.is_some();
+                t.state = if token.is_some() {
+                    TelegramState::Connecting
+                } else {
+                    TelegramState::NoToken
+                };
+            })
+            .map_err(TokenChangeError::Refused)
     }
-    async fn telegram_set_chat(&self, _chat_id: Option<i64>) -> Result<(), String> {
-        Err("not in the fake".into())
+    async fn telegram_set_chat(&self, chat_id: Option<i64>) -> Result<(), String> {
+        self.0.telegram_call(json!(["chat", chat_id]), |t| {
+            t.chat_id = chat_id.map(|id| id as u64);
+        })
     }
-    async fn telegram_set_enabled(&self, _enabled: bool) -> Result<(), String> {
-        Err("not in the fake".into())
+    async fn telegram_set_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.0
+            .telegram_call(json!(["enabled", enabled]), |t| t.enabled = enabled)
     }
     async fn telegram_pair(&self) -> TelegramPairResult {
-        TelegramPairResult::Refused {
-            error: "not in the fake".into(),
+        let expires_at = self.0.state().pair_expires_at;
+        let pairing = TelegramPairing {
+            code: "123456".into(),
+            expires_at,
+        };
+        let paired = self.0.telegram_call(json!(["pair"]), |t| {
+            t.pairing = Some(pairing.clone());
+        });
+        match paired {
+            Err(error) => TelegramPairResult::Refused { error },
+            Ok(()) => TelegramPairResult::Paired {
+                bot: self.0.state().telegram.bot.clone(),
+                pairing,
+            },
         }
     }
 }
@@ -389,6 +440,20 @@ impl FakeApi {
                 list_refusal: None,
                 list_stops: 0,
                 list_reads: 0,
+                telegram: TelegramStatus {
+                    state: TelegramState::Ok,
+                    token_set: true,
+                    bot: Some("turbo_bot".into()),
+                    chat_id: None,
+                    enabled: true,
+                    pairing: None,
+                    paired_at: None,
+                    error: None,
+                },
+                telegram_calls: vec![],
+                telegram_reads: 0,
+                pair_expires_at: 600_000,
+                telegram_refusal: None,
                 listeners: HashMap::new(),
                 subscriptions: HashMap::new(),
                 next_listener: 0,
@@ -540,6 +605,10 @@ impl Clock for FakeClock {
         self.t.load(Ordering::SeqCst)
     }
 
+    fn epoch_ms(&self) -> i64 {
+        self.now() as i64
+    }
+
     fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
         self.t.fetch_add(ms, Ordering::SeqCst);
         self.sleeps.lock().unwrap().push(ms);
@@ -563,6 +632,19 @@ pub fn steps(steps: Vec<Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>>) -> 
             Some(step) => step(),
             None => async {}.boxed(),
         }
+    })
+}
+
+/// An `on_sleep` that changes the fake app's state on every wait.
+pub fn each_sleep(
+    fake: &Arc<FakeApi>,
+    change: impl Fn(&mut FakeState) + Send + Sync + 'static,
+) -> OnSleep {
+    let fake = fake.clone();
+    let change = Arc::new(change);
+    Arc::new(move || {
+        change(&mut fake.state());
+        async {}.boxed()
     })
 }
 

@@ -1,5 +1,5 @@
 //! The real process around [`run`] (TS `cli/index.ts`): its arguments, folder, streams, terminal and Ctrl+C, the
-//! app's data folder (`user_data_dir`, the app's own rule: the preview's `TurboDL-rust` until the switch from the
+//! bot token read from stdin ([`crate::secret`]), the app's data folder (`user_data_dir`, the app's own rule: the preview's `TurboDL-rust` until the switch from the
 //! Electron app), and the app started detached as the native host starts it; on a single-threaded runtime. The
 //! `turbodl` binary is only a call to [`main`].
 //!
@@ -9,12 +9,14 @@
 use std::io::IsTerminal;
 use std::sync::Arc;
 
+use futures_util::FutureExt;
 use turbodl_core::launch::{Spawner, SystemSpawner, launch_env, system_env};
 use turbodl_core::user_data::user_data_dir;
 
 use crate::exit::EXIT;
 use crate::run::{Cli, run};
-use crate::seams::{Interrupts, SystemClock};
+use crate::seams::{Interrupts, ReadSecret, SystemClock};
+use crate::secret::{SecretError, read_stdin_secret};
 
 /// The app's version, which `--version` prints.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -58,7 +60,17 @@ pub fn main() -> i32 {
             }
         }
     });
-    runtime.block_on(run(Cli {
+    // the terminal is read on a thread of its own: it blocks until a line is typed (or stdin ends)
+    let read_secret: Arc<ReadSecret> = Arc::new(|prompt: &str| {
+        let prompt = prompt.to_string();
+        async move {
+            tokio::task::spawn_blocking(move || read_stdin_secret(&prompt))
+                .await
+                .unwrap_or_else(|err| Err(SecretError::Failed(err.to_string())))
+        }
+        .boxed()
+    });
+    let code = runtime.block_on(run(Cli {
         argv,
         cwd,
         stdout: Box::new(std::io::stdout()),
@@ -73,7 +85,11 @@ pub fn main() -> i32 {
         read_file: Box::new(|file| {
             std::fs::read(file).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         }),
-    }))
+        read_secret: Some(read_secret),
+    }));
+    // a stdin read a Ctrl+C gave up on may still block its thread: the command is over, so it isn't waited for
+    runtime.shutdown_background();
+    code
 }
 
 /// Ctrl+C presses, from one listener kept for the whole run.

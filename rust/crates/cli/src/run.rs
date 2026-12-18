@@ -7,7 +7,8 @@
 //!   holds no replay of the posts sent while it was cut.
 //! - A profile list (`get --from-file`) is read every 2 s, a line per profile as it ends; Ctrl+C stops the list (the
 //!   app keeps it, to continue).
-//! - The Telegram bot is postponed (D6): every `telegram` command says so, without the app.
+//! - `telegram …` changes the app's bot through the API; the token is read as a secret and never printed. `token`
+//!   waits up to 15 s while the bot connects; `pair` waits for the chat with no limit. Ctrl+C ends either (130).
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -20,18 +21,23 @@ use futures_util::future::try_join_all;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use turbodl_core::api::{ListOptions, ListRequest};
+use turbodl_core::instagram::json::js_trim;
 use turbodl_core::instagram::options::JobOptions;
 use turbodl_core::instagram::profile_list::{
     ListRowState, ListState, PROFILE_LIST_MAX, ProfileListView, parse_profile_list,
 };
 use turbodl_core::jobs::model::{Job, JobRequest};
+use turbodl_core::telegram::types::{PAIRING_MS, TelegramState, TelegramStatus};
 
-use crate::args::{Command, InstagramAction, JobsCommand, ListCommand, help, parse_args};
-use crate::client::{ApiClient, ApiError, Pinger};
+use crate::args::{
+    Command, InstagramAction, JobsCommand, ListCommand, TelegramAction, help, parse_args,
+};
+use crate::client::{ApiClient, ApiError, Pinger, TelegramPairingAnswer};
 use crate::discover::{CONNECT_TIMEOUT_MS, ConnectDeps, Connection, Ping, connect, read_api_file};
 use crate::exit::{EXIT, JobEnd, combine_exit, exit_code_of_end, list_exit_code};
 use crate::output::{Output, OutputOptions, js_prefix};
-use crate::seams::{Clock, Interrupts, Listening, ReadFile, Spawn};
+use crate::seams::{Clock, Interrupts, Listening, ReadFile, ReadSecret, Spawn};
+use crate::secret::SecretError;
 use crate::wire::Received;
 
 /// What the command needs from the process it runs in. Nothing has a default: a test names every part of the world
@@ -56,10 +62,10 @@ pub struct Cli {
     pub interrupts: Interrupts,
     /// Reads a `--from-file` list.
     pub read_file: Box<ReadFile>,
+    /// Reads the bot token; None: the command can't ask for one.
+    pub read_secret: Option<Arc<ReadSecret>>,
 }
 
-/// The postponed Telegram bot's answer to every `telegram` command (D6).
-pub const NO_TELEGRAM: &str = "This TurboDL has no Telegram bot yet.";
 const QUIT: &str = "TurboDL quit.";
 /// How long a cut stream waits for api.json to name an app that answers: a port change cuts streams, then rewrites
 /// the file.
@@ -71,6 +77,11 @@ const LIST_POLL_MS: u64 = 2000;
 const LIST_NAME_MAX: usize = 255;
 /// How long a command that ends waits for the cancels and the stop it sent on their own.
 const SETTLE_MS: u64 = 1000;
+/// How often the Telegram bot is read while a token connects, and how long that is waited for.
+const TELEGRAM_CONNECT_POLL_MS: u64 = 500;
+const TELEGRAM_CONNECT_MAX_MS: u64 = 15_000;
+/// How often it is read while a pairing waits.
+const TELEGRAM_PAIR_POLL_MS: u64 = 2000;
 
 /// Why a command stopped short: the API (exit 5) or anything else (exit 1).
 enum Failure {
@@ -99,6 +110,7 @@ struct Ctx {
     pinger: Arc<Pinger>,
     /// Cancels sent on their own, which the command lets finish (briefly) before it ends.
     sends: Mutex<Vec<JoinHandle<()>>>,
+    read_secret: Option<Arc<ReadSecret>>,
 }
 
 impl Ctx {
@@ -758,13 +770,213 @@ async fn command(ctx: &Arc<Ctx>, cmd: Command) -> Result<i32, Failure> {
                 Ok(EXIT.ok)
             }
         },
+        Command::Telegram { action, json } => telegram(ctx, action, json).await,
         // answered before the app is looked for: reaching here is a mistake of this program, said out loud
-        Command::ProfileList(_) | Command::Telegram { .. } | Command::Help | Command::Version => {
-            Err(Failure::Other(format!(
-                "turbodl can't run {cmd:?} as an app command."
-            )))
-        }
+        Command::ProfileList(_) | Command::Help | Command::Version => Err(Failure::Other(format!(
+            "turbodl can't run {cmd:?} as an app command."
+        ))),
     }
+}
+
+// --- the Telegram bot ---
+
+/// Waits and reads the bot's status until `done` holds of it, the wait ran out (`max_ms`), or Ctrl+C; None on
+/// Ctrl+C. `each` sees every status read while the wait goes on.
+async fn poll_telegram(
+    ctx: &Ctx,
+    every: u64,
+    done: impl Fn(&TelegramStatus) -> bool,
+    max_ms: Option<u64>,
+    interrupted: &CancellationToken,
+    mut each: impl FnMut(&TelegramStatus),
+) -> Result<Option<Received<TelegramStatus>>, Failure> {
+    let start = ctx.clock.now();
+    loop {
+        tokio::select! {
+            biased;
+            () = interrupted.cancelled() => {}
+            () = ctx.clock.sleep(every) => {}
+        }
+        if interrupted.is_cancelled() {
+            return Ok(None);
+        }
+        let status = ctx.client().telegram().await?;
+        let waited = ctx.clock.now().saturating_sub(start);
+        if done(&status.value) || max_ms.is_some_and(|max| waited >= max) {
+            return Ok(Some(status));
+        }
+        each(&status.value);
+    }
+}
+
+/// The token is there but Telegram refused it, or it couldn't be read: no pairing can go through.
+fn bad_token(s: &TelegramStatus) -> bool {
+    matches!(
+        s.state,
+        TelegramState::TokenRejected | TelegramState::TokenUnreadable
+    )
+}
+
+/// `turbodl telegram …`: the token goes only to the app's token route, so nothing here can print it. The app's own
+/// refusal (400, "Save the bot token first.") is a failed command, not an unreachable app.
+async fn telegram(ctx: &Ctx, action: TelegramAction, json: bool) -> Result<i32, Failure> {
+    let interrupted = CancellationToken::new();
+    let _listening = ctx.interrupts.on({
+        let interrupted = interrupted.clone();
+        move || interrupted.cancel()
+    });
+    match telegram_action(ctx, action, json, &interrupted).await {
+        Err(Failure::Api(err)) if err.status == 400 => {
+            ctx.out.error(&err.message);
+            Ok(EXIT.failed)
+        }
+        other => other,
+    }
+}
+
+async fn telegram_action(
+    ctx: &Ctx,
+    action: TelegramAction,
+    json: bool,
+    interrupted: &CancellationToken,
+) -> Result<i32, Failure> {
+    let (out, client) = (&ctx.out, ctx.client());
+    let status = match action {
+        TelegramAction::Status => client.telegram().await?,
+        TelegramAction::On | TelegramAction::Off => {
+            client
+                .set_telegram_enabled(action == TelegramAction::On)
+                .await?
+        }
+        TelegramAction::Unpair => client.set_telegram_chat(None).await?,
+        TelegramAction::Chat(id) => client.set_telegram_chat(Some(id)).await?,
+        TelegramAction::Token => return telegram_token(ctx, interrupted).await,
+        TelegramAction::Pair => return telegram_pair(ctx, json, interrupted).await,
+    };
+    out.telegram(&status);
+    Ok(EXIT.ok)
+}
+
+/// `telegram token`: reads it, sets it, waits while the bot connects (at most 15 s), and exits 0 only once it is
+/// connected (so on a fresh profile, where the bot is off until a chat pairs, it exits 1 with a hint).
+async fn telegram_token(ctx: &Ctx, interrupted: &CancellationToken) -> Result<i32, Failure> {
+    let out = &ctx.out;
+    let Some(read_secret) = ctx.read_secret.clone() else {
+        out.error("This terminal can't ask for the token. Pipe it on stdin.");
+        return Ok(EXIT.usage);
+    };
+    // a piped token is read to its end: Ctrl+C meanwhile ends the command (on a terminal, it reaches the reader)
+    let read = tokio::select! {
+        biased;
+        () = interrupted.cancelled() => return Ok(EXIT.interrupted),
+        read = read_secret("Bot token: ") => read,
+    };
+    let token = match read {
+        Ok(token) => token,
+        Err(SecretError::Interrupted) => return Ok(EXIT.interrupted),
+        Err(SecretError::Failed(why)) => return Err(Failure::Other(why)),
+    };
+    let token = js_trim(&token);
+    if token.is_empty() {
+        out.error("No token given.");
+        return Ok(EXIT.usage);
+    }
+    let mut status = ctx.client().set_telegram_token(Some(token)).await?;
+    if status.value.state == TelegramState::Connecting {
+        let settled = poll_telegram(
+            ctx,
+            TELEGRAM_CONNECT_POLL_MS,
+            |s| s.state != TelegramState::Connecting,
+            Some(TELEGRAM_CONNECT_MAX_MS),
+            interrupted,
+            |_| {},
+        )
+        .await?;
+        let Some(settled) = settled else {
+            return Ok(EXIT.interrupted);
+        };
+        status = settled;
+    }
+    out.telegram(&status);
+    if status.value.state == TelegramState::Off {
+        // on a fresh profile the bot is off until a chat is paired, and pairing turns it on
+        out.notice(if status.value.chat_id.is_none() {
+            "Token saved. Pair your chat with: turbodl telegram pair"
+        } else {
+            "Token saved; the bot is off. Turn it on with: turbodl telegram on"
+        });
+    }
+    Ok(if status.value.state == TelegramState::Ok {
+        EXIT.ok
+    } else {
+        EXIT.failed
+    })
+}
+
+/// `telegram pair`: prints the code, then waits (no limit) until a chat pairs, the token turns out bad, or the code
+/// is gone; a conflict or a lost connection may pass.
+async fn telegram_pair(
+    ctx: &Ctx,
+    json: bool,
+    interrupted: &CancellationToken,
+) -> Result<i32, Failure> {
+    let out = &ctx.out;
+    let pairing = ctx.client().pair_telegram().await?;
+    out.pairing(&pairing);
+    // a bot that was off starts for the pairing, so its @name may come only once it has reached Telegram
+    let mut named = pairing.bot.is_some();
+    let name_arrived = |s: &TelegramStatus| {
+        let Some(bot) = s.bot.as_deref().filter(|bot| !bot.is_empty()) else {
+            return;
+        };
+        if named {
+            return;
+        }
+        named = true;
+        out.pairing(&TelegramPairingAnswer {
+            bot: Some(bot.to_string()),
+            ..pairing.clone()
+        });
+    };
+    // the app stamps a successful pairing; a code that is gone without a stamp newer than this code was cancelled (a
+    // restart, a new token, the bot turned off, another code) or ran out. A re-pair from the bound chat leaves the id
+    // as it was.
+    let expires_at = pairing.expires_at;
+    let issued_at = expires_at - PAIRING_MS;
+    let paired =
+        |s: &TelegramStatus| s.paired_at.is_some_and(|at| at >= issued_at) && s.chat_id.is_some();
+    let ran_out = || ctx.clock.epoch_ms() >= expires_at;
+    let ended = |s: &TelegramStatus| paired(s) || bad_token(s) || s.pairing.is_none() || ran_out();
+    let status = poll_telegram(
+        ctx,
+        TELEGRAM_PAIR_POLL_MS,
+        ended,
+        None,
+        interrupted,
+        name_arrived,
+    )
+    .await?;
+    let Some(status) = status else {
+        return Ok(EXIT.interrupted);
+    };
+    if paired(&status.value) {
+        if json {
+            out.telegram(&status);
+        } else if let Some(chat) = status.value.chat_id {
+            out.notice(&format!("Paired with chat {chat}."));
+        }
+        return Ok(EXIT.ok);
+    }
+    if bad_token(&status.value) {
+        out.telegram(&status);
+        return Ok(EXIT.failed);
+    }
+    out.error(if ran_out() {
+        "The code ran out."
+    } else {
+        "The pairing was cancelled."
+    });
+    Ok(EXIT.failed)
 }
 
 /// The parts of the process a connected command uses.
@@ -774,6 +986,7 @@ struct World {
     clock: Arc<dyn Clock>,
     interrupts: Interrupts,
     read_file: Box<ReadFile>,
+    read_secret: Option<Arc<ReadSecret>>,
 }
 
 /// Finds (or starts) the app, then runs the command.
@@ -817,6 +1030,7 @@ async fn connected(world: World, out: &Arc<Output>, cmd: Command) -> Result<i32,
         client: Mutex::new(ApiClient::new(conn)),
         pinger,
         sends: Mutex::new(Vec::new()),
+        read_secret: world.read_secret,
     });
     let code = match &cmd {
         Command::ProfileList(list) => {
@@ -853,6 +1067,7 @@ pub async fn run(io: Cli) -> i32 {
         clock: io.clock,
         interrupts: io.interrupts,
         read_file: io.read_file,
+        read_secret: io.read_secret,
     };
     let code = match cmd {
         Err(message) => {
@@ -867,10 +1082,6 @@ pub async fn run(io: Cli) -> i32 {
         Ok(Command::Version) => {
             out.write_stdout(&format!("turbodl {}\n", io.version));
             EXIT.ok
-        }
-        Ok(Command::Telegram { .. }) => {
-            out.error(NO_TELEGRAM);
-            EXIT.failed
         }
         Ok(cmd) => match connected(world, &out, cmd).await {
             Ok(code) => code,

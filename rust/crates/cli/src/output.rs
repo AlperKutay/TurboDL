@@ -21,7 +21,9 @@ use turbodl_core::instagram::profile_list::{
     ListRowState, ListState, ProfileListRow, ProfileListView,
 };
 use turbodl_core::jobs::model::{Job, JobEventBody, JobProgress};
+use turbodl_core::telegram::types::{TelegramState, TelegramStatus};
 
+use crate::client::TelegramPairingAnswer;
 use crate::wire::{EventLine, ListedJob, Received};
 
 /// How the command prints.
@@ -55,6 +57,20 @@ struct Inner {
 fn put(w: &mut dyn Write, text: &str) {
     let _ = w.write_all(text.as_bytes());
     let _ = w.flush();
+}
+
+/// A Telegram state in words.
+fn telegram_state_words(state: TelegramState) -> &'static str {
+    match state {
+        TelegramState::Off => "off",
+        TelegramState::NoToken => "no token",
+        TelegramState::Connecting => "connecting",
+        TelegramState::Ok => "connected",
+        TelegramState::TokenRejected => "token rejected",
+        TelegramState::TokenUnreadable => "token unreadable",
+        TelegramState::Conflict => "another program is reading this bot's messages",
+        TelegramState::Offline => "can't reach Telegram",
+    }
 }
 
 /// JS `string.length`.
@@ -261,6 +277,14 @@ struct MessageLine<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     message: &'a str,
+}
+
+#[derive(Serialize)]
+struct PairingLine<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(flatten)]
+    pairing: &'a TelegramPairingAnswer,
 }
 
 #[derive(Serialize)]
@@ -473,6 +497,52 @@ impl Output {
         self.out(&format!("signedIn: {}", i.signed_in));
         if let Some(username) = username {
             self.out(&format!("username: {username}"));
+        }
+    }
+
+    /// The Telegram bot's status: its object as the app wrote it, or a few lines of text.
+    pub fn telegram(&self, status: &Received<TelegramStatus>) {
+        if self.o.json {
+            self.raw_line(status.raw.get());
+            return;
+        }
+        let s = &status.value;
+        if let Some(bot) = s.bot.as_deref().filter(|bot| !bot.is_empty()) {
+            self.out(&format!("Bot: @{bot}"));
+        }
+        self.out(&format!("State: {}", telegram_state_words(s.state)));
+        if let Some(error) = s.error.as_deref().filter(|error| !error.is_empty()) {
+            self.out(&format!("Error: {error}"));
+        }
+        self.out(&format!(
+            "Chat: {}",
+            s.chat_id
+                .map_or("not bound".to_string(), |id| id.to_string())
+        ));
+        self.out(&format!("On: {}", if s.enabled { "yes" } else { "no" }));
+    }
+
+    /// The code a pairing waits for, and the bot to send it to.
+    pub fn pairing(&self, p: &TelegramPairingAnswer) {
+        if self.o.json {
+            self.line(&PairingLine {
+                kind: "pairing",
+                pairing: p,
+            });
+            return;
+        }
+        match p.bot.as_deref().filter(|bot| !bot.is_empty()) {
+            Some(bot) => {
+                self.out(&format!(
+                    "Send this to @{bot} in Telegram: /start {}",
+                    p.code
+                ));
+                self.out(&format!("https://t.me/{bot}?start={}", p.code));
+            }
+            None => self.out(&format!(
+                "Send this to your bot in Telegram: /start {}",
+                p.code
+            )),
         }
     }
 
