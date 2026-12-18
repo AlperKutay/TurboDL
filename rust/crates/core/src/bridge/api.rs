@@ -266,10 +266,21 @@ impl Drop for Following {
 }
 
 /// An event as its line; one that can't be written as JSON is an error, which ends the stream.
-fn line(event: &JobEvent) -> Result<Bytes, String> {
+fn line(event: &impl Serialize) -> Result<Bytes, String> {
     let mut text = serde_json::to_string(event).map_err(|err| err.to_string())?;
     text.push('\n');
     Ok(Bytes::from(text))
+}
+
+/// The lines `streamEvents` writes itself (the job as it is, and the end of a job that already ended): TS
+/// `{ type, jobId, job }`, in that order. The record's own events are `{ ...body, jobId }`.
+#[derive(Serialize)]
+struct Snapshot<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(rename = "jobId")]
+    job_id: &'a str,
+    job: &'a Job,
 }
 
 /// Streams a job's events, one JSON line each: the job as it is first, then every event until its end, then closes.
@@ -284,17 +295,17 @@ fn stream_events(id: String, api: &dyn ApiHandlers) -> Answer {
     };
     let following = Following(Some(unsubscribe));
     let ended = job.state.is_ended();
-    let first = line(&JobEvent {
-        body: JobEventBody::Job {
-            job: Box::new(job.clone()),
-        },
-        job_id: id.clone(),
+    let first = line(&Snapshot {
+        kind: "job",
+        job_id: &id,
+        job: &job,
     })?;
     let body = if ended {
         drop(following);
-        let end = line(&JobEvent {
-            body: JobEventBody::End { job: Box::new(job) },
-            job_id: id,
+        let end = line(&Snapshot {
+            kind: "end",
+            job_id: &id,
+            job: &job,
         })?;
         Body::from_stream(stream::iter([Ok::<_, String>(first), Ok(end)]))
     } else {

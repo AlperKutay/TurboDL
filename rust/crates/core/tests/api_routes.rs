@@ -1831,6 +1831,20 @@ async fn answers_an_ended_jobs_events_at_once() {
     assert_eq!(lines[1]["job"]["state"], "failed");
     assert_eq!(lines[1]["jobId"], "j");
     assert_eq!(f.fake().live_listeners(), 0);
+    // TS `streamEvents` writes these two lines itself: `{ type, jobId, job }`, in that order
+    let text = stream.text.lock().unwrap().clone();
+    let mut sent = text.split_terminator('\n');
+    let first = sent.next().unwrap();
+    let job = first
+        .strip_prefix(r#"{"type":"job","jobId":"j","job":"#)
+        .and_then(|rest| rest.strip_suffix('}'))
+        .unwrap_or_else(|| panic!("{first}"));
+    assert_eq!(serde_json::from_str::<Value>(job).unwrap(), lines[0]["job"]);
+    assert_eq!(
+        sent.next(),
+        Some(format!(r#"{{"type":"end","jobId":"j","job":{job}}}"#).as_str())
+    );
+    assert_eq!(sent.next(), None);
 }
 
 #[tokio::test]
