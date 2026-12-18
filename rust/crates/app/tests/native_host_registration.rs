@@ -508,6 +508,48 @@ fn replaces_the_electron_apps_manifest_in_the_browsers_folders_on_macos_and_linu
     }
 }
 
+/// What `main` gives as the host: the exe, or on Linux the AppImage file rather than its mount, which moves on every
+/// start (`autostart::app_file`; off Linux the exe itself).
+#[test]
+fn an_appimage_registers_its_file_not_its_mount() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join(".config/google-chrome")).unwrap();
+    std::fs::create_dir_all(root.path().join(".mozilla")).unwrap();
+    let mount = "/tmp/.mount_TurbXYZ";
+    let appimage = "/home/a/Apps/TurboDL-0.14.0-x86_64.AppImage";
+    let exe = PathBuf::from(format!("{mount}/usr/bin/turbodl-app"));
+    let host = turbodl_app::autostart::app_file(&exe, Some(appimage), Some(mount));
+    let expected = if cfg!(target_os = "linux") {
+        PathBuf::from(appimage)
+    } else {
+        exe.clone()
+    };
+    assert_eq!(host, expected);
+    let registry = RecordingRegistry::default();
+    let user = root.path().join("user");
+    let result = register_native_host(&options(
+        Platform::Other,
+        &user,
+        root.path(),
+        &host,
+        &registry,
+    ))
+    .unwrap();
+    assert_eq!(result.registered, ["Chrome", "Firefox"]);
+    let path_in = |file: &Path| json(&read(file))["path"].as_str().unwrap().to_string();
+    let expected = expected.to_string_lossy();
+    assert_eq!(path_in(&result.manifest_path), expected);
+    assert_eq!(path_in(&result.firefox_manifest_path), expected);
+    assert_eq!(
+        path_in(
+            &root
+                .path()
+                .join(".config/google-chrome/NativeMessagingHosts/com.turbodl.host.json")
+        ),
+        expected
+    );
+}
+
 #[cfg(windows)]
 mod hkcu {
     use winreg::RegKey;
