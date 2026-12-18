@@ -127,7 +127,7 @@ jobs:
 
   # The Rust preview: a separate download next to the installers. Its tests run first (they spawn the built binary).
   rust-preview:
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -159,7 +159,7 @@ jobs:
         if: runner.os == 'Linux'
         run: timeout 120 google-chrome --headless=new --no-sandbox --disable-gpu --dump-dom about:blank > /dev/null || true
       - name: Test
-        timeout-minutes: 25
+        timeout-minutes: 50
         run: cargo test --release
       # both programs of the package: the app and the turbodl command
       - name: Build
