@@ -143,7 +143,9 @@ pub fn read_secret(
 ) -> Result<String, SecretError> {
     let mut buf = [0u8; 1024];
     let mut chunks = Utf8Chunks::default();
-    if !input.is_terminal() {
+    // a terminal that can't go raw (one that isn't a console) is read as a pipe, as Node reads one without
+    // `setRawMode`
+    if !input.is_terminal() || input.set_raw(true).is_err() {
         let mut text = String::new();
         loop {
             let n = input.read(&mut buf)?;
@@ -156,30 +158,28 @@ pub fn read_secret(
     }
     let _ = stderr.write_all(prompt.as_bytes());
     let _ = stderr.flush();
-    let typed = match input.set_raw(true) {
-        Ok(()) => {
-            let raw = Raw(input);
-            let mut text = String::new();
-            loop {
-                let n = match raw.0.read(&mut buf) {
-                    Ok(n) => n,
-                    Err(err) => break Err(SecretError::from(err)),
-                };
-                if n == 0 {
-                    // the terminal is gone: what was typed is the line
-                    break Ok(text);
-                }
-                let step = edit_secret(&text, &chunks.push(&buf[..n]));
-                text = step.text;
-                if step.abort {
-                    break Err(SecretError::Interrupted);
-                }
-                if step.done {
-                    break Ok(text);
-                }
+    let typed = {
+        // given back however the read ends
+        let raw = Raw(input);
+        let mut text = String::new();
+        loop {
+            let n = match raw.0.read(&mut buf) {
+                Ok(n) => n,
+                Err(err) => break Err(SecretError::from(err)),
+            };
+            if n == 0 {
+                // the terminal is gone: what was typed is the line
+                break Ok(text);
+            }
+            let step = edit_secret(&text, &chunks.push(&buf[..n]));
+            text = step.text;
+            if step.abort {
+                break Err(SecretError::Interrupted);
+            }
+            if step.done {
+                break Ok(text);
             }
         }
-        Err(err) => Err(SecretError::from(err)),
     };
     let _ = stderr.write_all(b"\n");
     let _ = stderr.flush();
@@ -207,6 +207,17 @@ impl Default for SystemInput {
 }
 
 impl SecretInput for SystemInput {
+    /// A console (Windows: one whose mode can be read; std's `IsTerminal` also says yes to an MSYS pty, which can't
+    /// go raw and is read as a pipe, as Node does).
+    #[cfg(windows)]
+    fn is_terminal(&self) -> bool {
+        use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE};
+        let mut mode = 0;
+        // SAFETY: this process's own input handle, and a mode the call fills in
+        unsafe { GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mut mode) != 0 }
+    }
+
+    #[cfg(not(windows))]
     fn is_terminal(&self) -> bool {
         std::io::IsTerminal::is_terminal(&io::stdin())
     }

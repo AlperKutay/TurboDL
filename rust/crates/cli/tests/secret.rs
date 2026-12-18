@@ -65,6 +65,8 @@ struct FakeInput {
     raw: Vec<bool>,
     /// The read fails with this once the chunks ran out.
     fails: Option<io::ErrorKind>,
+    /// Raw mode can't be set (a terminal that isn't a console, such as an MSYS pty).
+    no_raw: bool,
 }
 
 impl FakeInput {
@@ -74,6 +76,7 @@ impl FakeInput {
             chunks: chunks.iter().map(|c| c.to_vec()).collect(),
             raw: Vec::new(),
             fails: None,
+            no_raw: false,
         }
     }
 }
@@ -84,6 +87,9 @@ impl SecretInput for FakeInput {
     }
 
     fn set_raw(&mut self, raw: bool) -> io::Result<()> {
+        if self.no_raw {
+            return Err(io::Error::other("not a console"));
+        }
         self.raw.push(raw);
         Ok(())
     }
@@ -160,4 +166,14 @@ fn a_read_that_fails_gives_the_terminal_back_and_says_why() {
     assert!(matches!(got, Err(SecretError::Failed(_))), "{got:?}");
     assert_eq!(input.raw, [true, false]);
     assert_eq!(stderr, "Bot token: \n");
+}
+
+#[test]
+fn a_terminal_that_cant_hide_what_is_typed_is_read_as_a_pipe() {
+    // as Node reads one without `setRawMode`: to its end, no prompt
+    let mut input = FakeInput::new(true, &[b"123:", b"abc\n"]);
+    input.no_raw = true;
+    let (got, stderr) = read(&mut input);
+    assert_eq!(got, Ok("123:abc".to_string()));
+    assert_eq!(stderr, "");
 }
