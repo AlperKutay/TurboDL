@@ -1,10 +1,11 @@
 //! Settings' Telegram section (`TelegramSection.tsx`): the bot on or off, its token, the chat it answers and its
 //! state. It saves through its own calls (never the dialog's Save, whose patch has no `telegram` field), one at a
-//! time. It keeps no token: the field is emptied as the call that takes its text goes, and neither the field nor a
-//! call shows the token in its `Debug` text or to screen readers.
+//! time; the first click of a frame wins. It keeps no token: the field is emptied (its undo history too) as the call
+//! that takes its text goes, or at Cancel, and neither the field nor a call shows the token in its `Debug` text or to
+//! screen readers.
 //!
-//! Beyond the TSX: [`PREVIEW_NOTE`] (D-T4), and the chat field also refuses ids past 2^53 - 1 itself, in the
-//! service's words.
+//! Beyond the TSX: [`PREVIEW_NOTE`] (D-T4, shown until the switch from the Electron app: [`preview_note`]), and the
+//! chat field also refuses ids past 2^53 - 1 itself, in the service's words.
 
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,6 +16,7 @@ use turbodl_core::telegram::types::{CHAT_ID_PROBLEM, TelegramState, TelegramStat
 
 use super::modals::{self, ButtonKind, button, check, error_text, field_label, input};
 use super::theme::palette_of;
+use crate::cli_install::INSTALL_CLI_COMMAND;
 
 pub const HEADING: &str = "Telegram";
 pub const ENABLE: &str = "Enable the Telegram bot";
@@ -24,6 +26,12 @@ pub const NOTE: &str =
 pub const PREVIEW_NOTE: &str = "Preview: use a separate test bot until the switch from the Electron app. Two \
                                 apps on one bot token get in each other's way: Telegram lets only one of them \
                                 read its messages, and the chat may be answered twice.";
+/// [`PREVIEW_NOTE`] until the switch from the Electron app: the same switch that lets the command line be installed
+/// ([`INSTALL_CLI_COMMAND`]), so the cutover takes the note away.
+pub fn preview_note() -> Option<&'static str> {
+    (!INSTALL_CLI_COMMAND).then_some(PREVIEW_NOTE)
+}
+
 pub const TOKEN_LABEL: &str = "Bot token";
 pub const CHAT_LABEL: &str = "Chat";
 pub const SAVE_TOKEN: &str = "Save token";
@@ -269,6 +277,14 @@ fn now_ms() -> i64 {
         })
 }
 
+/// Clears a text field's undo history (egui keeps every text a field held, a password's too, in memory).
+fn forget_typing(ctx: &egui::Context, id: egui::Id) {
+    if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) {
+        state.clear_undoer();
+        state.store(ctx, id);
+    }
+}
+
 /// A `.field-row`: the input takes what the buttons (drawn right to left) leave.
 fn field_row(
     ui: &mut egui::Ui,
@@ -307,11 +323,13 @@ pub fn section(
     let mut enabled = status.enabled;
     ui.add_enabled_ui(!busy, |ui| check(ui, &mut enabled, ENABLE));
     if enabled != status.enabled {
-        call = form.set_enabled(enabled);
+        call = call.take().or_else(|| form.set_enabled(enabled));
     }
     // `.field-note`: under its box
     modals::muted(ui, NOTE);
-    modals::muted(ui, PREVIEW_NOTE);
+    if let Some(note) = preview_note() {
+        modals::muted(ui, note);
+    }
 
     let width = ui.available_width();
     ui.add_space(4.0);
@@ -326,7 +344,7 @@ pub fn section(
                 field_label(ui, TOKEN_LABEL);
                 let replacing = form.is_replacing();
                 let can_save = !busy && !js_trim(&form.token).is_empty();
-                let (mut save, mut cancel) = (false, false);
+                let (mut save, mut cancel, mut field) = (false, false, None);
                 field_row(
                     ui,
                     |ui| {
@@ -336,14 +354,20 @@ pub fn section(
                         save = button(ui, SAVE_TOKEN, ButtonKind::Plain, can_save);
                     },
                     |ui, width| {
-                        modals::password_input(ui, &mut form.token, width, TOKEN_LABEL);
+                        field = Some(
+                            modals::password_input(ui, &mut form.token, width, TOKEN_LABEL).id,
+                        );
                     },
                 );
                 if save {
-                    call = form.save_token();
+                    call = call.take().or_else(|| form.save_token());
                 }
                 if cancel {
                     form.cancel_replace();
+                }
+                // what was typed must not come back with Ctrl+Z
+                if let Some(id) = field.filter(|_| form.token.is_empty() && (save || cancel)) {
+                    forget_typing(ui.ctx(), id);
                 }
             } else {
                 let (mut replace, mut remove) = (false, false);
@@ -355,7 +379,7 @@ pub fn section(
                     form.replace();
                 }
                 if remove {
-                    call = form.remove_token();
+                    call = call.take().or_else(|| form.remove_token());
                 }
             }
             ui.add_space(12.0);
@@ -367,7 +391,7 @@ pub fn section(
                         unpair = button(ui, UNPAIR, ButtonKind::Plain, !busy);
                     });
                     if unpair {
-                        call = form.unpair();
+                        call = call.take().or_else(|| form.unpair());
                     }
                 }
                 None => {
@@ -386,10 +410,10 @@ pub fn section(
                         },
                     );
                     if bind {
-                        call = form.bind();
+                        call = call.take().or_else(|| form.bind());
                     }
                     if pair {
-                        call = form.pair();
+                        call = call.take().or_else(|| form.pair());
                     }
                     let now = now_ms();
                     if let Some(line) = pairing_line(status, now) {

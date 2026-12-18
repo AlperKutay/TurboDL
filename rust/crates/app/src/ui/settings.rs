@@ -656,7 +656,7 @@ fn body(
         |ui, w| text_field(ui, "Extension connection port", &mut form.bridge_port, w),
     );
     if let Some(install) = install_box(ui, form) {
-        action = Some(install);
+        action = action.or(Some(install));
     }
 
     heading(ui, "Instagram");
@@ -674,12 +674,13 @@ fn body(
 
     heading(ui, telegram_section::HEADING);
     if let Some(call) = telegram_section::section(ui, &mut form.telegram, telegram) {
-        action = Some(SettingsAction::Telegram(call));
+        action = action.or(Some(SettingsAction::Telegram(call)));
     }
 
     heading(ui, "Command line");
+    // the first click of a frame wins (a Telegram call already on its way is kept)
     if let Some(cli) = cli_box(ui, form) {
-        action = Some(cli);
+        action = action.or(Some(cli));
     }
 
     heading(ui, "System");

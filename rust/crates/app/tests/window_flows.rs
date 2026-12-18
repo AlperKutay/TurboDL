@@ -1231,6 +1231,10 @@ fn the_telegram_section_saves_the_token_pairs_and_unpairs_through_its_own_calls(
     // the token: typed, hidden, saved; the field empties as it goes
     s.click(input_node(&out, "Bot token").rect.center());
     s.frame(vec![Event::Text(FAKE_TOKEN.into())]);
+    // a pause after typing (2 s of frames): the field's undo history takes the text in
+    for _ in 0..40 {
+        s.frame(vec![]);
+    }
     let out = s.frame(vec![]);
     assert!(
         every_text(&out).iter().all(|t| !t.contains(FAKE_TOKEN)),
@@ -1243,6 +1247,23 @@ fn the_telegram_section_saves_the_token_pairs_and_unpairs_through_its_own_calls(
     });
     assert!(!has(&out, "Save token"), "the field went");
     assert!(!bottom(&out, "Pair").disabled);
+    // Replace, then Ctrl+Z in the empty field: the saved token is not in its undo history
+    s.click(top(&out, "Replace").rect.center());
+    let out = s.frame(vec![]);
+    s.click(input_node(&out, "Bot token").rect.center());
+    let undo = |pressed| Event::Key {
+        key: Key::Z,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+    s.frame(vec![undo(true), undo(false)]);
+    let out = s.frame(vec![]);
+    assert!(top(&out, "Save token").disabled, "the token came back");
+    s.click(nodes(&out, "Cancel")[0].rect.center());
+    let out = s.frame(vec![]);
+    assert!(!has(&out, "Save token"));
 
     // Pair: the bot starts for the code and learns its name
     s.click(bottom(&out, "Pair").rect.center());

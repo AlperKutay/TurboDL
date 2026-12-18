@@ -111,7 +111,7 @@ impl UiState {
             CoreEvent::ProfileList(list) => self.profile_list = list.map(|l| *l),
             // a notification, which the notify module shows
             CoreEvent::ListNotice(_) => {}
-            // the Settings section's (it reads the core's status when it opens)
+            // the bot's status, which the Settings dialog's Telegram section shows
             CoreEvent::Telegram(status) => self.telegram = status,
             CoreEvent::PendingOpened(id) => {
                 if !self.pending.contains(&id) {
