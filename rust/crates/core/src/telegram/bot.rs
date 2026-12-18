@@ -13,9 +13,8 @@
 //! - The jobs it started are followed ([`super::bot_jobs`]): their listeners, called on the app's threads, only
 //!   forward each event to the bot's events task, which runs beside the loop until the bot stops. The app's list
 //!   hooks ([`TelegramBot::list_changed`], [`TelegramBot::list_notice`]) forward the same way.
-//! - Once per bot, after `getMe` showed the state file is this bot's, what the last run left open is taken up: the
-//!   jobs it followed (followed again while the app has them; after an app restart, their last words and a notice
-//!   that says whether to send them again) and the list message (re-attached, or closed).
+//! - Once per bot, after `getMe` showed the state file is this bot's, what the last run left open is taken up
+//!   (`bot_recovery.rs`); the list message the bot follows is kept in `bot_list.rs`.
 //! - Errors: a rejected token ends the loop (`tokenRejected`); a conflict retries every 30 s; a 429 waits
 //!   `retry_after`; anything else is `offline`, backing off from 5 s, doubling up to a minute.
 //! - [`TelegramBot::stop`] ends the poll and every wait at once, drops what the outbox still holds, waits for the
@@ -44,19 +43,15 @@ use tokio_util::sync::CancellationToken;
 use super::bot_api::{BotApi, BotCommand, CallError, TelegramError, TelegramErrorKind};
 use super::bot_jobs::JobFollower;
 use super::bot_owner::BotOwner;
-use super::bot_owner::is_active;
 use super::gate::{OwnerUpdate, owner_update, pairing_start};
 use super::outbox::{Editing, Outbox, OutboxEnv, SendOpts, Sending};
 use super::panic_message;
-use super::state::{BotStateFile, EMPTY_STATE, ListMessage, OpenJob};
-use super::texts::{
-    HELP, LIST_CLOSED, MAX_TEXT, PAIRED, RESTARTED_LINK, RESTARTED_PROFILE, RESTARTED_UNSTARTED,
-    clip, job_restarted_text, list_keyboard, list_restarted_text, list_text,
-};
+use super::state::{BotStateFile, EMPTY_STATE, OpenJob};
+use super::texts::{HELP, PAIRED};
 use super::types::{Keyboard, TelegramPairing, TelegramState, Update};
 use crate::api::{ApiInfo, ParsedListRequest};
 use crate::instagram::options::ProfileSaveOptions;
-use crate::instagram::profile_list::{ListState, ListWait, ProfileListView};
+use crate::instagram::profile_list::{ListWait, ProfileListView};
 use crate::jobs::job_record::{JobListener, Unsubscribe};
 use crate::jobs::model::{Job, JobEvent, JobEventBody, JobRequest};
 use crate::store::JsonStore;
@@ -190,7 +185,7 @@ struct Status {
 type OpenedHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// What reaches the bot's events task from the app's threads.
-enum BotEvent {
+pub(super) enum BotEvent {
     Job(JobEvent),
     ListChanged(Option<ProfileListView>),
     ListNotice(String),
@@ -199,9 +194,9 @@ enum BotEvent {
 pub(super) struct Inner {
     api: Arc<BotApi>,
     pub(super) app: Arc<dyn BotApp>,
-    host: Arc<dyn BotHost>,
+    pub(super) host: Arc<dyn BotHost>,
     store: Arc<JsonStore<BotStateFile>>,
-    clock: Arc<dyn BotClock>,
+    pub(super) clock: Arc<dyn BotClock>,
     outbox: Outbox,
     /// Ends the poll and every wait on stop.
     cancel: CancellationToken,
@@ -214,28 +209,28 @@ pub(super) struct Inner {
     /// Set (under the state's lock) once `stop()` wrote the state for the last time: the bot writes it no more, as
     /// the next bot shares the file.
     store_closed: AtomicBool,
-    after_app_start: bool,
+    pub(super) after_app_start: bool,
     /// What the last run left open has been taken up (once per bot).
-    resumed: AtomicBool,
+    pub(super) resumed: AtomicBool,
     /// The followed list as the bot last heard of it (what its message shows): a finished list that changes is a new
     /// list in its place.
-    list_last: Mutex<Option<ProfileListView>>,
+    pub(super) list_last: Mutex<Option<ProfileListView>>,
     /// Held while the list message is re-attached, replaced or follows a change, so these never interleave (a change
     /// can't flip `active` before recovery reads it, or edit a message that was just retired).
-    list_section: Mutex<()>,
+    pub(super) list_section: Mutex<()>,
     /// Called as a job's entry goes into the state (a test's seam).
     opened_hook: Mutex<Option<OpenedHook>>,
     state: Mutex<BotStateFile>,
     status: Mutex<Status>,
     pub(super) jobs: JobFollower,
-    events: mpsc::UnboundedSender<BotEvent>,
+    pub(super) events: mpsc::UnboundedSender<BotEvent>,
     /// Taken by the events task when the bot starts.
     events_rx: Mutex<Option<mpsc::UnboundedReceiver<BotEvent>>>,
 }
 
 /// One bot on one token.
 pub struct TelegramBot {
-    inner: Arc<Inner>,
+    pub(super) inner: Arc<Inner>,
     owner: Mutex<Option<Box<dyn OwnerHandler>>>,
 }
 
@@ -265,7 +260,7 @@ impl OutboxEnv for Pause {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -376,29 +371,6 @@ impl TelegramBot {
     #[doc(hidden)]
     pub fn on_job_opened(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
         *lock(&self.inner.opened_hook) = Some(Arc::new(hook));
-    }
-
-    /// The profile list changed (the app's list hook; any thread): the list message the bot follows shows it, and
-    /// the state file keeps whether it goes on by itself, for the notice after a restart. A closed list's message
-    /// says so and is forgotten. Ignored once the bot stopped (the app's quit stops the list after the bot) and
-    /// before it has recovered (the state may be another bot's; recovery catches up).
-    pub fn list_changed(&self, list: Option<ProfileListView>) {
-        let inner = &self.inner;
-        if inner.is_stopped() || !inner.resumed.load(Ordering::SeqCst) {
-            return;
-        }
-        let _ = inner.events.send(BotEvent::ListChanged(list));
-    }
-
-    /// Something to tell the chat about the list (it finished, or stopped by itself; the app's notify hook, any
-    /// thread): a new message, so the phone notifies.
-    pub fn list_notice(&self, text: &str) {
-        let inner = &self.inner;
-        if inner.is_stopped() {
-            return;
-        }
-        // the bound chat is read on the bot's side, not on the app's thread
-        let _ = inner.events.send(BotEvent::ListNotice(text.to_string()));
     }
 }
 
@@ -571,117 +543,7 @@ impl Inner {
             .is_some_and(f)
     }
 
-    /// The list message the bot follows from now on.
-    pub(super) fn list_opened(&self, chat_id: i64, message_id: i64, active: bool) {
-        let _list = lock(&self.list_section);
-        let old = self.state().list;
-        // the message followed until now would keep buttons that act on whatever list is there from now on
-        if let Some(old) = old
-            && (old.chat_id != chat_id || old.message_id != message_id)
-        {
-            self.retire_list(&old);
-        }
-        *lock(&self.list_last) = self.app.list();
-        self.state().list = Some(ListMessage {
-            chat_id,
-            message_id,
-            active,
-        });
-        self.save_state();
-    }
-
-    fn on_list_changed(&self, list: Option<ProfileListView>) {
-        let _list = lock(&self.list_section);
-        if self.is_stopped() {
-            return;
-        }
-        let Some(followed) = self.state().list else {
-            return;
-        };
-        let Some(list) = list else {
-            self.list_closed(&followed);
-            return;
-        };
-        let last_finished = lock(&self.list_last)
-            .as_ref()
-            .is_some_and(|last| last.state == ListState::Finished);
-        if last_finished && list.state != ListState::Finished {
-            // a new list took the finished one's place: the message keeps the finished list's last words, without
-            // the Close button, which would now close the new list
-            self.retire_list(&followed);
-            self.forget_list();
-            return;
-        }
-        let active = is_active(Some(&list));
-        let changed = {
-            let mut state = self.state();
-            match state.list.as_mut() {
-                Some(l) if l.active != active => {
-                    l.active = active;
-                    true
-                }
-                _ => false,
-            }
-        };
-        if changed {
-            // on disk at once: a crash before the debounced save would lose the restart notice, or send a false one
-            self.save_state();
-            self.persist_now();
-        }
-        drop(self.edit(
-            followed.chat_id,
-            followed.message_id,
-            list_text(&list, self.clock.now()),
-            Some(list_keyboard(&list)),
-            false,
-        ));
-        *lock(&self.list_last) = Some(list);
-    }
-
-    fn on_list_notice(&self, text: &str) {
-        if self.is_stopped() {
-            return;
-        }
-        let Some(chat_id) = self.host.chat_id().and_then(|c| i64::try_from(c).ok()) else {
-            return;
-        };
-        drop(self.send(chat_id, clip(text, MAX_TEXT), SendOpts::default()));
-    }
-
-    /// The bot no longer follows a list message.
-    fn forget_list(&self) {
-        self.state().list = None;
-        *lock(&self.list_last) = None;
-        self.save_state();
-    }
-
-    /// A list message the bot stops following keeps its last words, without buttons that would act on another list.
-    fn retire_list(&self, followed: &ListMessage) {
-        let list = lock(&self.list_last).clone().or_else(|| self.app.list());
-        if let Some(list) = list {
-            drop(self.edit(
-                followed.chat_id,
-                followed.message_id,
-                list_text(&list, self.clock.now()),
-                None,
-                true,
-            ));
-        }
-    }
-
-    /// The list is gone: its message says so, without buttons that could only fail, and is forgotten.
-    fn list_closed(&self, followed: &ListMessage) {
-        self.forget_list();
-        drop(self.edit(
-            followed.chat_id,
-            followed.message_id,
-            LIST_CLOSED,
-            None,
-            true,
-        ));
-    }
-
-    fn state(&self) -> MutexGuard<'_, BotStateFile> {
+    pub(super) fn state(&self) -> MutexGuard<'_, BotStateFile> {
         lock(&self.state)
     }
 
@@ -701,7 +563,7 @@ impl Inner {
     }
 
     /// Saves the state after the store's debounce.
-    fn save_state(&self) {
+    pub(super) fn save_state(&self) {
         // under the state's lock: saves reach the store in the order the state changed, whichever task makes them
         let state = self.state();
         if self.store_closed.load(Ordering::SeqCst) {
@@ -711,7 +573,7 @@ impl Inner {
     }
 
     /// Writes the state to disk now (ignored updates keep the debounced save).
-    fn persist_now(&self) {
+    pub(super) fn persist_now(&self) {
         if self.store_closed.load(Ordering::SeqCst) {
             return;
         }
@@ -856,123 +718,6 @@ impl Inner {
             }
         }
         Ok(true)
-    }
-
-    /// Once per bot, after the state is known to be this bot's: the jobs and the list message the last run left
-    /// open. A job the app still has is followed again; one it lost to a restart gets its last words and a notice;
-    /// anything for a chat that is no longer bound is dropped. The state is on disk at once afterwards, so a crash
-    /// right after doesn't repeat the notices.
-    fn resume(self: &Arc<Self>) {
-        // a list change that comes meanwhile waits until the list message is re-attached
-        let _list = lock(&self.list_section);
-        if self.resumed.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let chat_id = self.host.chat_id().and_then(|c| i64::try_from(c).ok());
-        // the jobs followed again come back through `job_opened`
-        let open = std::mem::take(&mut self.state().jobs);
-        for entry in open {
-            if Some(entry.chat_id) != chat_id {
-                continue;
-            }
-            if entry.ended {
-                // its last words were on their way when the bot stopped: never "unfinished", never a second
-                // summary; but the final edit may not have gone out, so the message loses its Stop button
-                drop(self.edit(
-                    entry.chat_id,
-                    entry.message_id,
-                    job_restarted_text(&entry.label),
-                    None,
-                    true,
-                ));
-                continue;
-            }
-            match self.app.job(&entry.job_id) {
-                Some(job) => self.jobs.follow(
-                    self,
-                    entry.chat_id,
-                    job,
-                    entry.label,
-                    Some(entry.message_id),
-                    entry.started,
-                ),
-                // within one app run a job the app has let go of ended long ago: nothing to say
-                None if self.after_app_start => self.restarted(&entry),
-                None => {}
-            }
-        }
-        self.resume_list(chat_id);
-        self.save_state();
-        self.persist_now();
-    }
-
-    /// A job the restart ended (a backup, or a link that hadn't got under way) or took out of the bot's hands (a
-    /// download that goes on in the app).
-    fn restarted(&self, entry: &OpenJob) {
-        drop(self.edit(
-            entry.chat_id,
-            entry.message_id,
-            job_restarted_text(&entry.label),
-            None,
-            true,
-        ));
-        // a download that started must not be sent again: it would make a second, numbered copy next to the
-        // resumed one. One still queued or resolving left nothing in the app to resume.
-        let notice = if entry.kind == "instagramProfile" {
-            RESTARTED_PROFILE
-        } else if entry.started {
-            RESTARTED_LINK
-        } else {
-            RESTARTED_UNSTARTED
-        };
-        drop(self.send(
-            entry.chat_id,
-            notice,
-            SendOpts {
-                keyboard: None,
-                reply_to: Some(entry.message_id),
-            },
-        ));
-    }
-
-    /// Re-attaches the list message to the app's list; one that went on by itself before the restart gets a notice.
-    /// A list the app no longer has is closed: its message says so, so no dead buttons are left.
-    fn resume_list(&self, chat_id: Option<i64>) {
-        let Some(followed) = self.state().list else {
-            return;
-        };
-        if Some(followed.chat_id) != chat_id {
-            self.state().list = None;
-            return;
-        }
-        let Some(list) = self.app.list() else {
-            self.list_closed(&followed);
-            return;
-        };
-        let was_active = followed.active;
-        if let Some(l) = self.state().list.as_mut() {
-            l.active = is_active(Some(&list));
-        }
-        *lock(&self.list_last) = Some(list.clone());
-        let keyboard = list_keyboard(&list);
-        drop(self.edit(
-            followed.chat_id,
-            followed.message_id,
-            list_text(&list, self.clock.now()),
-            Some(keyboard.clone()),
-            false,
-        ));
-        // the app stops a running list when it starts; it goes on only when the owner says so
-        if self.after_app_start && was_active && list.state == ListState::Stopped {
-            drop(self.send(
-                followed.chat_id,
-                list_restarted_text(&list),
-                SendOpts {
-                    keyboard: Some(keyboard),
-                    reply_to: Some(followed.message_id),
-                },
-            ));
-        }
     }
 
     /// Reports the error and waits as long as it needs; false when the loop must end.

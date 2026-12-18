@@ -7,7 +7,9 @@
 pub mod bot;
 pub mod bot_api;
 mod bot_jobs;
+mod bot_list;
 pub mod bot_owner;
+mod bot_recovery;
 pub mod gate;
 pub mod intent;
 pub mod outbox;
