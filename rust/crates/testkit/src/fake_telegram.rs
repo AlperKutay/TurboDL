@@ -46,6 +46,8 @@ const HOLD_MAX: Duration = Duration::from_secs(1);
 pub struct FakeCall {
     pub method: String,
     pub body: Value,
+    /// The token the call came with (one of the accepted ones).
+    pub token: String,
 }
 
 /// A message the bot sent, as it reads now (after its edits).
@@ -439,6 +441,7 @@ async fn handle(State(shared): State<Arc<Shared>>, req: Request) -> Response {
         data.calls.push(FakeCall {
             method: name.to_string(),
             body: body.clone(),
+            token: token.to_string(),
         });
         data.failures.get_mut(name).and_then(VecDeque::pop_front)
     };
