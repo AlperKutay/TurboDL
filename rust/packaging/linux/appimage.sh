@@ -16,7 +16,7 @@ mkdir -p "$appdir/usr/bin" "$appdir/usr/share/applications" "$appdir/usr/share/i
 cp rust/target/release/turbodl-app rust/target/release/turbodl build/ffmpeg-linux/ffmpeg "$appdir/usr/bin/"
 chmod +x "$appdir/usr/bin/"*
 cp -R apps/extension/dist "$appdir/usr/bin/extension"
-cp "$here/LICENSE.ffmpeg.txt" "$appdir/usr/bin/"
+cp "$here/LICENSE.ffmpeg.txt" build/ffmpeg-linux/ffmpeg.LICENSE "$appdir/usr/bin/"
 cp rust/crates/app/assets/fonts/OFL.txt "$appdir/usr/bin/LICENSE.NotoSansSymbols2.txt"
 
 # the AppImage's own desktop entry starts the program inside it

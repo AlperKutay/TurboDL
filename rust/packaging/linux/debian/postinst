@@ -4,7 +4,7 @@
 # last and puts it back (as the Electron package's after-install did).
 set -e
 
-if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] || [ "$1" = "abort-remove" ]; then
+if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] || [ "$1" = "abort-remove" ] || [ "$1" = "abort-deconfigure" ]; then
   update-alternatives --install /usr/bin/turbodl-app turbodl-app /opt/TurboDL/turbodl-app 100
   if command -v update-desktop-database > /dev/null 2>&1; then
     update-desktop-database -q /usr/share/applications || true

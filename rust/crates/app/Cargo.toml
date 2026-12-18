@@ -93,12 +93,15 @@ extended-description = "Segmented downloads, video downloads (HLS, DASH, pages t
 section = "net"
 priority = "optional"
 depends = "libc6 (>= 2.35), libgcc-s1, ca-certificates, libgl1 | libegl1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libxcursor1, libxrandr2, libxi6, xdg-utils"
-recommends = "zenity, google-chrome-stable | microsoft-edge-stable | chromium"
+recommends = "zenity"
+# Instagram reads its pages in Chrome or Edge (Chromium works too); not pulled in by default
+suggests = "google-chrome-stable | microsoft-edge-stable | chromium"
 maintainer-scripts = "../../packaging/linux/debian/"
 assets = [
     ["target/release/turbodl-app", "opt/TurboDL/", "755"],
     ["target/release/turbodl", "opt/TurboDL/", "755"],
     ["../../../build/ffmpeg-linux/ffmpeg", "opt/TurboDL/", "755"],
+    ["../../../build/ffmpeg-linux/ffmpeg.LICENSE", "opt/TurboDL/", "644"],
     ["../../packaging/linux/LICENSE.ffmpeg.txt", "opt/TurboDL/", "644"],
     ["assets/fonts/OFL.txt", "opt/TurboDL/LICENSE.NotoSansSymbols2.txt", "644"],
     ["../../../apps/extension/dist/**/*", "opt/TurboDL/extension/", "644"],
