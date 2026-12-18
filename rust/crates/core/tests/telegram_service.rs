@@ -792,10 +792,17 @@ async fn a_token_change_that_fails_is_a_failure_not_a_refusal() {
         ))
     );
     assert!(
+        rig.host.logs().contains(
+            &"lifecycle change failed: the settings broke at <token> <token>".to_string()
+        ),
+        "{:?}",
+        rig.host.logs()
+    );
+    assert!(
         rig.host
             .logs()
             .iter()
-            .any(|line| line.starts_with("lifecycle change failed: the settings broke")),
+            .all(|line| !line.contains(TOKEN_A) && !line.contains(TOKEN_B)),
         "{:?}",
         rig.host.logs()
     );

@@ -292,18 +292,11 @@ impl TelegramService {
         // running bot's, before or after
         let mut tokens: Vec<String> = value.iter().cloned().collect();
         tokens.extend(self.shared.tokens_in_use());
-        match self
-            .shared
-            .serial(|s| async move { s.set_token(value).await })
+        self.shared
+            .serial_scrubbed(tokens, |s| async move { s.set_token(value).await })
             .await
-        {
-            Ok(saved) => saved.map_err(TokenChangeError::Refused),
-            Err(why) => {
-                tokens.extend(self.shared.tokens_in_use());
-                let why = tokens.iter().fold(why, |why, token| scrub(&why, token));
-                Err(TokenChangeError::Failed(why))
-            }
-        }
+            .map_err(TokenChangeError::Failed)
+            .and_then(|saved| saved.map_err(TokenChangeError::Refused))
     }
 
     /// Binds the chat (None: unbinds it); a chat bound by hand ends the pairing.
@@ -469,6 +462,21 @@ impl Shared {
         Fut: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
+        self.serial_scrubbed(Vec::new(), work).await
+    }
+
+    /// [`Shared::serial`], with a panic's text (logged and returned) scrubbed of `tokens` too, besides the saved and
+    /// the running bot's then: a token change names the old and the new token, which the state may no longer hold.
+    async fn serial_scrubbed<T, F, Fut>(
+        self: &Arc<Self>,
+        mut tokens: Vec<String>,
+        work: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(Arc<Shared>) -> Fut,
+        Fut: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
         let turn = self.serial.clone().lock_owned().await;
         let work = work(self.clone());
         let task = self.handle.spawn(async move {
@@ -483,6 +491,8 @@ impl Shared {
                 } else {
                     err.to_string()
                 };
+                tokens.extend(self.tokens_in_use());
+                let why = tokens.iter().fold(why, |why, token| scrub(&why, token));
                 self.log(&format!("lifecycle change failed: {why}"));
                 Err(why)
             }
