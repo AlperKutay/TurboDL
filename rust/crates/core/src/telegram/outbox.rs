@@ -6,8 +6,9 @@
 //!   caller may drop the future (TS `void this.edit(…)`). The future gives the sent message's id, or None for a send
 //!   that was dropped or failed.
 //! - An edit of a message whose edit still waits folds into it: the latest text and keyboard win, `final` sticks.
-//! - A worker task drains the queue and ends when it is empty; the next call starts another (in the tokio runtime of
-//!   the caller, which must be inside one).
+//! - A worker task drains the queue and ends when it is empty; the next call starts another, in the tokio runtime the
+//!   outbox was made in (or the caller's), so a call may come from any thread. An API call or a clock that panics
+//!   ends only the call in hand, as an error does (`outbox error: …`); the queue goes on.
 //! - Retries: a 429 waits `retry_after` (5 s when Telegram doesn't say) and goes again, with no cap; a network or
 //!   server error goes again after 2, 4 and 8 s and is then given up, except a send hit by a network error that may
 //!   have reached Telegram, which is never repeated (it could post twice). Other errors are logged and dropped.
@@ -18,12 +19,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use indexmap::{IndexMap, IndexSet};
+use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use super::bot_api::{BotApi, TelegramError, TelegramErrorKind};
 use super::types::Keyboard;
+use crate::jobs::registry::panic_text;
 
 /// Minimum time between two calls to Telegram, in ms.
 pub const GAP_MS: i64 = 1000;
@@ -221,6 +225,8 @@ struct State {
 struct Shared {
     api: Arc<dyn OutboxApi>,
     env: Arc<dyn OutboxEnv>,
+    /// Where the worker runs: the runtime the outbox was made in, if any.
+    runtime: Option<Handle>,
     state: Mutex<State>,
 }
 
@@ -229,11 +235,13 @@ pub struct Outbox {
 }
 
 impl Outbox {
+    /// Its worker runs in the tokio runtime this is called in (else in the runtime of the first call that has one).
     pub fn new(api: Arc<dyn OutboxApi>, env: Arc<dyn OutboxEnv>) -> Self {
         Self {
             shared: Arc::new(Shared {
                 api,
                 env,
+                runtime: Handle::try_current().ok(),
                 state: Mutex::new(State {
                     queue: Vec::new(),
                     current: None,
@@ -369,7 +377,8 @@ impl Shared {
         let _ = catch_unwind(AssertUnwindSafe(|| self.env.log(text)));
     }
 
-    /// A new call: ends the worker's idle wait, or starts a worker.
+    /// A new call: ends the worker's idle wait, or starts a worker. With no runtime at hand the call waits in the queue
+    /// for the next one that has.
     fn kick(self: &Arc<Self>, st: &mut State) {
         if let Some(wake) = st.wake.take() {
             let _ = wake.send(());
@@ -377,18 +386,27 @@ impl Shared {
         if st.running {
             return;
         }
+        let Some(runtime) = self.runtime.clone().or_else(|| Handle::try_current().ok()) else {
+            return;
+        };
         st.running = true;
         // a task of its own: calls made before the caller yields still coalesce
-        tokio::spawn(Arc::clone(self).run());
+        runtime.spawn(Arc::clone(self).run());
     }
 
     async fn run(self: Arc<Self>) {
+        // however the worker ends (its runtime going away), the next call starts another and the call in hand ends
+        let mut worker = Worker {
+            shared: Arc::clone(&self),
+            done: false,
+        };
         loop {
             self.drain().await;
             // an error ends a drain early: go on with what is left
             let mut st = self.lock();
             if st.closed || st.queue.is_empty() {
                 st.running = false;
+                worker.done = true;
                 return;
             }
         }
@@ -396,7 +414,12 @@ impl Shared {
 
     async fn drain(&self) {
         let mut in_hand = false;
-        if let Err(err) = self.drain_queue(&mut in_hand).await {
+        let drained = AssertUnwindSafe(self.drain_queue(&mut in_hand))
+            .catch_unwind()
+            .await
+            // an API call or the clock panicked: as an error, it ends the call in hand
+            .unwrap_or_else(|panic| Err(panic_text(&*panic)));
+        if let Err(err) = drained {
             // a wait failed: the call in hand ends (a send with None) and the later calls go on
             let victim = {
                 let mut st = self.lock();
@@ -619,6 +642,29 @@ impl Shared {
                     return Ok(Outcome::Dropped);
                 }
             }
+        }
+    }
+}
+
+/// The worker task while it runs: if it is dropped before it is done (its runtime shut down), the outbox no longer
+/// counts it as running and the call in hand ends with None.
+struct Worker {
+    shared: Arc<Shared>,
+    done: bool,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let current = {
+            let mut st = self.shared.lock();
+            st.running = false;
+            st.current.take()
+        };
+        if let Some(current) = current {
+            current.finish(None);
         }
     }
 }

@@ -408,6 +408,25 @@ async fn not_found_stops_edits_to_that_message() {
 
 #[tokio::test]
 async fn outbox_survives_429_during_a_burst() {
+    burst_with_429s(true).await;
+}
+
+#[tokio::test]
+async fn the_edits_of_a_burst_coalesce() {
+    let calls = burst_with_429s(false).await;
+    // 40 edits asked for in one go: one call per message, with the last words
+    let edits = calls.iter().filter(|c| c.method == "edit").count();
+    assert_eq!(edits, 10, "{edits} edit calls");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outbox_survives_429_during_a_burst_on_several_threads() {
+    burst_with_429s(true).await;
+}
+
+/// TS review focus: ten messages, three rounds of edits (the worker runs between them when `tick`), then a final edit
+/// and a summary each, with every third call answered 429. The calls made.
+async fn burst_with_429s(tick_between_rounds: bool) -> Vec<Call> {
     let rig = Rig::new();
     rig.rate_limit_every.store(3, Ordering::SeqCst);
     let outbox = rig.outbox();
@@ -422,7 +441,9 @@ async fn outbox_survives_429_during_a_burst() {
         for &id in &ids {
             edits.push(outbox.edit(1, id, format!("round {round} {id}"), None, false));
         }
-        tick().await;
+        if tick_between_rounds {
+            tick().await;
+        }
     }
     let mut summaries = Vec::new();
     for &id in &ids {
@@ -473,6 +494,7 @@ async fn outbox_survives_429_during_a_burst() {
     assert_spaced(&calls);
     assert!(rig.attempts.load(Ordering::SeqCst) > calls.len());
     assert!(rig.logs().is_empty(), "{:?}", rig.logs());
+    calls
 }
 
 #[tokio::test]
@@ -826,11 +848,20 @@ async fn remembers_at_most_500_messages() {
     let rig = Rig::new();
     let outbox = rig.outbox();
     let ids = join_all((0..600).map(|i| outbox.send(1, format!("m{i}"), plain()))).await;
-    outbox.edit(1, ids[599].unwrap(), "x", None, true).await;
+    // 600 messages edited: each edit is stored with its time
+    join_all(
+        ids.iter()
+            .map(|id| outbox.edit(1, id.unwrap(), "edited", None, true)),
+    )
+    .await;
+    // and 600 messages found gone
+    rig.fail_next((0..600).map(|_| fail(NotFound)));
+    join_all((0..600).map(|i| outbox.edit(1, 10_000 + i, "gone", None, true))).await;
+    assert_eq!(rig.failures_left(), 0);
     let remembered = outbox.remembered();
     assert_eq!(remembered.last_sent, 500);
-    assert!(remembered.last_edit_at <= 500);
-    assert!(remembered.gone <= 500);
+    assert_eq!(remembered.last_edit_at, 500);
+    assert_eq!(remembered.gone, 500);
 }
 
 #[tokio::test]
@@ -845,4 +876,76 @@ async fn the_least_recently_stored_message_is_forgotten_first() {
     let calls = rig.calls();
     assert_eq!(calls.len(), 502);
     assert_eq!(calls[501].message_id, Some(oldest));
+}
+
+#[tokio::test]
+async fn an_api_call_that_panics_ends_only_that_call() {
+    let rig = Rig::new();
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let outbox = Outbox::new(
+        Arc::new(FnApi {
+            send: Box::new({
+                let rig = rig.clone();
+                move |_, text| {
+                    if text == "boom" {
+                        panic!("the api broke");
+                    }
+                    Ok(rig.next_id.fetch_add(1, Ordering::SeqCst))
+                }
+            }),
+            edit: Box::new(|_, _, _| panic!("the edit broke")),
+        }),
+        Arc::new(FnEnv {
+            rig: rig.clone(),
+            wait: Box::new({
+                let rig = rig.clone();
+                move |ms| {
+                    rig.clock.fetch_add(ms as i64, Ordering::SeqCst);
+                    Box::pin(async { Ok(()) })
+                }
+            }),
+            log: Box::new({
+                let logs = logs.clone();
+                move |text| logs.lock().unwrap().push(text.to_string())
+            }),
+        }),
+    );
+    let boom = outbox.send(1, "boom", plain());
+    let after = outbox.send(1, "after", plain());
+    assert_eq!(settled(boom).await, None);
+    assert_eq!(settled(after).await, Some(100));
+    // an edit that panics ends too, and the queue goes on
+    settled(outbox.edit(1, 100, "x", None, true)).await;
+    assert_eq!(settled(outbox.send(1, "later", plain())).await, Some(101));
+    assert_eq!(
+        *logs.lock().unwrap(),
+        [
+            "outbox error: the api broke",
+            "outbox error: the edit broke"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_call_made_off_the_runtime_still_goes_out() {
+    let rig = Rig::new();
+    let outbox = Arc::new(rig.outbox());
+    // a thread of the app's own, outside any runtime, queues a message
+    let sent = std::thread::spawn({
+        let outbox = outbox.clone();
+        move || -> BoxFuture<'static, Option<i64>> {
+            Box::pin(outbox.send(1, "from a thread", plain()))
+        }
+    })
+    .join()
+    .expect("queueing never panics");
+    assert_eq!(settled(sent).await, Some(100));
+    assert_eq!(rig.texts(), ["from a thread"]);
+}
+
+/// The call's end, which must come within a few seconds (a wedged outbox would never give it).
+async fn settled<T>(call: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(5), call)
+        .await
+        .expect("the call never settled")
 }
