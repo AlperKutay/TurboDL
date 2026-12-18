@@ -36,16 +36,15 @@ fn electrons_data_is_a_chromium_file_at_the_top_without_the_marker() {
     assert!(!electron_data(dir.path()));
 }
 
-/// Chromium rewrites `Local State` on every run: one newer than the marker is an Electron app run since (a way back
-/// to 0.13.0 and up again), and the folder is taken over again.
+/// The marker keeps the time `Local State` had when the folder was taken over: a `Local State` changed since is an
+/// Electron app run on the folder since (a way back to 0.13.0 and up again), and the folder is taken over again. Only
+/// a change counts, not "later than": a clock behind never makes every start a takeover.
 #[test]
 fn an_electron_run_since_the_marker_is_taken_over_again() {
     let dir = tempfile::tempdir().unwrap();
     put(dir.path(), "Local State", b"{}");
-    let at: i64 = 1_797_400_000_000;
-    write_marker(dir.path(), "0.14.0", at).unwrap();
-    let touch = |ms: i64| {
-        let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms as u64);
+    let touch = |ms: u64| {
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms);
         fs::File::options()
             .write(true)
             .open(dir.path().join("Local State"))
@@ -53,11 +52,25 @@ fn an_electron_run_since_the_marker_is_taken_over_again() {
             .set_modified(time)
             .unwrap();
     };
-    touch(at - 60_000);
+    touch(1_797_300_000_000);
+    // taken over "before" Local State's time (a clock behind): still adopted
+    write_marker(dir.path(), "0.14.0", 1_700_000_000_000).unwrap();
+    let marker: Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join(MARKER_FILE)).unwrap()).unwrap();
+    assert_eq!(marker["localStateModified"], 1_797_300_000_000_i64);
     assert!(!electron_data(dir.path()));
-    touch(at + 60_000);
+    touch(1_797_300_060_000);
     assert!(electron_data(dir.path()));
-    // a marker without its time counts as adopted
+    touch(1_797_300_000_000);
+    assert!(!electron_data(dir.path()));
+    // a Local State that came since (only Preferences before)
+    fs::remove_file(dir.path().join("Local State")).unwrap();
+    put(dir.path(), "Preferences", b"{}");
+    write_marker(dir.path(), "0.14.0", 1_797_400_000_000).unwrap();
+    assert!(!electron_data(dir.path()));
+    put(dir.path(), "Local State", b"{}");
+    assert!(electron_data(dir.path()));
+    // a marker that says nothing of it counts as adopted
     put(dir.path(), MARKER_FILE, b"{}");
     assert!(!electron_data(dir.path()));
 }
@@ -144,19 +157,40 @@ fn a_backup_cut_short_before_is_made_again_in_full() {
     assert!(!dir.path().join("electron-backup.tmp").exists());
 }
 
-/// Makes `file` unreadable while the returned guard lives; None when it can't be (Unix root).
+/// Keeps `file` unreadable while it lives; restores it when dropped (a failing test too).
 #[cfg(windows)]
-fn unreadable(file: &Path) -> Option<fs::File> {
+struct Unreadable(#[allow(dead_code)] fs::File);
+
+#[cfg(windows)]
+fn unreadable(file: &Path) -> Option<Unreadable> {
     use std::os::windows::fs::OpenOptionsExt;
     // shared with nobody: another open fails with a sharing violation
-    fs::File::options().read(true).share_mode(0).open(file).ok()
+    fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(file)
+        .ok()
+        .map(Unreadable)
 }
 
 #[cfg(unix)]
-fn unreadable(file: &Path) -> Option<()> {
+struct Unreadable(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+    }
+}
+
+/// None when the file can't be made unreadable (Unix root reads everything).
+#[cfg(unix)]
+fn unreadable(file: &Path) -> Option<Unreadable> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(file, fs::Permissions::from_mode(0o000)).unwrap();
-    fs::read(file).is_err().then_some(())
+    let guard = Unreadable(file.to_path_buf());
+    fs::read(file).is_err().then_some(guard)
 }
 
 #[test]
@@ -290,7 +324,7 @@ fn the_marker_says_where_the_folder_came_from() {
         serde_json::from_str(&fs::read_to_string(dir.path().join(MARKER_FILE)).unwrap()).unwrap();
     assert_eq!(
         marker,
-        json!({ "from": "electron", "version": "0.14.0", "at": 1_797_400_000_000_i64 })
+        json!({ "from": "electron", "version": "0.14.0", "at": 1_797_400_000_000_i64, "localStateModified": null })
     );
     let names: Vec<String> = fs::read_dir(dir.path())
         .unwrap()

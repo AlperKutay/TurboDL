@@ -23,7 +23,8 @@ use std::time::UNIX_EPOCH;
 
 use serde_json::json;
 
-/// Written once the folder was adopted: `{ "from": "electron", "version", "at" }` (epoch ms).
+/// Written once the folder was adopted: `{ "from": "electron", "version", "at", "localStateModified" }` (epoch
+/// ms; the last is `Local State`'s time then, see [`electron_data`]).
 pub const MARKER_FILE: &str = "rust-migrated.json";
 /// Where the Electron app's last stores are kept.
 pub const BACKUP_DIR: &str = "electron-backup";
@@ -53,8 +54,8 @@ pub const LAUNCHERS: [&str; 5] = [
 ];
 
 /// The folder holds an Electron TurboDL's data not adopted yet: Chromium's files and no [`MARKER_FILE`], or a
-/// `Local State` written after the marker's time (Chromium rewrites it on every run: the Electron app ran on the folder
-/// since, after a way back to it).
+/// `Local State` changed since the marker was written (the marker keeps its time: the Electron app ran on the folder
+/// since, after a way back to it). A marker that doesn't say counts as adopted.
 pub fn electron_data(dir: &Path) -> bool {
     if !CHROMIUM_FILES.iter().any(|name| dir.join(name).exists()) {
         return false;
@@ -63,16 +64,26 @@ pub fn electron_data(dir: &Path) -> bool {
     if !marker.exists() {
         return true;
     }
-    let at = fs::read_to_string(&marker)
+    let seen = fs::read_to_string(&marker)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|marker| marker.get("at").and_then(serde_json::Value::as_i64));
-    let written = fs::metadata(dir.join("Local State"))
+        .and_then(|marker| marker.get(LOCAL_STATE_KEY).cloned());
+    match seen {
+        Some(seen) => seen != json!(local_state_modified(dir)),
+        None => false,
+    }
+}
+
+/// The marker's record of `Local State`'s time (epoch ms; `null` when there was none).
+const LOCAL_STATE_KEY: &str = "localStateModified";
+
+/// When `Local State` was last written, epoch ms.
+fn local_state_modified(dir: &Path) -> Option<i64> {
+    fs::metadata(dir.join("Local State"))
         .and_then(|meta| meta.modified())
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .and_then(|since| i64::try_from(since.as_millis()).ok());
-    matches!((at, written), (Some(at), Some(written)) if written > at)
+        .and_then(|since| i64::try_from(since.as_millis()).ok())
 }
 
 /// Keeps Electron's stores ([`BACKED_UP`], those that are there) in [`BACKUP_DIR`], once: the folder is made in full
@@ -93,7 +104,7 @@ pub fn back_up(dir: &Path) -> io::Result<()> {
         .iter()
         .filter(|name| dir.join(name).is_file())
         .filter_map(|name| {
-            fs::copy(dir.join(name), temp.join(name))
+            copy_durably(&dir.join(name), &temp.join(name))
                 .err()
                 .map(|err| format!("{name}: {err}"))
         })
@@ -102,7 +113,29 @@ pub fn back_up(dir: &Path) -> io::Result<()> {
         let _ = fs::remove_dir_all(&temp);
         return Err(io::Error::other(failures.join("; ")));
     }
-    fs::rename(&temp, &backup)
+    sync_folder(&temp)?;
+    fs::rename(&temp, &backup)?;
+    sync_folder(dir)
+}
+
+/// Copies `from` and has the copy on the disk before returning: the backup is made once, and the Rust app rewrites
+/// the stores right after, so a power loss must not leave it empty.
+fn copy_durably(from: &Path, to: &Path) -> io::Result<()> {
+    fs::copy(from, to)?;
+    // opened to write: Windows flushes only a handle that may write
+    fs::OpenOptions::new().write(true).open(to)?.sync_all()
+}
+
+/// Unix: a folder's entries (a new file's name, a rename) on the disk. Windows has no such call for folders; NTFS
+/// journals them.
+#[cfg(unix)]
+fn sync_folder(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_folder(_dir: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Electron's safeStorage output: Chromium's version prefix, then the sealed bytes. The Rust app's files start with
@@ -166,9 +199,13 @@ pub fn remove_launchers(dir: &Path) -> io::Result<()> {
 
 /// Writes [`MARKER_FILE`]: adopted by the app of `version` at `at` (epoch ms).
 pub fn write_marker(dir: &Path, version: &str, at: i64) -> io::Result<()> {
-    let text =
-        serde_json::to_string_pretty(&json!({ "from": "electron", "version": version, "at": at }))
-            .map_err(io::Error::other)?;
+    let text = serde_json::to_string_pretty(&json!({
+        "from": "electron",
+        "version": version,
+        "at": at,
+        LOCAL_STATE_KEY: local_state_modified(dir),
+    }))
+    .map_err(io::Error::other)?;
     let file = dir.join(MARKER_FILE);
     let mut temp = file.as_os_str().to_owned();
     temp.push(".tmp");

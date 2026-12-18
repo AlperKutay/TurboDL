@@ -582,7 +582,7 @@ async fn a_step_that_failed_is_run_again_until_the_takeover_is_complete() {
 async fn a_backup_that_fails_stops_the_start_before_anything_is_written() {
     let p = Profile::new();
     let before = tree(&p.data());
-    let Some(held) = unreadable(&p.data().join("telegram-state.json")) else {
+    let Some(held) = Unreadable::make(&p.data().join("telegram-state.json")) else {
         return; // root reads everything: nothing to test here
     };
     let electron = Arc::new(FakeElectron::default());
@@ -592,7 +592,6 @@ async fn a_backup_that_fails_stops_the_start_before_anything_is_written() {
     assert!(matches!(err, StartError::Takeover(_)), "{err}");
     assert!(err.to_string().contains("telegram-state.json"), "{err}");
     drop(held);
-    restore(&p.data().join("telegram-state.json"));
     let mut after = tree(&p.data());
     assert!(after.remove("turbodl.lock").is_some());
     after.remove("crash.log");
@@ -604,28 +603,57 @@ async fn a_backup_that_fails_stops_the_start_before_anything_is_written() {
     assert!(p.data().join(MARKER_FILE).is_file());
 }
 
-/// Makes `file` unreadable while the returned guard lives; None when it can't be (Unix root).
+/// Keeps a file (Windows) or a file or folder (Unix) unreadable while it lives; readable again when dropped, a
+/// failing test's too.
 #[cfg(windows)]
-fn unreadable(file: &Path) -> Option<fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    // shared with nobody: another open fails with a sharing violation
-    fs::File::options().read(true).share_mode(0).open(file).ok()
-}
+struct Unreadable(#[allow(dead_code)] fs::File);
 
 #[cfg(windows)]
-fn restore(_file: &Path) {}
-
-#[cfg(unix)]
-fn unreadable(file: &Path) -> Option<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(file, fs::Permissions::from_mode(0o000)).unwrap();
-    fs::read(file).is_err().then_some(())
+impl Unreadable {
+    /// Shared with nobody: another open fails with a sharing violation.
+    fn make(file: &Path) -> Option<Unreadable> {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(file)
+            .ok()
+            .map(Unreadable)
+    }
 }
 
 #[cfg(unix)]
-fn restore(file: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+struct Unreadable {
+    path: PathBuf,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl Unreadable {
+    /// Mode 000; None when that doesn't keep anyone out (root).
+    fn make(path: &Path) -> Option<Unreadable> {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        let guard = Unreadable {
+            path: path.to_path_buf(),
+            mode,
+        };
+        let readable = if path.is_dir() {
+            fs::read_dir(path).is_ok()
+        } else {
+            fs::read(path).is_ok()
+        };
+        (!readable).then_some(guard)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+    }
 }
 
 // the real checks, on temp files and test keys only
@@ -870,9 +898,8 @@ mod unix {
     #[test]
     fn a_stale_lock_naming_a_live_process_holds_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
         symlink(
-            format!("{}-{}", host.trim(), std::process::id()),
+            format!("this-host-{}", std::process::id()),
             dir.path().join("SingletonLock"),
         )
         .unwrap();
@@ -882,5 +909,27 @@ mod unix {
         )
         .unwrap();
         assert!(!singleton_socket_answers(dir.path()));
+    }
+
+    /// A socket the app can't reach for another reason (no access, a path too long, another mount namespace): it
+    /// can't tell, so it counts as running, and says so in the crash log.
+    #[test]
+    fn a_socket_that_cant_be_reached_counts_as_running_and_is_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let sockets = tempfile::tempdir().unwrap();
+        let locked = sockets.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let socket = locked.join("SingletonSocket");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        symlink(&socket, dir.path().join("SingletonSocket")).unwrap();
+        let Some(_closed) = super::Unreadable::make(&locked) else {
+            return; // root reaches everything: nothing to test here
+        };
+        assert!(singleton_socket_answers(dir.path()));
+        let log = std::fs::read_to_string(dir.path().join("crash.log")).unwrap();
+        assert!(
+            log.contains("Couldn't tell whether the old TurboDL runs"),
+            "{log}"
+        );
     }
 }

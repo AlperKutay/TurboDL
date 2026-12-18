@@ -20,23 +20,25 @@ pub fn format_entry(time: &str, location: &str, message: &str) -> String {
 /// Appends an entry to `<data_dir>/crash.log`; best effort, so a failure is returned for the
 /// caller to ignore.
 pub fn append(data_dir: &Path, location: &str, message: &str) -> std::io::Result<()> {
-    let time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    write_entry(data_dir, &format_entry(&now(), location, message))
+}
+
+/// Appends `message` with a time stamp to `<data_dir>/crash.log`; best effort, as [`append`].
+pub fn append_line(data_dir: &Path, message: &str) -> std::io::Result<()> {
+    write_entry(data_dir, &format!("[{}] {message}\n\n", now()))
+}
+
+fn now() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn write_entry(data_dir: &Path, entry: &str) -> std::io::Result<()> {
     let _ = std::fs::create_dir_all(data_dir);
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(data_dir.join(FILE_NAME))?;
-    file.write_all(format_entry(&time, location, message).as_bytes())
-}
-
-/// Appends `message` with a time stamp to `<data_dir>/crash.log`; best effort, as [`append`].
-pub fn append_line(data_dir: &Path, message: &str) -> std::io::Result<()> {
-    let time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(data_dir.join(FILE_NAME))?;
-    file.write_all(format!("[{time}] {message}\n\n").as_bytes())
+    file.write_all(entry.as_bytes())
 }
 
 /// The panic's message, whichever type it carries.

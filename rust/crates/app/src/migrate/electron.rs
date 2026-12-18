@@ -26,13 +26,57 @@ pub fn lockfile_held(data_dir: &Path) -> bool {
         .is_err_and(|err| err.raw_os_error() == Some(SHARING_VIOLATION))
 }
 
+/// How long the check waits for Chromium's socket to take the connection.
+#[cfg(unix)]
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// macOS and Linux: a Chromium copy answers on `data_dir`'s `SingletonSocket` (a link to the socket its running
 /// process listens on). A copy killed earlier leaves the link and its lock behind, but nothing answers; and the lock's
 /// host name and pid say nothing sure (a host renamed by the network, a pid handed to another process since).
 /// Connecting only: nothing is sent, and the copy drops the connection when no message comes.
+///
+/// Only "no such socket" (no link, a dangling one) and "refused" (nothing listens) are free. Anything else (no
+/// access, a path too long, a socket in another mount namespace, no answer within [`CONNECT_TIMEOUT`]) can't tell,
+/// so it counts as running, and is said on stderr and in the crash log.
 #[cfg(unix)]
 pub fn singleton_socket_answers(data_dir: &Path) -> bool {
-    std::os::unix::net::UnixStream::connect(data_dir.join("SingletonSocket")).is_ok()
+    use std::io::ErrorKind;
+
+    let socket = data_dir.join("SingletonSocket");
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let socket = socket.clone();
+        // a connect that blocks (a hung copy's full backlog) is left to end on its own
+        std::thread::spawn(move || {
+            let _ = tx.send(std::os::unix::net::UnixStream::connect(&socket).map(drop));
+        });
+    }
+    let answer = rx.recv_timeout(CONNECT_TIMEOUT).unwrap_or_else(|_| {
+        Err(std::io::Error::new(
+            ErrorKind::TimedOut,
+            "no answer in time",
+        ))
+    });
+    match answer {
+        Ok(()) => true,
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ) =>
+        {
+            false
+        }
+        Err(err) => {
+            let message = format!(
+                "Couldn't tell whether the old TurboDL runs ({}: {err}), so TurboDL counts it as running.",
+                socket.display()
+            );
+            eprintln!("{message}");
+            let _ = crate::crash::append_line(data_dir, &message);
+            true
+        }
+    }
 }
 
 /// The program a Run value's command line starts: the quoted first part, or up to `.exe`, or the first word.
