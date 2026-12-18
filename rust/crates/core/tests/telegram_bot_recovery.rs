@@ -716,10 +716,12 @@ async fn a_list_the_app_no_longer_has_says_it_was_closed_and_is_forgotten_inside
 /// A job that ended before its summary went out only loses its Stop button, after a restart or inside one app run.
 async fn a_job_that_ended_before_its_summary_went_out(after_app_start: bool) {
     let rig = Rig::new().await;
+    // only the bot's flushes write the file: its end, and what the next bot recovered, are on disk at once
+    rig.slow_store();
     let before = FakeApp::new();
     let first = rig.start(&before).await;
     rig.fake.text(OWNER, "https://example.com/a.zip");
-    rig.until_state(|s| jobs_len(s) == 1).await;
+    rig.until(|f| f.sent(Some(OWNER)).len() == 1).await;
     let id = rig.sent()[0].message_id;
     // the bot stops before its final edit and summary go out: Telegram holds the first edit back for 30 s
     let slow_down = json!({
