@@ -21,6 +21,7 @@ use super::model::{
     Job, JobEvent, JobEventBody, JobKind, JobProgress, JobReason, JobRequest, JobState,
 };
 use crate::instagram::lane::LaneJob;
+use crate::instagram::post_list::InstagramPostInfo;
 
 /// ms between two progress events; the job's view always has the latest progress.
 const PROGRESS_INTERVAL: i64 = 250;
@@ -82,7 +83,10 @@ impl JobOutcome {
 pub struct Unsubscribe(Option<Box<dyn FnOnce() + Send + Sync>>);
 
 impl Unsubscribe {
-    pub(crate) fn new(f: impl FnOnce() + Send + Sync + 'static) -> Self {
+    /// Stops a following by calling `f` (what a stand-in app hands the bridge; the app's own come from
+    /// [`JobRecord::follow`]).
+    #[doc(hidden)]
+    pub fn new(f: impl FnOnce() + Send + Sync + 'static) -> Self {
         Self(Some(Box::new(f)))
     }
 
@@ -115,6 +119,9 @@ struct Inner {
     lane: LaneJob,
     state: Mutex<State>,
     ended: watch::Sender<Option<Job>>,
+    /// How many follows there have been: bumped under the state's lock, so [`JobRecord::followed`] hears a follower
+    /// that comes after it looked, even one that left again at once.
+    follows: watch::Sender<u64>,
     /// Events waiting to be handed over, in the order they were made; one thread at a time hands them over.
     pending: Mutex<VecDeque<Pending>>,
     delivering: AtomicBool,
@@ -237,6 +244,7 @@ impl JobRecord {
                     next_listener: 0,
                 }),
                 ended: watch::Sender::new(None),
+                follows: watch::Sender::new(0),
                 pending: Mutex::new(VecDeque::new()),
                 delivering: AtomicBool::new(false),
             }),
@@ -271,6 +279,20 @@ impl JobRecord {
 
     pub fn is_ended(&self) -> bool {
         self.inner.state().job.state.is_ended()
+    }
+
+    /// A new kind (a web job's page or stream turns out to be `media`), told as the job; the same kind, or a job that
+    /// ended, tells nothing.
+    pub fn set_kind(&self, kind: JobKind) {
+        self.change(|state| {
+            if state.job.state.is_ended() || state.job.kind == kind {
+                return None;
+            }
+            state.job.kind = kind;
+            Some(JobEventBody::Job {
+                job: Box::new(state.job.clone()),
+            })
+        });
     }
 
     pub fn start(&self) {
@@ -327,6 +349,47 @@ impl JobRecord {
                 message: message.to_string(),
             })
         });
+    }
+
+    /// One post of a posts-only list, told to the followers as it is read; it counts in `progress.done`.
+    pub fn post(&self, post: InstagramPostInfo) {
+        self.change(|state| {
+            if state.job.state.is_ended() {
+                return None;
+            }
+            state.job.progress.done += 1;
+            Some(JobEventBody::Post {
+                post: Box::new(post),
+            })
+        });
+    }
+
+    /// How many clients follow the job's events right now.
+    pub fn followers(&self) -> usize {
+        self.inner.state().listeners.len()
+    }
+
+    /// Resolves once a client follows the job's events (at once when one does now), or when it is cancelled first
+    /// (or dropped). A follower that comes after the call counts even if it leaves again before the wait is polled,
+    /// as in TS, where the follow itself resolves the wait.
+    pub fn followed(&self) -> impl Future<Output = ()> + Send + use<> {
+        let (ready, mut follows) = {
+            let state = self.inner.state();
+            // looked at under the lock `follow` bumps the count under: no follow falls between the two
+            let ready = !state.listeners.is_empty() || self.inner.cancel.is_cancelled();
+            (ready, self.inner.follows.subscribe())
+        };
+        let cancel = self.inner.cancel.clone();
+        async move {
+            if ready {
+                return;
+            }
+            tokio::select! {
+                // a dropped job's count goes too: the wait ends (its cancel fires as it goes)
+                _ = follows.changed() => {}
+                _ = cancel.cancelled() => {}
+            }
+        }
     }
 
     pub fn fail_item(&self) {
@@ -420,6 +483,7 @@ impl JobRecord {
             let number = state.next_listener;
             state.next_listener += 1;
             state.listeners.push((number, Arc::new(listener)));
+            self.inner.follows.send_modify(|follows| *follows += 1);
             (state.job.clone(), number)
         };
         let weak: Weak<Inner> = Arc::downgrade(&self.inner);

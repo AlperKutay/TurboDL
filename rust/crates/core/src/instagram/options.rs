@@ -37,8 +37,9 @@ impl Default for ProfileSaveOptions {
 /// Whether backups can save tagged posts at all.
 pub const TAGGED_AVAILABLE: bool = true;
 
-/// A job's options (TS `api.ts` `JobOptions`): the profile parts [`save_job_options`] sets, and Saved's
-/// collections. The API's own options (post lists, media formats) come with the API's jobs.
+/// A job's options (TS `api.ts` `JobOptions`): each applies only to the kinds it makes sense for. A client's options
+/// are read by hand with `api::parse_job_request` (its checks and texts), never by serde: serde would take a request it
+/// should refuse.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobOptions {
@@ -65,6 +66,25 @@ pub struct JobOptions {
     /// Saved: every collection of the account's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all_collections: Option<bool>,
+    /// A video page or stream: its sound only, as MP3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<bool>,
+    /// A video page or stream: the tallest picture to take, in pixels (1 to 100 000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<u32>,
+    /// A profile: list its posts instead of downloading them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posts_only: Option<bool>,
+    /// A profile: the list stops at the first post taken at or before this time (ISO 8601, as `toISOString` writes
+    /// it); up to 3 older posts at the top are still listed, as they may be pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// A profile: at most this many posts (1 to 100 000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// A profile's posts a client already holds, by code: they are listed as known and not read again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<Vec<String>>,
 }
 
 pub fn media_kinds(photos: bool, videos: bool) -> Vec<InstagramMediaKind> {

@@ -17,12 +17,15 @@ pub mod registration;
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
-use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
+#[cfg(windows)]
+pub use turbodl_core::launch::keep_std_handles;
+use turbodl_core::launch::system_env;
+pub use turbodl_core::launch::{LaunchSpec, Spawner, SystemSpawner, launch_env, launch_spec};
 
 use crate::power::Platform;
 
@@ -107,173 +110,6 @@ fn success() -> Answer {
     }
 }
 
-/// What to start, and with which arguments.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaunchSpec {
-    pub file: String,
-    pub args: Vec<String>,
-}
-
-/// TS `launchSpec`: how to start TurboDL from the host. Linux AppImage: its `/tmp/.mount_*`
-/// folder goes away when the host exits, so the AppImage file starts (as
-/// [`crate::autostart::app_file`]). A macOS app bundle goes to `open`, which hands it to launchd,
-/// so it outlives the browser and this host. Anything else starts `exe` directly.
-pub fn launch_spec(platform: Platform, exe: &str, env: &BTreeMap<String, String>) -> LaunchSpec {
-    let hidden = vec!["--hidden".to_string()];
-    let var = |name: &str| env.get(name).filter(|value| !value.is_empty());
-    if platform == Platform::Other
-        && let (Some(appimage), Some(appdir)) = (var("APPIMAGE"), var("APPDIR"))
-        && exe.starts_with(&format!("{appdir}/"))
-    {
-        return LaunchSpec {
-            file: appimage.clone(),
-            args: hidden,
-        };
-    }
-    if platform == Platform::MacOs
-        && let Some(bundle) = app_bundle(exe)
-    {
-        return LaunchSpec {
-            file: "open".to_string(),
-            args: ["-g", "-a", bundle, "--args", "--hidden"]
-                .map(String::from)
-                .to_vec(),
-        };
-    }
-    LaunchSpec {
-        file: exe.to_string(),
-        args: hidden,
-    }
-}
-
-/// The `….app` of `<bundle>.app/Contents/MacOS/<name>` (TS `/^(.*\.app)\/Contents\/MacOS\/[^/]+$/`).
-fn app_bundle(exe: &str) -> Option<&str> {
-    let (dir, name) = exe.rsplit_once('/')?;
-    if name.is_empty() {
-        return None;
-    }
-    let bundle = dir.strip_suffix("/Contents/MacOS")?;
-    bundle.ends_with(".app").then_some(bundle)
-}
-
-/// The lists AppRun puts the AppImage's mount into, and the variables it adds itself.
-const APPRUN_LISTS: [&str; 4] = [
-    "PATH",
-    "LD_LIBRARY_PATH",
-    "XDG_DATA_DIRS",
-    "GSETTINGS_SCHEMA_DIR",
-];
-const APPRUN_MARKERS: [&str; 4] = ["APPDIR", "APPIMAGE", "ARGV0", "OWD"];
-
-/// TS `launchEnv`: the environment for the TurboDL this host starts: a copy without
-/// `ELECTRON_RUN_AS_NODE`. With `APPDIR` non-empty (the host runs from an AppImage), also without
-/// AppRun's markers and without every `:`-separated entry of the AppRun lists that is `APPDIR` or
-/// under it (a list left empty is removed): the mount goes away when this host exits, and another
-/// user could then create a folder there.
-pub fn launch_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    let mut out = env.clone();
-    out.remove("ELECTRON_RUN_AS_NODE");
-    let Some(dir) = env.get("APPDIR").filter(|dir| !dir.is_empty()) else {
-        return out;
-    };
-    let under = format!("{dir}/");
-    for name in APPRUN_LISTS {
-        let Some(value) = out.get(name) else {
-            continue;
-        };
-        let kept = value
-            .split(':')
-            .filter(|entry| entry != dir && !entry.starts_with(&under))
-            .collect::<Vec<_>>()
-            .join(":");
-        if kept.is_empty() {
-            out.remove(name);
-        } else {
-            out.insert(name.to_string(), kept);
-        }
-    }
-    for name in APPRUN_MARKERS {
-        out.remove(name);
-    }
-    out
-}
-
-/// Starts a program detached from the host (injected, so tests start nothing).
-pub trait Spawner {
-    /// Starts `spec` with exactly `env` (for the variables that are UTF-8; others are kept).
-    fn spawn(&self, spec: &LaunchSpec, env: &BTreeMap<String, String>) -> io::Result<()>;
-}
-
-/// The real spawner: detached, no window, its stdio on the null device (the app must not hold on
-/// to the browser's messaging pipes), in its own process group.
-pub struct SystemSpawner;
-
-impl Spawner for SystemSpawner {
-    fn spawn(&self, spec: &LaunchSpec, env: &BTreeMap<String, String>) -> io::Result<()> {
-        let mut command = Command::new(&spec.file);
-        command
-            .args(&spec.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let current = utf8_env();
-        for name in current.keys() {
-            if !env.contains_key(name) {
-                command.env_remove(name);
-            }
-        }
-        for (name, value) in env {
-            if current.get(name) != Some(value) {
-                command.env(name, value);
-            }
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            use windows_sys::Win32::System::Threading::{
-                CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
-            };
-            command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        // not waited for: it runs on after this host exits
-        command.spawn().map(drop)
-    }
-}
-
-/// Host mode only (`run_native_host`, once at its start): Windows hands a child every inheritable
-/// handle, and the browser's pipes are ours as such. As Node does at start-up, this clears the
-/// inherit flag of this process's stdin, stdout and stderr, so the app the host starts never
-/// holds them. (Not part of [`SystemSpawner`]: a test or any other caller spawning must not
-/// change the handles of its own process.)
-#[cfg(windows)]
-pub fn keep_std_handles() {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
-    let handles = [
-        io::stdin().as_raw_handle(),
-        io::stdout().as_raw_handle(),
-        io::stderr().as_raw_handle(),
-    ];
-    for handle in handles {
-        if !handle.is_null() {
-            // SAFETY: a handle of this process (or an invalid one, which only makes the call fail)
-            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
-        }
-    }
-}
-
-/// This process's environment, the variables that are UTF-8.
-fn utf8_env() -> BTreeMap<String, String> {
-    std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-        .collect()
-}
-
 /// What `launch` needs: where TurboDL is and how to start it.
 pub struct Launcher {
     pub platform: Platform,
@@ -292,7 +128,7 @@ impl Launcher {
             exe: std::env::current_exe()
                 .map(|exe| exe.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            env: utf8_env(),
+            env: system_env(),
             spawner: Box::new(SystemSpawner),
         }
     }

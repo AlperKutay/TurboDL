@@ -1,21 +1,29 @@
-//! The extension bridge's handlers: a thin adapter over `AppCore`, plus the helpers that turn an
-//! extension request into a download or a video page (port of the request half of
-//! `controller.ts`).
+//! The extension bridge's handlers and the jobs API's: a thin adapter over `AppCore`, plus the
+//! helpers that turn an extension request into a download or a video page (port of the request
+//! half of `controller.ts` and its `apiHandlers`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
-use turbodl_core::bridge::BridgeHandlers;
-use turbodl_core::consts::EXTENSION_ORIGIN;
+use turbodl_core::api::{
+    API_VERSION, ApiInfo, InstagramLoginResult, ParsedListRequest, api_features,
+};
+use turbodl_core::bridge::{ApiHandlers, BridgeHandlers};
+use turbodl_core::consts::{APP_ID, EXTENSION_ORIGIN};
+use turbodl_core::instagram::profile_list::ProfileListView;
+use turbodl_core::jobs::job_record::{JobListener, Unsubscribe};
+use turbodl_core::jobs::model::{Job, JobRequest};
 use turbodl_core::model::{
     BridgeConfig, Category, DownloadRequest, DownloadResponse, MediaRequest,
 };
 
 use crate::core::{AppCore, QUITTING};
 
-/// What the bridge calls. Holds the core weakly: the core owns the bridge.
+/// What the bridge calls, the jobs API included. Holds the core weakly: the core owns the bridge.
+/// Once the core is gone (the app quits) the API lets nobody in and starts nothing.
+#[derive(Clone)]
 pub struct BridgeAdapter {
     core: Weak<AppCore>,
     version: String,
@@ -124,6 +132,120 @@ impl BridgeHandlers for BridgeAdapter {
             Some(core) => core.handle_media_request(req).await,
             None => Err(QUITTING.to_string()),
         }
+    }
+
+    fn api(&self) -> Option<Arc<dyn ApiHandlers>> {
+        Some(Arc::new(self.clone()))
+    }
+}
+
+impl BridgeAdapter {
+    /// Runs an API command as the window's commands run (`AppCore::spawn`: the core's tracked commands, which the
+    /// quit waits for) and waits for its answer. The connection's future that waits can be dropped (the client hangs
+    /// up, the bridge closes on a port change or the quit): only the answer is lost, the command runs to its end, as
+    /// a TS promise does. `None` when the app is gone or its quit began before the command could start.
+    async fn command<T, F, Fut>(&self, command: F) -> Option<T>
+    where
+        F: FnOnce(Arc<AppCore>) -> Fut,
+        Fut: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        // the core isn't held while the answer is awaited
+        let reply = self.core.upgrade()?.spawn(command);
+        reply.recv().await
+    }
+}
+
+/// TS `apiHandlers`, through `AppCore`.
+#[async_trait]
+impl ApiHandlers for BridgeAdapter {
+    fn token(&self) -> String {
+        // none once the app is gone: nobody is let in
+        self.core
+            .upgrade()
+            .map(|core| core.api_token())
+            .unwrap_or_default()
+    }
+
+    async fn info(&self) -> ApiInfo {
+        match self.core.upgrade() {
+            Some(core) => core.api_info().await,
+            None => ApiInfo {
+                app: APP_ID.to_string(),
+                version: self.version.clone(),
+                api: API_VERSION,
+                instagram: InstagramLoginResult {
+                    signed_in: false,
+                    username: None,
+                },
+                features: api_features(false),
+            },
+        }
+    }
+
+    fn create_job(&self, request: JobRequest) -> Job {
+        match self.core.upgrade() {
+            Some(core) => core.create_job(request),
+            None => crate::core::quitting_job(request),
+        }
+    }
+
+    fn jobs(&self) -> Vec<Job> {
+        self.core
+            .upgrade()
+            .map(|core| core.jobs())
+            .unwrap_or_default()
+    }
+
+    fn job(&self, id: &str) -> Option<Job> {
+        self.core.upgrade()?.job(id)
+    }
+
+    fn cancel_job(&self, id: &str) -> Option<Job> {
+        self.core.upgrade()?.cancel_job(id)
+    }
+
+    fn follow(&self, id: &str, listener: JobListener) -> Option<(Job, Unsubscribe)> {
+        self.core.upgrade()?.follow_job(id, listener)
+    }
+
+    async fn instagram_login(&self) -> Result<InstagramLoginResult, String> {
+        self.command(|core| async move { core.instagram_login().await })
+            .await
+            .unwrap_or_else(|| Err(QUITTING.to_string()))
+    }
+
+    async fn instagram_logout(&self) -> Result<(), String> {
+        self.command(|core| async move { core.instagram_sign_out().await })
+            .await
+            .unwrap_or_else(|| Err(QUITTING.to_string()))
+    }
+
+    fn list(&self) -> Option<ProfileListView> {
+        self.core.upgrade()?.profile_list()
+    }
+
+    async fn start_list(&self, request: ParsedListRequest) -> Result<(), String> {
+        self.command(|core| async move { core.begin_profile_list(request).await })
+            .await
+            .unwrap_or_else(|| Err(QUITTING.to_string()))
+    }
+
+    async fn stop_list(&self) {
+        self.command(|core| async move { core.stop_profile_list().await })
+            .await;
+    }
+
+    async fn continue_list(&self) -> Result<(), String> {
+        self.command(|core| async move { core.continue_profile_list().await })
+            .await
+            .unwrap_or_else(|| Err(QUITTING.to_string()))
+    }
+
+    async fn close_list(&self) -> Result<(), String> {
+        self.command(|core| async move { core.close_profile_list().await })
+            .await
+            .unwrap_or_else(|| Err(QUITTING.to_string()))
     }
 }
 

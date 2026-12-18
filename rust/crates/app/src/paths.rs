@@ -4,16 +4,9 @@ use std::path::{Path, PathBuf};
 
 use turbodl_core::settings::Settings;
 
-/// `$TURBODL_USER_DATA` when set, else `<data dir>/TurboDL-rust`. Never the installed Electron
-/// app's `TurboDL` folder.
-pub fn user_data_dir() -> PathBuf {
-    match std::env::var_os("TURBODL_USER_DATA") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => dirs::data_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("TurboDL-rust"),
-    }
-}
+/// `$TURBODL_USER_DATA` when set, else `<data dir>/TurboDL-rust` (core's, shared with the API's clients). Never
+/// the installed Electron app's `TurboDL` folder.
+pub use turbodl_core::user_data::user_data_dir;
 
 /// The user's Downloads folder, falling back to the home folder.
 pub fn downloads_dir() -> PathBuf {

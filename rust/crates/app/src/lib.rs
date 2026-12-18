@@ -1,6 +1,7 @@
 //! `turbodl-app` as a library: `AppCore` and what it is built from. `main.rs` runs it.
 
 pub mod autostart;
+pub mod cli_install;
 pub mod clipboard;
 mod controller;
 pub mod core;

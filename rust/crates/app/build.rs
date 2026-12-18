@@ -1,5 +1,6 @@
 //! Windows: gives `turbodl-app.exe` its icon and version info (Explorer, the taskbar before the
-//! window sets its own, Task Manager, the "Details" tab). Nowhere else this does anything.
+//! window sets its own, Task Manager, the "Details" tab). Nowhere else this does anything. Only
+//! that binary: the package's `turbodl.exe` (the command line) is not the app.
 //!
 //! `assets/turbodl.ico` is committed, not generated at build time: it was made once from
 //! `apps/desktop/resources/icons/icon.png` (the Electron app's icon) as one multi-size file
@@ -20,7 +21,7 @@ fn main() {
         // FileVersion and ProductVersion come from CARGO_PKG_VERSION; no CompanyName
         .set("InternalName", "turbodl-app")
         .set("OriginalFilename", "turbodl-app.exe");
-    if let Err(err) = resource.compile() {
+    if let Err(err) = resource.compile_for("turbodl-app") {
         panic!("cannot embed the exe's icon and version info: {err}");
     }
 }

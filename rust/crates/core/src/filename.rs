@@ -82,7 +82,7 @@ fn repair_mojibake(value: &str) -> String {
 }
 
 /// Equivalent of JS `decodeURIComponent`: `None` on a malformed escape or invalid UTF-8.
-fn decode_uri_component(raw: &str) -> Option<String> {
+pub(crate) fn decode_uri_component(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
     for (i, b) in bytes.iter().enumerate() {
         if *b == b'%' {

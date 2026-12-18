@@ -37,7 +37,7 @@ fn back_up(s: &Shell, username: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !s
         .core
-        .instagram_jobs()
+        .jobs()
         .first()
         .is_some_and(|j| j.state.is_ended() && j.url.contains(username))
     {

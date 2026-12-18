@@ -14,6 +14,13 @@
 //! Release builds have no console, so what stops the app is also said in a message box, except
 //! in `--headless` runs. A bridge that can't bind doesn't stop the app: the window's banner says
 //! why.
+//!
+//! The `turbodl` command is copied into `<data dir>/bin` and Settings can put it on the PATH only in an installed
+//! app, and not before cutover (`cli_install::INSTALL_CLI_COMMAND`).
+//!
+//! `api.json` tells the API's clients to start this exe in the mode it runs in (`--hidden`, or
+//! `--headless` for a headless run), never with its `--port`. A headless run also keeps its
+//! process id in `<data dir>/turbodl.pid` (`instance::PID_FILE`) until it quits.
 
 // a window app: no console window next to it on Windows (debug builds keep theirs for the logs)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -24,6 +31,7 @@ use std::time::Duration;
 
 use eframe::egui;
 use turbodl_app::autostart::{self, Autostart, LaunchAtLogin};
+use turbodl_app::cli_install::{self, INSTALL_CLI_COMMAND, SystemCli};
 use turbodl_app::core::{AppCore, AppPaths, StartError, StartOptions};
 use turbodl_app::instance::{self, ShowServer};
 use turbodl_app::native_host::{
@@ -33,6 +41,7 @@ use turbodl_app::native_host::{
 use turbodl_app::power::{Platform, PowerAction, PowerCommand, PowerRunner, power_command};
 use turbodl_app::ui::{self, WindowCommand, WindowRemote, tray::Tray};
 use turbodl_app::{clipboard, notify};
+use turbodl_core::launch::{client_launch, system_env};
 
 struct Args {
     port: Option<u16>,
@@ -116,6 +125,15 @@ fn main() {
         launch_at_login: system_launch_at_login(),
         power: power_runner(args.headless),
         instagram: plan.platform(&paths.data_dir),
+        launch: Some(client_launch(
+            Platform::current(),
+            &std::env::current_exe()
+                .map(|exe| exe.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            &system_env(),
+            args.headless,
+        )),
+        cli_install: install_cli_command().then(|| SystemCli::deps(&paths.data_dir, true)),
         ..StartOptions::default()
     };
     let data_dir = paths.data_dir.clone();
@@ -138,9 +156,20 @@ fn main() {
         }
         Err(err) => fail(alert, &err.to_string(), 1),
     };
+    // only the copy holding the data folder gets here; there before the "listening" line. A headless run's replaces
+    // one a killed copy left; any other run clears it, so the file only ever names a headless copy
+    if !args.headless {
+        instance::remove_pid_file(&data_dir);
+    } else if let Err(err) = instance::write_pid_file(&data_dir) {
+        eprintln!("Could not write {}: {err}", instance::PID_FILE);
+    }
     // the only copy runs now: whatever an earlier, killed one left of its Instagram browsers goes (off the UI
     // thread; it may list processes)
     runtime.spawn_blocking(sweep);
+    // TS `writeCliLauncher` on every installed start: the command next to this exe, copied where the PATH points
+    if install_cli_command() {
+        write_cli_command(&data_dir);
+    }
     // let the extension start TurboDL; debug builds and test runs (TURBODL_USER_DATA) must not
     // touch the real browser registration (TS: packaged, without TURBODL_USER_DATA)
     if REGISTER_NATIVE_HOST && !cfg!(debug_assertions) && !test_run() {
@@ -155,6 +184,7 @@ fn main() {
 
     let mut window_error = None;
     if args.headless {
+        // only the copy holding the data folder gets here
         let quit_request = core.quit_request();
         runtime.block_on(async {
             let ctrl_c = async {
@@ -169,6 +199,7 @@ fn main() {
                 () = quit_request => {}
             }
         });
+        instance::remove_pid_file(&data_dir);
     } else {
         let remote: Arc<OnceLock<WindowRemote>> = Arc::default();
         let server = ShowServer::start(&data_dir, {
@@ -305,9 +336,28 @@ fn register_with_browsers(data_dir: &std::path::Path) {
     }
 }
 
-/// A run with its own data folder (`TURBODL_USER_DATA`): tests and dev runs.
+/// Whether this run copies the command and lets Settings put it on the PATH: after cutover, in an installed app
+/// (TS: packaged, without `TURBODL_USER_DATA`).
+fn install_cli_command() -> bool {
+    INSTALL_CLI_COMMAND && !cfg!(debug_assertions) && !test_run()
+}
+
+/// Copies `turbodl` from next to this exe into `<data dir>/bin`. Only behind [`install_cli_command`].
+fn write_cli_command(data_dir: &std::path::Path) {
+    let source = std::env::current_exe().map(|exe| exe.with_file_name(cli_install::COMMAND_FILE));
+    match source.and_then(|source| cli_install::write_cli_command(&source, data_dir)) {
+        Ok(_) => {}
+        Err(err) => eprintln!("Could not write the turbodl command: {err}"),
+    }
+}
+
+/// A run with a data folder of its own (`TURBODL_USER_DATA` naming another folder than the preview's): tests and dev
+/// runs. The variable naming the preview's own folder (an API client started the app with it) is the normal app.
 fn test_run() -> bool {
-    std::env::var_os("TURBODL_USER_DATA").is_some_and(|dir| !dir.is_empty())
+    turbodl_core::user_data::other_user_data(
+        std::env::var_os(turbodl_core::user_data::USER_DATA_ENV),
+        dirs::data_dir(),
+    )
 }
 
 /// Launch at login under the preview's name; none for test runs (`TURBODL_USER_DATA`), which must

@@ -1603,7 +1603,7 @@ impl App {
     /// The Instagram jobs, newest first: their addresses and states.
     fn jobs(&self) -> Vec<(String, JobState)> {
         self.core
-            .instagram_jobs()
+            .jobs()
             .into_iter()
             .map(|j| (j.url, j.state))
             .collect()
@@ -1838,7 +1838,7 @@ async fn stops_the_list_when_its_running_backup_is_stopped_from_the_screen() {
             row("demo.plain", ListRowState::Waiting, None, None)
         ]
     );
-    let jobs = app.core.instagram_jobs();
+    let jobs = app.core.jobs();
     assert_eq!(
         jobs.iter().map(|j| (j.state, j.reason)).collect::<Vec<_>>(),
         [(JobState::Cancelled, Some(JobReason::Stopped))]
@@ -1858,7 +1858,7 @@ async fn stops_the_list_when_its_running_backup_is_stopped_from_the_screen() {
             ]
         )
     );
-    assert_eq!(app.core.instagram_jobs().len(), 3);
+    assert_eq!(app.core.jobs().len(), 3);
     app.quit().await;
 }
 
@@ -1988,7 +1988,7 @@ async fn refuses_a_list_with_a_bad_wait_or_nothing_to_save() {
     let snapshot = app.core.snapshot();
     assert_eq!(snapshot.profile_list, None);
     assert!(app.drain().is_empty());
-    assert!(app.core.instagram_jobs().is_empty());
+    assert!(app.core.jobs().is_empty());
     assert!(app.studio.pages.opened().is_empty());
     assert!(!list_file(&app).exists());
     // nothing of a refused list is remembered
@@ -2083,7 +2083,7 @@ async fn shows_a_list_kept_from_before_a_restart_as_stopped_and_forgets_it_with_
     );
     // nothing runs by itself (a negative check: a short settle)
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(app.core.instagram_jobs().is_empty());
+    assert!(app.core.jobs().is_empty());
     app.drain();
     assert_eq!(app.core.close_profile_list().await, Ok(()));
     assert_eq!(app.core.snapshot().profile_list, None);
@@ -2142,7 +2142,7 @@ async fn doesnt_continue_a_list_of_tagged_posts_alone_without_a_session() {
         app.core.snapshot().profile_list.map(|l| l.state),
         Some(ListState::Stopped)
     );
-    assert!(app.core.instagram_jobs().is_empty());
+    assert!(app.core.jobs().is_empty());
     // signed in, it goes on
     assert_eq!(app.core.instagram_sign_in(None).await, Ok(true));
     assert_eq!(app.core.continue_profile_list().await, Ok(()));
@@ -2383,7 +2383,7 @@ async fn continues_a_stopped_screen_backup_through_every_part_even_after_its_pro
     );
     assert_eq!(files_in(&folder.join("Highlights")).len(), 4);
     // the job started again: two of them, the newest done
-    let jobs = app.core.instagram_jobs();
+    let jobs = app.core.jobs();
     assert_eq!(
         jobs.iter().map(|j| j.state).collect::<Vec<_>>(),
         [JobState::Done, JobState::Cancelled]
@@ -2411,10 +2411,10 @@ async fn the_lists_stop_stops_it_between_a_profiles_parts_the_screens_stop_doesn
         (backup.kind, backup.state),
         (BackupKind::Profile, BackupState::Finished)
     );
-    let job = app.core.instagram_jobs().remove(0);
+    let job = app.core.jobs().remove(0);
     // the screen's Stop: nothing of the screen's goes on
     app.core.stop_backup().await;
-    assert_eq!(app.core.instagram_jobs()[0].state, JobState::Running);
+    assert_eq!(app.core.jobs()[0].state, JobState::Running);
     let list_now = app.core.snapshot().profile_list.unwrap();
     assert_eq!((list_now.state, list_now.index), (ListState::Running, 0));
     // the list's: polled once, its cancel is in (it then waits for the job in flight) before the held page opens
@@ -2424,7 +2424,7 @@ async fn the_lists_stop_stops_it_between_a_profiles_parts_the_screens_stop_doesn
     tokio::time::timeout(Duration::from_secs(10), stopping)
         .await
         .expect("the list's Stop hung");
-    let jobs = app.core.instagram_jobs();
+    let jobs = app.core.jobs();
     assert_eq!(
         jobs.iter()
             .map(|j| (j.id.as_str(), j.state))

@@ -34,6 +34,7 @@ use std::sync::{Arc, mpsc};
 use eframe::egui::{self, Frame, ViewportCommand, ViewportId};
 use turbodl_core::settings::Settings;
 
+use crate::cli_install::CliStatus;
 use crate::core::{AppCore, Events, Reply};
 use confirm_window::{ConfirmWindows, pick_folder};
 use context_menu::{MenuAction, MenuState};
@@ -141,6 +142,10 @@ enum Modal {
         pick: Option<mpsc::Receiver<Option<PathBuf>>>,
         /// The extension install, running.
         install: Option<Reply<Result<PathBuf, String>>>,
+        /// The command line tool's status, being read.
+        cli: Option<Reply<CliStatus>>,
+        /// Its install or remove, running; then the status afterwards.
+        cli_change: Option<Reply<(Result<(), String>, CliStatus)>>,
     },
 }
 
@@ -439,6 +444,8 @@ impl MainWindow {
             reply: None,
             pick: None,
             install: None,
+            cli: Some(self.core.spawn(|c| async move { c.cli_status().await })),
+            cli_change: None,
         });
     }
 
@@ -475,10 +482,20 @@ impl MainWindow {
                 reply,
                 pick,
                 install,
+                cli,
+                cli_change,
             }) => {
                 if let Some(result) = install.as_mut().and_then(Reply::try_take) {
                     *install = None;
                     form.installed(result);
+                }
+                if let Some(status) = cli.as_mut().and_then(Reply::try_take) {
+                    *cli = None;
+                    form.cli_read(status);
+                }
+                if let Some((result, status)) = cli_change.as_mut().and_then(Reply::try_take) {
+                    *cli_change = None;
+                    form.cli_changed(result, status);
                 }
                 if let Some(rx) = pick {
                     let answer = match rx.try_recv() {
@@ -550,6 +567,8 @@ impl MainWindow {
                 reply,
                 pick,
                 install,
+                cli_change,
+                ..
             }) => {
                 let shown = settings::show(ctx, form, &self.state.version);
                 let mut unchanged = false;
@@ -582,6 +601,12 @@ impl MainWindow {
                     }
                     Some(SettingsAction::OpenReleases) => {
                         drop(core.spawn(move |c| async move { c.open_releases_page().await }));
+                    }
+                    Some(SettingsAction::InstallCli) => {
+                        start_cli_change(core, form, cli_change, true)
+                    }
+                    Some(SettingsAction::RemoveCli) => {
+                        start_cli_change(core, form, cli_change, false)
                     }
                     None => {}
                 }
@@ -792,5 +817,17 @@ impl MainWindow {
         {
             self.core.cancel_countdown();
         }
+    }
+}
+
+/// Settings' Install or Remove (TS `changeCli`): one at a time; the answer comes back through `cli_change`.
+fn start_cli_change(
+    core: &Arc<AppCore>,
+    form: &mut SettingsForm,
+    cli_change: &mut Option<Reply<(Result<(), String>, CliStatus)>>,
+    install: bool,
+) {
+    if form.start_cli_change() {
+        *cli_change = Some(core.spawn(move |c| async move { c.change_cli(install).await }));
     }
 }

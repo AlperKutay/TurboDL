@@ -271,6 +271,47 @@ fn a_second_copy_on_the_same_data_folder_exits() {
     );
 }
 
+/// D5: `api.json` tells clients to start a headless copy headless (never with its `--port`), and a headless run
+/// writes its process id (over a stale one), outside `api.json`, so whoever started it can stop it; a second copy that
+/// exits leaves both.
+#[test]
+fn a_headless_run_asks_clients_to_start_it_headless_and_says_its_process_id() {
+    let base = tempfile::tempdir().unwrap();
+    let data = data_dir_with_settings(base.path(), "");
+    // a killed copy's left behind: replaced
+    std::fs::write(
+        data.path().join(turbodl_app::instance::PID_FILE),
+        "4294967295",
+    )
+    .unwrap();
+    let first = App::start(data.path(), 0);
+    let port = first.port.expect("the app prints its port");
+    let api: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(data.path().join("api.json")).unwrap())
+            .unwrap();
+    assert_eq!(api["port"], port);
+    assert_eq!(api["launch"]["args"], serde_json::json!(["--headless"]));
+    let file = Path::new(api["launch"]["file"].as_str().unwrap());
+    assert_eq!(
+        file.canonicalize().unwrap(),
+        Path::new(env!("CARGO_BIN_EXE_turbodl-app"))
+            .canonicalize()
+            .unwrap()
+    );
+    assert!(!api.as_object().unwrap().contains_key("pid"));
+    let pid_file = data.path().join(turbodl_app::instance::PID_FILE);
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    assert_eq!(pid, first.child.id().to_string());
+
+    let second = run_to_exit(data.path(), 0);
+    assert_eq!(second.code, Some(1));
+    assert_eq!(std::fs::read_to_string(&pid_file).unwrap(), pid);
+    let again: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(data.path().join("api.json")).unwrap())
+            .unwrap();
+    assert_eq!(again, api, "the running copy's file stays");
+}
+
 /// A state.json that can't be read nor copied aside must not be replaced by the next save.
 #[test]
 fn an_unreadable_state_file_stops_the_app() {

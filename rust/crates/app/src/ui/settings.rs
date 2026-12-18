@@ -1,5 +1,7 @@
 //! Settings (`SettingsModal.tsx`): the Downloads, Browser (with the extension install box),
-//! Instagram and System sections. The Telegram and command line sections are not in this build.
+//! Instagram, Command line and System sections. The Telegram section is not in this build. Until cutover the
+//! Command line section says the command comes after the switch from the Electron app
+//! ([`crate::cli_install::INSTALL_CLI_COMMAND`]).
 //!
 //! As in the TSX the dialog edits a draft of the settings it opened with, and Save sends it to
 //! `AppCore::update_settings` and closes once that answered; Cancel, Escape or the backdrop drop
@@ -20,6 +22,7 @@ use super::modals::{
     two_columns,
 };
 use super::theme::palette_of;
+use crate::cli_install::{self, CliStatus};
 
 /// Chromium browsers load the extension folder from their extensions page: `(address, browsers)`.
 pub const EXTENSION_PAGES: [(&str, &str); 3] = [
@@ -27,6 +30,37 @@ pub const EXTENSION_PAGES: [(&str, &str); 3] = [
     ("edge://extensions", "(Edge)"),
     ("opera://extensions", "(Opera)"),
 ];
+
+/// The Command line section's texts (TSX).
+pub const CLI_INSTALL: &str = "Install command line tool";
+pub const CLI_INSTALL_NOTE: &str = "Adds the turbodl command to your PATH.";
+pub const CLI_REMOVE: &str = "Remove";
+/// Linux, when `~/.local/bin` isn't on the PATH (TSX `cli.onPath === false`); the TSX shows the `export` in code.
+pub const LOCAL_BIN_NOTE: &str = "~/.local/bin isn't on your PATH yet. Log out and back in: most systems add it at \
+                                  login once it exists. If turbodl still isn't found, add export \
+                                  PATH=\"$HOME/.local/bin:$PATH\" to ~/.profile.";
+const LOCAL_BIN_CODE: &str = "export PATH=\"$HOME/.local/bin:$PATH\"";
+const HELP_CODE: &str = "turbodl --help";
+
+/// What the TSX says once the command is installed (`turbodl --help` in code there).
+pub fn cli_installed_note(location: &str) -> String {
+    format!(
+        "The turbodl command is installed ({location}). Open a new terminal and run {HELP_CODE}."
+    )
+}
+
+/// What the Command line section shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliView<'a> {
+    /// The status isn't read yet: nothing (TS `cli` null).
+    Reading,
+    /// Not from this app: the note.
+    Unsupported(&'static str),
+    /// The install button and its note.
+    Install,
+    /// Where it went, the `~/.local/bin` note when that isn't on the PATH, and Remove.
+    Installed { location: &'a str, path_note: bool },
+}
 
 pub const TITLE: &str = "Settings";
 /// `<Modal width={620}>`.
@@ -78,6 +112,10 @@ pub struct SettingsForm {
     installing: bool,
     /// What the last install answered: the folder to load in the browser, or why not.
     install: Option<Result<PathBuf, String>>,
+    /// The command line tool's status (TS `cli`), its last error and whether a change runs.
+    cli: Option<CliStatus>,
+    cli_error: String,
+    cli_busy: bool,
 }
 
 /// `Math.round(bytes / 1024)`.
@@ -128,7 +166,47 @@ impl SettingsForm {
             picking: false,
             installing: false,
             install: None,
+            cli: None,
+            cli_error: String::new(),
+            cli_busy: false,
         }
+    }
+
+    /// The command line tool's status arrived (TS `setCli`).
+    pub fn cli_read(&mut self, status: CliStatus) {
+        self.cli = Some(status);
+    }
+
+    pub fn cli_view(&self) -> CliView<'_> {
+        match &self.cli {
+            None => CliView::Reading,
+            Some(cli) if !cli.supported => CliView::Unsupported(cli_install::unsupported_note()),
+            Some(cli) if !cli.installed => CliView::Install,
+            Some(cli) => CliView::Installed {
+                location: &cli.location,
+                path_note: cli.on_path == Some(false),
+            },
+        }
+    }
+
+    pub fn cli_error(&self) -> &str {
+        &self.cli_error
+    }
+
+    /// Install or Remove: true when a change is to start (not while one runs).
+    pub fn start_cli_change(&mut self) -> bool {
+        !std::mem::replace(&mut self.cli_busy, true)
+    }
+
+    pub fn is_cli_busy(&self) -> bool {
+        self.cli_busy
+    }
+
+    /// The change answered, with the status afterwards (TS `changeCli`).
+    pub fn cli_changed(&mut self, result: Result<(), String>, status: CliStatus) {
+        self.cli_busy = false;
+        self.cli_error = result.err().unwrap_or_default();
+        self.cli = Some(status);
     }
 
     /// The install button: true when an install is to start (not while one runs).
@@ -275,6 +353,10 @@ pub enum SettingsAction {
     CopyAddress(&'static str),
     /// The "Releases page" link.
     OpenReleases,
+    /// "Install command line tool".
+    InstallCli,
+    /// The command line tool's Remove.
+    RemoveCli,
 }
 
 pub fn show(ctx: &egui::Context, form: &mut SettingsForm, version: &str) -> Shown<SettingsAction> {
@@ -426,6 +508,67 @@ fn steps(ui: &mut egui::Ui, folder: &std::path::Path) -> Option<SettingsAction> 
     action
 }
 
+/// A muted line with one part in code (the TSX's `<code>`).
+fn muted_with_code(ui: &mut egui::Ui, before: &str, code: &str, after: &str) {
+    let p = palette_of(ui);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.label(RichText::new(before).color(p.muted));
+        ui.label(RichText::new(code).monospace().color(p.text));
+        ui.label(RichText::new(after).color(p.muted));
+    });
+    ui.add_space(8.0);
+}
+
+/// The Command line section's `.install-box`.
+fn cli_box(ui: &mut egui::Ui, form: &SettingsForm) -> Option<SettingsAction> {
+    let p = palette_of(ui);
+    let mut action = None;
+    let width = ui.available_width();
+    ui.add_space(4.0);
+    Frame::new()
+        .fill(p.panel_2)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(width - 24.0);
+            match form.cli_view() {
+                CliView::Reading => {}
+                CliView::Unsupported(note) => modals::muted(ui, note),
+                CliView::Install => {
+                    if button(ui, CLI_INSTALL, ButtonKind::Plain, !form.is_cli_busy()) {
+                        action = Some(SettingsAction::InstallCli);
+                    }
+                    ui.add_space(8.0);
+                    modals::muted(ui, CLI_INSTALL_NOTE);
+                }
+                CliView::Installed {
+                    location,
+                    path_note,
+                } => {
+                    let note = cli_installed_note(location);
+                    let (before, after) = note.split_once(HELP_CODE).unwrap_or((&note, ""));
+                    muted_with_code(ui, before, HELP_CODE, after);
+                    if path_note {
+                        let (before, after) = LOCAL_BIN_NOTE
+                            .split_once(LOCAL_BIN_CODE)
+                            .unwrap_or((LOCAL_BIN_NOTE, ""));
+                        muted_with_code(ui, before, LOCAL_BIN_CODE, after);
+                    }
+                    if button(ui, CLI_REMOVE, ButtonKind::Plain, !form.is_cli_busy()) {
+                        action = Some(SettingsAction::RemoveCli);
+                    }
+                }
+            }
+            if !form.cli_error().is_empty() {
+                ui.add_space(8.0);
+                error_text(ui, form.cli_error());
+            }
+        });
+    ui.add_space(8.0);
+    action
+}
+
 fn body(ui: &mut egui::Ui, form: &mut SettingsForm) -> Option<SettingsAction> {
     let mut action = None;
     ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
@@ -512,6 +655,11 @@ fn body(ui: &mut egui::Ui, form: &mut SettingsForm) -> Option<SettingsAction> {
         "Instagram › account (its highlights in Instagram › account › Highlights). Off: single \
          links and Saved picks go to Instagram.",
     );
+
+    heading(ui, "Command line");
+    if let Some(cli) = cli_box(ui, form) {
+        action = Some(cli);
+    }
 
     heading(ui, "System");
     check(

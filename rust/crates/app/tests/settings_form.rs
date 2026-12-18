@@ -263,3 +263,98 @@ fn browse_starts_in_the_folder_and_takes_the_pick() {
 fn the_footer_names_the_version() {
     assert_eq!(version_note("0.11.0"), "TurboDL 0.11.0");
 }
+
+// ---- Command line (TSX `<h3>Command line</h3>`) ----
+
+use turbodl_app::cli_install::CliStatus;
+use turbodl_app::ui::settings::{
+    CLI_INSTALL, CLI_INSTALL_NOTE, CLI_REMOVE, CliView, LOCAL_BIN_NOTE, cli_installed_note,
+};
+
+fn cli(installed: bool, on_path: Option<bool>) -> CliStatus {
+    CliStatus {
+        supported: true,
+        installed,
+        location: "/home/a/.local/bin/turbodl".to_string(),
+        on_path,
+    }
+}
+
+#[test]
+fn the_command_line_section_says_the_command_comes_after_the_switch() {
+    let mut form = SettingsForm::new(&settings());
+    // nothing until the status is read (TS `cli` null)
+    assert_eq!(form.cli_view(), CliView::Reading);
+    form.cli_read(CliStatus::default());
+    // until cutover: the preview's archive has the command, the PATH install comes with the switch
+    assert_eq!(
+        form.cli_view(),
+        CliView::Unsupported("Available after the switch from the Electron app.")
+    );
+    assert_eq!(form.cli_error(), "");
+}
+
+#[test]
+fn the_command_line_section_offers_the_install_then_says_where_it_went() {
+    assert_eq!(
+        (CLI_INSTALL, CLI_INSTALL_NOTE, CLI_REMOVE),
+        (
+            "Install command line tool",
+            "Adds the turbodl command to your PATH.",
+            "Remove"
+        )
+    );
+    let mut form = SettingsForm::new(&settings());
+    form.cli_read(cli(false, Some(true)));
+    assert_eq!(form.cli_view(), CliView::Install);
+    form.cli_read(cli(true, None));
+    assert_eq!(
+        form.cli_view(),
+        CliView::Installed {
+            location: "/home/a/.local/bin/turbodl",
+            path_note: false
+        }
+    );
+    assert_eq!(
+        cli_installed_note("C:\\x\\bin"),
+        "The turbodl command is installed (C:\\x\\bin). Open a new terminal and run turbodl --help."
+    );
+    // Linux, with ~/.local/bin not on the PATH yet
+    form.cli_read(cli(true, Some(false)));
+    assert_eq!(
+        form.cli_view(),
+        CliView::Installed {
+            location: "/home/a/.local/bin/turbodl",
+            path_note: true
+        }
+    );
+    assert_eq!(
+        LOCAL_BIN_NOTE,
+        "~/.local/bin isn't on your PATH yet. Log out and back in: most systems add it at login once it exists. If \
+         turbodl still isn't found, add export PATH=\"$HOME/.local/bin:$PATH\" to ~/.profile."
+    );
+}
+
+#[test]
+fn a_command_line_change_runs_once_and_shows_its_error_with_the_new_status() {
+    let mut form = SettingsForm::new(&settings());
+    form.cli_read(cli(false, None));
+    assert!(form.start_cli_change());
+    assert!(form.is_cli_busy());
+    assert!(!form.start_cli_change(), "one at a time");
+    form.cli_changed(
+        Err("Couldn't read your PATH; nothing was changed.".to_string()),
+        cli(false, None),
+    );
+    assert!(!form.is_cli_busy());
+    assert_eq!(
+        form.cli_error(),
+        "Couldn't read your PATH; nothing was changed."
+    );
+    assert_eq!(form.cli_view(), CliView::Install);
+    // a change that worked clears the error and shows the new status
+    assert!(form.start_cli_change());
+    form.cli_changed(Ok(()), cli(true, None));
+    assert_eq!(form.cli_error(), "");
+    assert!(matches!(form.cli_view(), CliView::Installed { .. }));
+}

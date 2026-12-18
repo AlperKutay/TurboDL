@@ -13,7 +13,6 @@ use serde_json::json;
 use turbodl_core::instagram::options::{ProfileSaveOptions, effective_save_options};
 use turbodl_core::instagram::profile_list::{ProfileListView, parse_profile_list};
 use turbodl_core::jobs::list_jobs::continue_problem;
-use turbodl_core::jobs::model::Job;
 use turbodl_core::jobs::profile_lists::ListStart;
 
 use super::AppCore;
@@ -106,12 +105,5 @@ impl AppCore {
     /// here).
     pub async fn close_profile_list(&self) -> Result<(), String> {
         self.instagram.lists.close()
-    }
-
-    /// Tests only, for now: the Instagram jobs the app ran, newest first (TS `jobs.list()`), a list's profiles and the
-    /// screens' profile backups. The CLI/API slice exposes them (its jobs handlers).
-    #[doc(hidden)]
-    pub fn instagram_jobs(&self) -> Vec<Job> {
-        self.instagram.jobs.list()
     }
 }

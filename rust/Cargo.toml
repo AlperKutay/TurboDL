@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/app", "crates/testkit"]
+members = ["crates/core", "crates/app", "crates/cli", "crates/testkit"]
 
 [workspace.package]
 version = "0.12.0"
@@ -19,5 +19,6 @@ tokio-util = "0.7"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 futures-util = "0.3"
 tempfile = "3"
+turbodl-cli = { path = "crates/cli" }
 turbodl-core = { path = "crates/core" }
 turbodl-testkit = { path = "crates/testkit" }

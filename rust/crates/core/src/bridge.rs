@@ -1,10 +1,21 @@
-//! The local HTTP endpoint the TurboDL browser extension talks to (port of `bridge-server.ts`,
-//! without the token API: `/v1/info` and `/v1/jobs…` answer 404 here).
+//! The local HTTP endpoint the TurboDL browser extension and the API's clients talk to (port of
+//! `bridge-server.ts`; the token-guarded jobs API is in `bridge/api.rs`, [`ApiHandlers`]).
+//!
+//! Each request is checked in the TS order: its Host; then an API route (a GET or POST, or a DELETE
+//! on the lists) takes the token path, where an Origin other than the extension's is refused even
+//! with the token; anything else must come from the extension's Origin. A handler that fails or
+//! panics answers 500 with its message.
 //!
 //! Request bodies are parsed by hand, field by field, so an untrusted value of the wrong type is
 //! dropped instead of failing the request.
 
+mod api;
+
+pub use api::ApiHandlers;
+
+use std::any::Any;
 use std::io;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -14,11 +25,11 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    ACCESS_CONTROL_MAX_AGE, CONTENT_TYPE, HOST, ORIGIN, VARY,
+    ACCESS_CONTROL_MAX_AGE, AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN, VARY,
 };
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::response::Response;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder;
 use hyper_util::service::TowerToHyperService;
@@ -46,6 +57,10 @@ pub trait BridgeHandlers: Send + Sync {
     async fn on_download(&self, req: DownloadRequest) -> DownloadResponse;
     /// `Err(message)` answers 501 `{"error": message}`.
     async fn on_media(&self, req: MediaRequest) -> Result<(), String>;
+    /// The token-guarded jobs API; without it its routes are the extension's (404).
+    fn api(&self) -> Option<Arc<dyn ApiHandlers>> {
+        None
+    }
 }
 
 // ---------- parsing (TS parse functions) ----------
@@ -60,7 +75,7 @@ static FIREFOX_ORIGIN: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// JS `string.length`: UTF-16 code units, so the limits match the TypeScript ones.
-fn js_len(s: &str) -> usize {
+pub(crate) fn js_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
@@ -290,16 +305,68 @@ async fn read_body(body: Body) -> Option<String> {
     (!too_big).then(|| String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// A POST whose Content-Type says JSON.
+fn is_json_body(req: &Request) -> bool {
+    req.headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t.contains("application/json"))
+}
+
+/// A panic's message, as a thrown error's in the TS.
+fn panic_message(panic: &(dyn Any + Send)) -> String {
+    match panic.downcast_ref::<&str>() {
+        Some(text) => (*text).to_string(),
+        None => panic
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_else(|| "internal error".to_string()),
+    }
+}
+
+/// Who sent a request, as far as its Origin tells.
+struct Caller {
+    /// An Origin header is there, readable or not.
+    has_origin: bool,
+    /// It is the pinned extension's, or the Firefox build's.
+    allowed: bool,
+    cors: HeaderValue,
+}
+
 async fn handle(State(shared): State<Arc<Shared>>, req: Request) -> Response {
-    let h = &shared.handlers;
-    let allowed_origin = h.allowed_origin();
-    let origin = req.headers().get(ORIGIN).and_then(|v| v.to_str().ok());
+    let allowed_origin = shared.handlers.allowed_origin();
+    let origin_header = req.headers().get(ORIGIN);
+    let origin = origin_header.and_then(|v| v.to_str().ok());
     let allowed = origin.is_some_and(|o| o == allowed_origin || is_firefox_origin(o));
     let cors = match origin {
         Some(o) if allowed => cors_value(o, &allowed_origin),
         _ => cors_value(&allowed_origin, ""),
     };
-    let send = |status: StatusCode, body: Value| json_response(status, &cors, &body);
+    let caller = Caller {
+        has_origin: origin_header.is_some(),
+        allowed,
+        cors: cors.clone(),
+    };
+    let answered = AssertUnwindSafe(route(&shared, &caller, req))
+        .catch_unwind()
+        .await;
+    let failed = match answered {
+        Ok(Ok(res)) => return res,
+        Ok(Err(message)) => message,
+        Err(panic) => panic_message(panic.as_ref()),
+    };
+    json_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        &cors,
+        &json!({"error": failed}),
+    )
+}
+
+/// The request's answer; an `Err` answers 500 with its text.
+async fn route(shared: &Shared, caller: &Caller, req: Request) -> Result<Response, String> {
+    let h = &shared.handlers;
+    let cors = &caller.cors;
+    let send = |status: StatusCode, body: Value| Ok(json_response(status, cors, &body));
 
     let host = req
         .headers()
@@ -310,7 +377,20 @@ async fn handle(State(shared): State<Arc<Shared>>, req: Request) -> Response {
     if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
         return send(StatusCode::FORBIDDEN, json!({"error": "host"}));
     }
-    if !allowed {
+    let path = req.uri().path().to_string();
+    if let Some(api) = h.api()
+        && api::is_api_path(&path)
+        && api::is_api_method(req.method(), &path)
+    {
+        // clients without a browser send no Origin; a website's Origin is refused even with the token
+        if (caller.has_origin && !caller.allowed)
+            || !api::has_token(req.headers().get(AUTHORIZATION), &api.token())
+        {
+            return send(StatusCode::FORBIDDEN, json!({"error": "token"}));
+        }
+        return api::handle_api(req, &path, api).await;
+    }
+    if !caller.allowed {
         return send(StatusCode::FORBIDDEN, json!({"error": "origin"}));
     }
     let method = req.method().clone();
@@ -328,10 +408,9 @@ async fn handle(State(shared): State<Arc<Shared>>, req: Request) -> Response {
             HeaderValue::from_static("Content-Type"),
         );
         headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
-        return res;
+        return Ok(res);
     }
 
-    let path = req.uri().path().to_string();
     // Chrome omits Origin on GETs from an extension, so the extension uses POST; GET stays for tools.
     let readable = method == Method::GET || method == Method::POST;
     if readable && path == "/v1/ping" {
@@ -341,15 +420,10 @@ async fn handle(State(shared): State<Arc<Shared>>, req: Request) -> Response {
         );
     }
     if readable && path == "/v1/config" {
-        return json_response(StatusCode::OK, &cors, &h.config());
+        return Ok(json_response(StatusCode::OK, cors, &h.config()));
     }
     if method == Method::POST && (path == "/v1/downloads" || path == "/v1/media") {
-        let json_type = req
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|t| t.contains("application/json"));
-        if !json_type {
+        if !is_json_body(&req) {
             return send(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 json!({"error": "content-type"}),
@@ -370,7 +444,7 @@ async fn handle(State(shared): State<Arc<Shared>>, req: Request) -> Response {
                         DownloadResponse::Accepted => StatusCode::ACCEPTED,
                         DownloadResponse::Rejected { .. } => StatusCode::UNPROCESSABLE_ENTITY,
                     };
-                    json_response(status, &cors, &result)
+                    Ok(json_response(status, cors, &result))
                 }
             };
         }

@@ -1,6 +1,8 @@
 //! Constants shared across the app (values match the TypeScript sources).
 
 pub const APP_ID: &str = "turbodl";
+/// What the app's commands answer once its quit began (TS `telegram/service.ts`'s closed service).
+pub const QUITTING: &str = "TurboDL is quitting.";
 pub const DEFAULT_BRIDGE_PORT: u16 = 47123;
 pub const EXTENSION_ORIGIN: &str = "chrome-extension://fnkkncklkbdmaphmmddfmbcjkllejhea";
 /// Suffix of the temp file a download is written to until it completes.

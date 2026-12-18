@@ -3,8 +3,9 @@
 //! owns the data-folder lock, the settings, the download manager, the extension bridge, the video
 //! tools, the confirmations waiting in a window (downloads, video pages and Instagram pickers),
 //! the scheduler and Instagram's session and services (`core/instagram.rs`, the picker and the
-//! links that open Instagram's screens in `core/instagram_picker.rs`). The UI talks to nothing
-//! else.
+//! links that open Instagram's screens in `core/instagram_picker.rs`), and serves the local jobs
+//! API through the bridge, writing `api.json` at every bind (`core/api.rs`). The UI talks to
+//! nothing else.
 //!
 //! # Threads
 //!
@@ -85,6 +86,7 @@ use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use turbodl_core::api::{ApiLaunch, api_token};
 use turbodl_core::bridge::BridgeServer;
 use turbodl_core::categories::{categorize, extension_from_mime, get_extension};
 use turbodl_core::clipboard::clipboard_link;
@@ -116,6 +118,8 @@ use turbodl_core::scheduler::{self, Clock, Scheduler, SchedulerOptions};
 use turbodl_core::settings::{Settings, merge_settings};
 use turbodl_core::store::JsonStore;
 
+mod api;
+pub(crate) use api::quitting_job;
 mod instagram;
 mod instagram_lists;
 mod instagram_picker;
@@ -124,6 +128,7 @@ mod instagram_profiles;
 mod instagram_saved;
 
 use crate::autostart::LaunchAtLogin;
+use crate::cli_install::{self, CliDeps, CliStatus};
 use crate::controller::{
     BridgeAdapter, build_headers, category_dir, is_instagram_page, item_headers, without_cookie,
 };
@@ -135,11 +140,11 @@ use crate::power::{PowerAction, PowerRunner, RecordingPowerRunner};
 use crate::settings_io::{SettingsFile, SharedSettings};
 use crate::tasks;
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const EVENT_CAPACITY: usize = 1024;
 const INVALID_URL: &str = "Enter a valid http(s) address.";
 /// TS `telegram/service.ts`: what a closed service answers.
-pub(crate) const QUITTING: &str = "TurboDL is quitting.";
+pub(crate) const QUITTING: &str = turbodl_core::consts::QUITTING;
 const NO_LONGER_EXISTS: &str = "This download no longer exists.";
 const CANNOT_REFRESH: &str = "This download's link cannot be changed right now.";
 const REQUEST_GONE: &str = "This request no longer exists.";
@@ -238,6 +243,13 @@ pub struct StartOptions {
     /// What Instagram is read with (TS `instagram`). The default reads nothing and keeps the session in memory
     /// (TS `NO_INSTAGRAM`): only `main` brings the real browser and the keyring, so tests never touch either.
     pub instagram: Arc<dyn InstagramPlatform>,
+    /// How the API's clients start this app in the background, written to `api.json` (TS `launch`): `main` passes
+    /// the app's own rules for this run; by default this executable, in the tray.
+    pub launch: Option<ApiLaunch>,
+    /// Puts the `turbodl` command on the PATH from Settings. `None` (the default) touches nothing and answers that
+    /// the command comes later: only `main` passes the system's, in an installed app once
+    /// [`crate::cli_install::INSTALL_CLI_COMMAND`] is on.
+    pub cli_install: Option<CliDeps>,
 }
 
 impl Default for StartOptions {
@@ -258,6 +270,8 @@ impl Default for StartOptions {
             documents_dir: None,
             extension_dir: None,
             instagram: Arc::new(NoInstagram),
+            launch: None,
+            cli_install: None,
         }
     }
 }
@@ -414,6 +428,12 @@ impl<T> Reply<T> {
     pub fn wait(self) -> Option<T> {
         self.rx.blocking_recv().ok()
     }
+
+    /// The answer, awaited (inside the runtime: the API's handlers); `None` when the command never ran (the quit
+    /// began first). Dropping this future loses only the answer: the command runs on.
+    pub async fn recv(self) -> Option<T> {
+        self.rx.await.ok()
+    }
 }
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -450,6 +470,7 @@ pub struct AppCore {
     power: Arc<dyn PowerRunner>,
     documents_dir: PathBuf,
     extension_dir: PathBuf,
+    cli_install: Option<CliDeps>,
     /// Cancelled when the after-all action is to quit the app (see [`AppCore::quit_request`]).
     quit_request: CancellationToken,
     events: broadcast::Sender<CoreEvent>,
@@ -462,6 +483,12 @@ pub struct AppCore {
     instance_lock: Mutex<Option<File>>,
     /// Instagram's session, services, jobs and profile list (`core/instagram.rs`).
     instagram: instagram::Instagram,
+    /// Where `api.json` goes.
+    data_dir: PathBuf,
+    /// The token `api.json` holds, which the API asks for; there before the bridge first listens.
+    api_token: String,
+    /// How clients start this app, written to `api.json`.
+    launch: ApiLaunch,
     me: Weak<AppCore>,
 }
 
@@ -547,6 +574,26 @@ impl AppCore {
         let manager_events = manager.subscribe();
         manager.init().map_err(StartError::State)?;
         let port = options.port.unwrap_or(lock(&settings).bridge_port);
+        // TS `startBridge`: the API has its token before the bridge listens
+        let api_token = api_token(&paths.data_dir).unwrap_or_else(|err| {
+            eprintln!("Could not make the API's token: {err}");
+            String::new()
+        });
+        let launch = options.launch.unwrap_or_else(|| ApiLaunch {
+            file: std::env::current_exe()
+                .map(|exe| exe.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            args: vec!["--hidden".to_string()],
+        });
+        let quitting = CancellationToken::new();
+        let web = api::web_job_deps(api::WebParts {
+            manager: manager.clone(),
+            client: client.clone(),
+            tools: tools.clone(),
+            ytdlp_command: options.ytdlp_command.clone(),
+            settings: settings.clone(),
+            quitting: quitting.clone(),
+        });
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let scheduler_clock = options.scheduler_clock;
         let countdown_seconds = options.countdown_seconds;
@@ -562,6 +609,7 @@ impl AppCore {
                 data_dir: &paths.data_dir,
                 settings: settings.clone(),
                 manager: manager.clone(),
+                web,
             }),
             scheduler: new_scheduler(
                 me.clone(),
@@ -589,19 +637,23 @@ impl AppCore {
             }),
             updating: tokio::sync::Mutex::new(()),
             closed: AtomicBool::new(false),
-            quitting: CancellationToken::new(),
+            quitting,
             commands: TaskTracker::new(),
             quit_wait: options.quit_wait,
             launch_at_login: options.launch_at_login,
             power: options.power,
             documents_dir: options.documents_dir.unwrap_or_else(paths::documents_dir),
             extension_dir: options.extension_dir.unwrap_or_else(paths::extension_dir),
+            cli_install: options.cli_install,
             quit_request: CancellationToken::new(),
             events,
             waker: Mutex::new(None),
             own_clipboard_text: Mutex::new(None),
             forwarder: Mutex::new(None),
             instance_lock: Mutex::new(Some(instance_lock)),
+            data_dir: paths.data_dir.clone(),
+            api_token,
+            launch,
             me: me.clone(),
         });
         *lock(&core.forwarder) = Some(tokio::spawn(forward_events(
@@ -1479,8 +1531,8 @@ impl AppCore {
         state.and(settings)
     }
 
-    /// TS `startBridge` / `restartBridge`: closes the running bridge, binds `port` and tells the
-    /// UI how it went.
+    /// TS `startBridge` / `restartBridge`: closes the running bridge, binds `port`, writes
+    /// `api.json` (the port, or none and why) and tells the UI how it went.
     async fn bind_bridge(&self, slot: &mut Option<BridgeServer>, port: u16) {
         if let Some(mut old) = slot.take() {
             old.close().await;
@@ -1512,6 +1564,9 @@ impl AppCore {
             },
         };
         *lock(&self.bridge_status) = status.clone();
+        // before the UI hears of it (and before `start` returns): whoever sees the bind finds the file
+        let port = status.ok.then_some(status.port);
+        self.write_api_file(port, status.error.clone()).await;
         self.emit(CoreEvent::Bridge(status));
     }
 
@@ -1528,6 +1583,35 @@ impl AppCore {
         if let Err(err) = applied {
             eprintln!("Could not update the autostart entry: {err}");
         }
+    }
+
+    /// Settings' "Command line" (TS IPC `cliStatus`): whether `turbodl` is on the PATH; not supported without the
+    /// system's install (see [`StartOptions::cli_install`]).
+    pub async fn cli_status(&self) -> CliStatus {
+        let Some(deps) = self.cli_install.clone() else {
+            return CliStatus::default();
+        };
+        self.blocking(move || cli_install::cli_status(&deps))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Settings' "Install command line tool" (`install`) or "Remove", then the status afterwards (TS `changeCli`).
+    pub async fn change_cli(&self, install: bool) -> (Result<(), String>, CliStatus) {
+        let result = match self.cli_install.clone() {
+            None => Err(cli_install::unsupported_note().to_string()),
+            Some(deps) => self
+                .blocking(move || {
+                    if install {
+                        cli_install::install_cli(&deps)
+                    } else {
+                        cli_install::remove_cli(&deps)
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| Err("Couldn't change the command line tool.".to_string())),
+        };
+        (result, self.cli_status().await)
     }
 
     /// Runs file-system and shell work off the runtime's worker threads. `Err` when the runtime
