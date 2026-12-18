@@ -1,0 +1,9 @@
+{
+  "name": "com.turbodl.host",
+  "description": "TurboDL: lets the extension start the app",
+  "path": "C:\\Users\\owner\\AppData\\Roaming\\TurboDL\\native-host\\turbodl-host.bat",
+  "type": "stdio",
+  "allowed_extensions": [
+    "turbodl@turbodl.app"
+  ]
+}

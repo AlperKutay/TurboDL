@@ -1,0 +1,12 @@
+{
+  "api": 1,
+  "version": "0.13.0",
+  "port": 47123,
+  "token": "5e1f0a9c3b7d2e4f6a8b0c1d3e5f7a9b2c4d6e8f0a1b3c5d7e9f1a2b4c6d8e0f",
+  "launch": {
+    "file": "C:\\Users\\owner\\AppData\\Local\\Programs\\@turbodldesktop\\TurboDL.exe",
+    "args": [
+      "--hidden"
+    ]
+  }
+}

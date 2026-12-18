@@ -1,0 +1,288 @@
+{
+  "version": 1,
+  "downloads": [
+    {
+      "id": "0b7d4c1e-3f2a-4a8b-9c6d-1e2f3a4b5c6d",
+      "kind": "http",
+      "url": "https://files.example.invalid/setup-2.4.1.exe",
+      "filename": "setup-2.4.1.exe",
+      "dir": "C:\\Users\\owner\\Downloads\\TurboDL\\Programs",
+      "category": "programs",
+      "size": 73400320,
+      "received": 73400320,
+      "status": "completed",
+      "headers": {
+        "Referer": "https://files.example.invalid/download",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+      },
+      "resumable": true,
+      "etag": "\"5f2a-61b8c\"",
+      "lastModified": "Tue, 01 Dec 2026 10:00:00 GMT",
+      "segments": [
+        {
+          "start": 0,
+          "end": 36700159,
+          "received": 36700160
+        },
+        {
+          "start": 36700160,
+          "end": 73400319,
+          "received": 36700160
+        }
+      ],
+      "viaScheduler": false,
+      "createdAt": 1796900000000,
+      "completedAt": 1796900042123
+    },
+    {
+      "id": "1c8e5d2f-4a3b-4b9c-8d7e-2f3a4b5c6d7e",
+      "kind": "http",
+      "url": "https://files.example.invalid/dataset.zip",
+      "filename": "dataset.zip",
+      "dir": "C:\\Users\\owner\\Downloads\\TurboDL\\Compressed",
+      "category": "archives",
+      "size": 2147483648,
+      "received": 805306368,
+      "status": "paused",
+      "headers": {
+        "Cookie": "session=xyz",
+        "Referer": "https://files.example.invalid/"
+      },
+      "resumable": true,
+      "lastModified": "Mon, 30 Nov 2026 08:00:00 GMT",
+      "segments": [
+        {
+          "start": 0,
+          "end": 536870911,
+          "received": 402653184
+        },
+        {
+          "start": 536870912,
+          "end": 1073741823,
+          "received": 268435456
+        },
+        {
+          "start": 1073741824,
+          "end": 2147483647,
+          "received": 134217728
+        }
+      ],
+      "viaScheduler": false,
+      "createdAt": 1796950000000
+    },
+    {
+      "id": "2d9f6e3a-5b4c-4cad-9e8f-3a4b5c6d7e8f",
+      "kind": "http",
+      "url": "https://files.example.invalid/backup.iso",
+      "filename": "backup.iso",
+      "dir": "C:\\Users\\owner\\Downloads\\TurboDL\\Programs",
+      "category": "programs",
+      "size": null,
+      "received": 0,
+      "status": "scheduled",
+      "headers": {},
+      "resumable": false,
+      "segments": [],
+      "viaScheduler": false,
+      "createdAt": 1796960000000
+    },
+    {
+      "id": "3e0a7f4b-6c5d-4dbe-af90-4b5c6d7e8f90",
+      "kind": "ytdlp",
+      "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "pageUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "filename": "Never Gonna Give You Up.mp4",
+      "dir": "C:\\Users\\owner\\Downloads\\TurboDL\\Video",
+      "category": "video",
+      "size": null,
+      "received": 0,
+      "status": "paused",
+      "headers": {},
+      "resumable": true,
+      "segments": [],
+      "ytdlp": {
+        "formatSelector": "bv*[height<=1080]+ba/b[height<=1080]",
+        "audioOnly": false,
+        "cookies": [
+          {
+            "domain": ".youtube.com",
+            "hostOnly": false,
+            "path": "/",
+            "secure": true,
+            "expires": 1800000000,
+            "name": "SID",
+            "value": "abc123",
+            "httpOnly": true,
+            "sameSite": "no_restriction"
+          }
+        ]
+      },
+      "viaScheduler": false,
+      "createdAt": 1796970000000
+    },
+    {
+      "id": "4f1b8a5c-7d6e-4ecf-b0a1-5c6d7e8f9a01",
+      "kind": "stream",
+      "url": "https://cdn.example.invalid/live/master.m3u8",
+      "pageUrl": "https://tv.example.invalid/show/42",
+      "filename": "Show 42.mp4",
+      "dir": "C:\\Users\\owner\\Downloads\\TurboDL\\Video",
+      "category": "video",
+      "size": null,
+      "received": 41943040,
+      "status": "error",
+      "error": "Fragment 41 failed: HTTP 403",
+      "headers": {
+        "Referer": "https://tv.example.invalid/"
+      },
+      "resumable": true,
+      "segments": [],
+      "stream": {
+        "origin": {
+          "type": "hls",
+          "url": "https://cdn.example.invalid/live/master.m3u8",
+          "variant": "1080p"
+        },
+        "output": "mp4",
+        "tracks": [
+          {
+            "id": "1080p",
+            "role": "av",
+            "ext": "ts",
+            "done": false,
+            "frag": {
+              "count": 120,
+              "initDone": false,
+              "done": 40,
+              "bytes": 41943040
+            }
+          }
+        ]
+      },
+      "viaScheduler": false,
+      "createdAt": 1796980000000
+    },
+    {
+      "id": "5a2c9b6d-8e7f-4fd0-81b2-6d7e8f9a0b12",
+      "kind": "stream",
+      "url": "https://cdn.example.invalid/vod/manifest.mpd",
+      "filename": "Lecture.mp4",
+      "dir": "C:\\Users\\owner\\Downloads\\TurboDL\\Video",
+      "category": "video",
+      "size": null,
+      "received": 62914560,
+      "status": "paused",
+      "headers": {},
+      "resumable": true,
+      "segments": [],
+      "stream": {
+        "origin": {
+          "type": "dash",
+          "url": "https://cdn.example.invalid/vod/manifest.mpd",
+          "video": "v1080",
+          "audio": null
+        },
+        "output": "mp4",
+        "tracks": [
+          {
+            "id": "v1080",
+            "role": "video",
+            "ext": "mp4",
+            "done": true,
+            "file": {
+              "id": "c3a5f0de-9b8e-4f1e-8a51-6d1c5b7e2a10-video",
+              "kind": "http",
+              "url": "https://rr3---sn.example.invalid/videoplayback?itag=137",
+              "filename": "Concert.f137.mp4",
+              "dir": "C:\\Users\\owner\\Downloads\\TurboDL\\Video",
+              "category": "video",
+              "size": 52428800,
+              "received": 52428800,
+              "status": "completed",
+              "headers": {
+                "User-Agent": "Mozilla/5.0"
+              },
+              "resumable": true,
+              "segments": [
+                {
+                  "start": 0,
+                  "end": 10485759,
+                  "received": 10485760
+                },
+                {
+                  "start": 10485760,
+                  "end": 52428799,
+                  "received": 41943040
+                }
+              ],
+              "viaScheduler": false,
+              "createdAt": 1797000000500,
+              "completedAt": 1797000060000
+            }
+          },
+          {
+            "id": "a128",
+            "role": "audio",
+            "ext": "m4a",
+            "done": false,
+            "frag": {
+              "count": 300,
+              "initDone": true,
+              "done": 120,
+              "bytes": 10485760
+            }
+          }
+        ]
+      },
+      "viaScheduler": true,
+      "createdAt": 1796990000000
+    },
+    {
+      "id": "6b3d0c7e-9f80-40e1-92c3-7e8f9a0b1c23",
+      "kind": "stream",
+      "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+      "pageUrl": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+      "filename": "Me at the zoo.mp3",
+      "dir": "C:\\Users\\owner\\Downloads\\TurboDL\\Music",
+      "category": "music",
+      "size": 307200,
+      "received": 307200,
+      "status": "completed",
+      "headers": {},
+      "resumable": true,
+      "segments": [],
+      "stream": {
+        "origin": {
+          "type": "ytdlp",
+          "pageUrl": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+          "formatSelector": "ba/b",
+          "cookies": [
+            {
+              "domain": ".youtube.com",
+              "hostOnly": false,
+              "path": "/",
+              "secure": true,
+              "expires": 1800000000,
+              "name": "SID",
+              "value": "abc123",
+              "httpOnly": true,
+              "sameSite": "no_restriction"
+            }
+          ]
+        },
+        "output": "mp3",
+        "tracks": [
+          {
+            "id": "251",
+            "role": "audio",
+            "ext": "webm",
+            "done": true
+          }
+        ]
+      },
+      "viaScheduler": false,
+      "createdAt": 1797000000000,
+      "completedAt": 1797000003000
+    }
+  ]
+}
