@@ -112,13 +112,13 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./rust/packaging/windows/package.ps1 -Version $env:VERSION -OutDir packaging-out
-      - name: Runner test (Electron 0.13.0, then the new installer, an update, the uninstall)
+      - name: Runner test (Electron 0.13.0 and the new app refused beside it, then the new installer, an update, the uninstall)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force packaging-in | Out-Null
           Invoke-WebRequest "$env:ELECTRON_RELEASE/TurboDL-Setup-0.13.0.exe" -OutFile packaging-in/TurboDL-Setup-0.13.0.exe
-          ./rust/packaging/windows/test-installer.ps1 -ElectronSetup (Resolve-Path packaging-in/TurboDL-Setup-0.13.0.exe) -Setup (Resolve-Path "packaging-out/TurboDL-Setup-$env:VERSION.exe")
+          ./rust/packaging/windows/test-installer.ps1 -ElectronSetup (Resolve-Path packaging-in/TurboDL-Setup-0.13.0.exe) -Setup (Resolve-Path "packaging-out/TurboDL-Setup-$env:VERSION.exe") -App (Resolve-Path rust/target/release/turbodl-app.exe)
 
       # --- macOS: the bundle, signed and notarized (Developer ID, the repository's secrets), the dmg, the checks ---
       - name: Bundle
@@ -161,6 +161,11 @@ jobs:
           curl -fsSL -o packaging-in/electron-0.13.0.deb "$ELECTRON_RELEASE/TurboDL-0.13.0-amd64.deb"
           docker run --rm -v "$PWD/packaging-in:/in:ro" -v "$PWD/packaging-out:/out:ro" -v "$PWD/rust/packaging/linux:/checks:ro" \
             ubuntu:22.04 bash /checks/check-upgrade.sh /in/electron-0.13.0.deb "/out/TurboDL-$VERSION-amd64.deb"
+      - name: Installed over a running Electron 0.13.0 (refused beside it), then taking its folder over
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD/packaging-in:/in:ro" -v "$PWD/packaging-out:/out:ro" -v "$PWD/rust/packaging/linux:/checks:ro" \
+            ubuntu:22.04 bash /checks/check-live-electron.sh /in/electron-0.13.0.deb "/out/TurboDL-$VERSION-amd64.deb"
       # Depends only: the headless start, the window on the runner's Xvfb, and (Ubuntu 22.04) the smoke test
       - name: Bare containers (Ubuntu 22.04 with the smoke test, Ubuntu 24.04, Debian 12)
         if: runner.os == 'Linux'

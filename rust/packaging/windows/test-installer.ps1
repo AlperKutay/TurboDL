@@ -1,6 +1,10 @@
 # The Windows installer's runner test (CI runners only: it installs, starts and removes real programs and writes the
 # user's registry and data folder; never run it on a real PC).
 #   1. the Electron TurboDL 0.13.0 installed silently and started (its data, launchers and browser registration);
+#      while it runs, the check that keeps the new app off its folder (D10): its lockfile can't be opened to write
+#      (shared as the new app opens it), and the new app (`-App`, the release build, started as an installed run:
+#      no TURBODL_USER_DATA) refuses to start, leaving the folder as it was (no marker, no electron-backup,
+#      state.json unchanged);
 #   2. the new installer run silently while that copy runs: Electron's folder, keys and processes gone; the new
 #      folder, uninstall entry and Start Menu shortcut (AppUserModelID com.turbodl.app); the app started by the
 #      installer took over the data (marker), the native-host manifest names the new exe, bin\turbodl.exe is the new
@@ -10,7 +14,8 @@
 # Every failed check is listed; the script exits 1 if there was one.
 param(
   [Parameter(Mandatory)] [string] $ElectronSetup,
-  [Parameter(Mandatory)] [string] $Setup
+  [Parameter(Mandatory)] [string] $Setup,
+  [Parameter(Mandatory)] [string] $App
 )
 $ErrorActionPreference = "Continue"
 
@@ -66,6 +71,42 @@ Write-Host "  Electron's data folder: $($electronFiles -join ', ')"
 Write-Host "  Electron's manifest: $(Get-Content $manifest -Raw)"
 Check ((Processes-In $electronDir "TurboDL").Count -gt 0) "Electron is running (the installer must stop it)"
 
+Write-Host "== 1b. while Electron runs, the new app keeps off its folder (D10)"
+$marker = Join-Path $data "rust-migrated.json"
+$lock = Join-Path $data "lockfile"
+$held = $false
+try {
+  $stream = [IO.File]::Open($lock, 'Open', 'Write', 'ReadWrite, Delete')
+  $stream.Close()
+} catch {
+  $e = $_.Exception
+  while ($e.InnerException) { $e = $e.InnerException }
+  # ERROR_SHARING_VIOLATION (32), as HRESULT 0x80070020
+  $held = ($e.HResult -band 0xFFFF) -eq 32
+  Write-Host "  lockfile: $($e.Message)"
+}
+Check $held "Electron's lockfile can't be opened to write (a sharing violation)"
+$stateFile = Join-Path $data "state.json"
+$stateBefore = if (Test-Path $stateFile) { (Get-FileHash $stateFile).Hash } else { "none" }
+$refusedOut = Join-Path $env:RUNNER_TEMP "turbodl-d10.out"
+$refusedErr = Join-Path $env:RUNNER_TEMP "turbodl-d10.err"
+# an installed run: no TURBODL_USER_DATA, so the folder is %APPDATA%\TurboDL, Electron's (a disposable runner)
+Remove-Item Env:TURBODL_USER_DATA -ErrorAction SilentlyContinue
+$refused = Start-Process -FilePath $App -ArgumentList @("--headless", "--port", "0") -PassThru -RedirectStandardOutput $refusedOut -RedirectStandardError $refusedErr
+$null = $refused.Handle
+$ended = $refused.WaitForExit(60000)
+if (-not $ended) { Stop-Process -Id $refused.Id -Force -ErrorAction SilentlyContinue }
+$said = (Get-Content $refusedErr -Raw -ErrorAction SilentlyContinue) + (Get-Content $refusedOut -Raw -ErrorAction SilentlyContinue)
+Write-Host "  the new app said: $said"
+Check ($ended -and $refused.ExitCode -eq 1) "the new app refused to start (exit $(if ($ended) { $refused.ExitCode } else { 'none: still running' }))"
+Check ($said -like "*The old TurboDL is still running*") "it said the old TurboDL is still running"
+Check (-not (Test-Path $marker)) "no takeover marker"
+Check (-not (Test-Path (Join-Path $data "electron-backup"))) "no electron-backup"
+$stateAfter = if (Test-Path $stateFile) { (Get-FileHash $stateFile).Hash } else { "none" }
+Check ($stateAfter -eq $stateBefore) "state.json unchanged ($stateBefore)"
+Check (Test-Path (Join-Path $data "native-host\turbodl-host.bat")) "Electron's browser launcher is still there"
+Check ((Processes-In $electronDir "TurboDL").Count -gt 0) "Electron still runs"
+
 Write-Host "== 2. the new installer, silent, over the running Electron app"
 $log = Join-Path $env:RUNNER_TEMP "turbodl-install.log"
 Check ((Run-Setup $Setup @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=`"$log`"")) -eq 0) "the installer exited 0"
@@ -91,7 +132,6 @@ $target = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk).TargetPath
 Check ($target -eq $exe) "the shortcut starts $exe ($target)"
 
 Check (Wait-For { (Processes-In $app "turbodl-app").Count -gt 0 } 30) "the installer started the new app"
-$marker = Join-Path $data "rust-migrated.json"
 Check (Wait-For { Test-Path $marker } 60) "the app took over the data folder (rust-migrated.json)"
 if (Test-Path $marker) { Write-Host "  marker: $(Get-Content $marker -Raw)" }
 Check (Wait-For { (Test-Path $manifest) -and ((Get-Content $manifest -Raw | ConvertFrom-Json).path -eq $exe) } 30) "the native-host manifest names $exe"
