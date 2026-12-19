@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=TurboDL
 Comment=Download manager
-Exec=/opt/TurboDL/turbodl-app %U
+Exec=/opt/TurboDL/turbodl-app
 Icon=turbodl-app
 Terminal=false
 Type=Application

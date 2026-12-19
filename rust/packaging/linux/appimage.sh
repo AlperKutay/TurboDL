@@ -21,7 +21,7 @@ cp "$here/LICENSE.ffmpeg.txt" build/ffmpeg-linux/ffmpeg.LICENSE "$appdir/usr/bin
 cp rust/crates/app/assets/fonts/OFL.txt "$appdir/usr/bin/LICENSE.NotoSansSymbols2.txt"
 
 # the AppImage's own desktop entry starts the program inside it
-sed 's|^Exec=.*|Exec=turbodl-app %U|' "$here/turbodl-app.desktop" > "$appdir/turbodl-app.desktop"
+sed 's|^Exec=.*|Exec=turbodl-app|' "$here/turbodl-app.desktop" > "$appdir/turbodl-app.desktop"
 cp "$appdir/turbodl-app.desktop" "$appdir/usr/share/applications/"
 cp "$here/turbodl-app.png" "$appdir/turbodl-app.png"
 cp "$here/turbodl-app.png" "$appdir/usr/share/icons/hicolor/512x512/apps/turbodl-app.png"
