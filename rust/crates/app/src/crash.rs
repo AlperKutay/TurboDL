@@ -1,5 +1,7 @@
 //! The crash log: a panic in a release Windows build has no console, so its message and location
-//! are appended to `<data dir>/crash.log`.
+//! are appended to `<data dir>/crash.log`. What else must be readable without a console (a
+//! takeover of the Electron app's data that failed, a browser or command registration that failed) goes there too
+//! ([`report`]).
 
 use std::io::Write;
 use std::path::Path;
@@ -19,13 +21,31 @@ pub fn format_entry(time: &str, location: &str, message: &str) -> String {
 /// Appends an entry to `<data_dir>/crash.log`; best effort, so a failure is returned for the
 /// caller to ignore.
 pub fn append(data_dir: &Path, location: &str, message: &str) -> std::io::Result<()> {
-    let time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    write_entry(data_dir, &format_entry(&now(), location, message))
+}
+
+/// Appends `message` with a time stamp to `<data_dir>/crash.log`; best effort, as [`append`].
+pub fn append_line(data_dir: &Path, message: &str) -> std::io::Result<()> {
+    write_entry(data_dir, &format!("[{}] {message}\n\n", now()))
+}
+
+/// A failure on stderr and in the crash log (the installed Windows app has no console); best effort.
+pub fn report(data_dir: &Path, message: &str) {
+    eprintln!("{message}");
+    let _ = append_line(data_dir, message);
+}
+
+fn now() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn write_entry(data_dir: &Path, entry: &str) -> std::io::Result<()> {
     let _ = std::fs::create_dir_all(data_dir);
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(data_dir.join(FILE_NAME))?;
-    file.write_all(format_entry(&time, location, message).as_bytes())
+    file.write_all(entry.as_bytes())
 }
 
 /// The panic's message, whichever type it carries.
@@ -73,6 +93,14 @@ second
 "
         ));
         assert!(log.find("first").unwrap() < log.find("second").unwrap());
+    }
+
+    #[test]
+    fn a_reported_failure_is_kept_in_the_log() {
+        let root = tempfile::tempdir().unwrap();
+        report(root.path(), "Could not write the turbodl command: denied");
+        let log = std::fs::read_to_string(root.path().join(FILE_NAME)).unwrap();
+        assert!(log.ends_with("] Could not write the turbodl command: denied\n\n"));
     }
 
     #[test]

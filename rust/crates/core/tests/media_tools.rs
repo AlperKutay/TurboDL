@@ -252,7 +252,7 @@ fn ffmpeg_next_to_the_executable_wins() {
     touch(&exe_dir.join(exe_name()));
     touch(
         &dir.path()
-            .join("apps/desktop/node_modules/ffmpeg-static")
+            .join("node_modules/ffmpeg-static")
             .join(exe_name()),
     );
     assert_eq!(
@@ -269,15 +269,24 @@ fn ffmpeg_dev_locations_are_found_by_walking_up() {
     fs::create_dir_all(&exe_dir).unwrap();
     assert_eq!(ffmpeg_path_within(&exe_dir, Some(root)), None);
 
-    let hoisted = root.join("node_modules/ffmpeg-static").join(exe_name());
-    touch(&hoisted);
-    assert_eq!(ffmpeg_path_within(&exe_dir, Some(root)), Some(hoisted));
+    // the Electron app's copy is not looked at: the checkout's root devDependency is the one
+    touch(
+        &root
+            .join("apps/desktop/node_modules/ffmpeg-static")
+            .join(exe_name()),
+    );
+    assert_eq!(ffmpeg_path_within(&exe_dir, Some(root)), None);
 
-    let pnpm = root
-        .join("apps/desktop/node_modules/ffmpeg-static")
+    let at_root = root.join("node_modules/ffmpeg-static").join(exe_name());
+    touch(&at_root);
+    assert_eq!(ffmpeg_path_within(&exe_dir, Some(root)), Some(at_root));
+
+    // the nearest level wins
+    let nearer = root
+        .join("rust/node_modules/ffmpeg-static")
         .join(exe_name());
-    touch(&pnpm);
-    assert_eq!(ffmpeg_path_within(&exe_dir, Some(root)), Some(pnpm));
+    touch(&nearer);
+    assert_eq!(ffmpeg_path_within(&exe_dir, Some(root)), Some(nearer));
 }
 
 #[test]
@@ -326,9 +335,7 @@ fn dev_builds_walk_up_to_the_checkout_root_only() {
     let (checkout, exe_dir) = checkout_layout(dir.path());
     // the copy above the checkout is never taken
     assert_eq!(ffmpeg_path(&exe_dir, true), None);
-    let dev = checkout
-        .join("apps/desktop/node_modules/ffmpeg-static")
-        .join(exe_name());
+    let dev = checkout.join("node_modules/ffmpeg-static").join(exe_name());
     touch(&dev);
     assert_eq!(ffmpeg_path(&exe_dir, true), Some(dev));
     // the bundled one still wins
@@ -357,7 +364,14 @@ fn ffmpeg_linux_build_beats_ffmpeg_static_at_any_level() {
     let exe_dir = root.join("a/b");
     fs::create_dir_all(&exe_dir).unwrap();
     touch(&exe_dir.join("node_modules/ffmpeg-static/ffmpeg"));
-    let linux = root.join("apps/desktop/build/ffmpeg-linux/ffmpeg");
+    // the Electron app's fetched copy is not looked at
+    touch(&root.join("apps/desktop/build/ffmpeg-linux/ffmpeg"));
+    assert_eq!(
+        ffmpeg_path_within(&exe_dir, Some(root)),
+        Some(exe_dir.join("node_modules/ffmpeg-static/ffmpeg"))
+    );
+    // scripts/fetch-ffmpeg.mjs puts BtbN's build in the checkout's build/ffmpeg-linux
+    let linux = root.join("build/ffmpeg-linux/ffmpeg");
     touch(&linux);
     assert_eq!(ffmpeg_path_within(&exe_dir, Some(root)), Some(linux));
 }

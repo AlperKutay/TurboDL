@@ -9,6 +9,8 @@ pub mod crash;
 pub mod instagram;
 pub mod instagram_browser;
 pub mod instance;
+pub mod lifecycle;
+pub mod migrate;
 pub mod native_host;
 pub mod notify;
 mod paths;

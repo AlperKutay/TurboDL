@@ -197,14 +197,15 @@ impl HttpClient {
 
     /// `idle_timeout` bounds connecting and every wait for data, not the whole transfer.
     pub fn with_idle_timeout(idle_timeout: Duration) -> Self {
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .no_proxy()
-            .connect_timeout(idle_timeout)
-            .read_timeout(idle_timeout)
-            .pool_max_idle_per_host(256)
-            .build()
-            .expect("HTTP client configuration is valid");
+        let client = crate::net::build_client(|| {
+            Client::builder()
+                .redirect(Policy::none())
+                .no_proxy()
+                .connect_timeout(idle_timeout)
+                .read_timeout(idle_timeout)
+                .pool_max_idle_per_host(256)
+        })
+        .expect("HTTP client configuration is valid");
         Self { client }
     }
 

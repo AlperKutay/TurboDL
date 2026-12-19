@@ -1,7 +1,6 @@
 //! Settings (`SettingsModal.tsx`): the Downloads, Browser (with the extension install box),
 //! Instagram, Telegram ([`super::telegram_section`], which saves through its own calls), Command line and System
-//! sections. Until cutover the Command line section says the command comes after the switch from the Electron app
-//! ([`crate::cli_install::INSTALL_CLI_COMMAND`]).
+//! sections.
 //!
 //! As in the TSX the dialog edits a draft of the settings it opened with, and Save sends it to
 //! `AppCore::update_settings` and closes once that answered; Cancel, Escape or the backdrop drop
@@ -185,7 +184,7 @@ impl SettingsForm {
     pub fn cli_view(&self) -> CliView<'_> {
         match &self.cli {
             None => CliView::Reading,
-            Some(cli) if !cli.supported => CliView::Unsupported(cli_install::unsupported_note()),
+            Some(cli) if !cli.supported => CliView::Unsupported(cli_install::UNAVAILABLE),
             Some(cli) if !cli.installed => CliView::Install,
             Some(cli) => CliView::Installed {
                 location: &cli.location,

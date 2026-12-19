@@ -16,7 +16,10 @@ use turbodl_core::api::{
     write_api_file_with,
 };
 use turbodl_core::launch::{Platform, client_launch, launch_spec};
-use turbodl_core::user_data::{other_user_data, user_data_dir_from};
+use turbodl_core::user_data::{
+    DATA_DIR_NAME, DEV_DATA_DIR_NAME, default_data_root, dir_name, other_user_data,
+    user_data_dir_from,
+};
 
 fn launch() -> ApiLaunch {
     ApiLaunch {
@@ -479,8 +482,40 @@ fn the_hidden_client_launch_is_the_native_hosts_launch() {
 
 // ---- the data folder ----
 
+/// The Electron app's folder name for release builds; debug builds (`cargo run`, the tests' binaries) have their own
+/// (D11), so a dev run never takes the installed app's data, lock or port settings.
 #[test]
-fn the_data_folder_is_turbodl_user_data_else_the_previews_own() {
+fn the_folder_is_turbodl_and_debug_builds_have_their_own() {
+    assert_eq!(dir_name(false), "TurboDL");
+    assert_eq!(dir_name(true), "TurboDL-dev");
+    assert_eq!(DATA_DIR_NAME, "TurboDL");
+    assert_eq!(DEV_DATA_DIR_NAME, "TurboDL-dev");
+}
+
+/// The config dir, as Electron's `userData` (`%APPDATA%`, `~/Library/Application Support`, and on Linux
+/// `$XDG_CONFIG_HOME` or `~/.config`, which the Python client and the GE75 bot's mount expect).
+#[test]
+fn the_folder_lives_where_electron_keeps_its_user_data() {
+    let root = default_data_root().expect("a config dir");
+    #[cfg(windows)]
+    assert_eq!(root, PathBuf::from(std::env::var_os("APPDATA").unwrap()));
+    #[cfg(unix)]
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    #[cfg(target_os = "macos")]
+    assert_eq!(root, home.join("Library").join("Application Support"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // GE75's bot mounts ~/.config/TurboDL; an absolute $XDG_CONFIG_HOME wins, a relative one is ignored
+        let xdg = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute());
+        assert_eq!(root, xdg.unwrap_or_else(|| home.join(".config")));
+    }
+}
+
+#[test]
+fn the_data_folder_is_turbodl_user_data_else_this_builds_own() {
+    let name = dir_name(cfg!(debug_assertions));
     let base = PathBuf::from("base");
     assert_eq!(
         user_data_dir_from(Some(OsString::from("custom")), Some(base.clone())),
@@ -488,45 +523,44 @@ fn the_data_folder_is_turbodl_user_data_else_the_previews_own() {
     );
     assert_eq!(
         user_data_dir_from(None, Some(base.clone())),
-        base.join("TurboDL-rust")
+        base.join(name)
     );
     // an empty variable is unset
     assert_eq!(
         user_data_dir_from(Some(OsString::new()), Some(base.clone())),
-        base.join("TurboDL-rust")
+        base.join(name)
     );
-    // no data dir on this system: the temp folder
+    // no config dir on this system: the temp folder
     assert_eq!(
         user_data_dir_from(None, None),
-        std::env::temp_dir().join("TurboDL-rust")
+        std::env::temp_dir().join(name)
     );
 }
 
-/// A client started the app with `TURBODL_USER_DATA` naming the preview's own folder (as the README once suggested):
-/// that is the normal app, not a test run with its own folder.
+/// A client started the app with `TURBODL_USER_DATA` naming the app's own folder: that is the normal app, not a test
+/// run with its own folder.
 #[test]
 fn only_a_turbodl_user_data_naming_another_folder_is_another_data_folder() {
+    let name = dir_name(cfg!(debug_assertions));
     let root = tempfile::tempdir().unwrap();
     let base = root.path().join("data");
-    std::fs::create_dir_all(base.join("TurboDL-rust")).unwrap();
+    std::fs::create_dir_all(base.join(name)).unwrap();
     let other = |var: Option<&std::ffi::OsStr>| {
         other_user_data(var.map(OsString::from), Some(base.clone()))
     };
     assert!(!other(None));
     assert!(!other(Some("".as_ref())));
-    assert!(!other(Some(base.join("TurboDL-rust").as_os_str())));
+    assert!(!other(Some(base.join(name).as_os_str())));
     // the same folder spelt otherwise
-    assert!(!other(Some(
-        base.join(".").join("TurboDL-rust").as_os_str()
-    )));
-    let mut slash = base.join("TurboDL-rust").into_os_string();
+    assert!(!other(Some(base.join(".").join(name).as_os_str())));
+    let mut slash = base.join(name).into_os_string();
     slash.push(std::path::MAIN_SEPARATOR_STR);
     assert!(!other(Some(&slash)));
     assert!(other(Some(root.path().join("t").as_os_str())));
     assert!(other(Some(base.as_os_str())));
     // not there yet: compared as written
     assert!(!other_user_data(
-        Some(OsString::from(base.join("gone").join("TurboDL-rust"))),
+        Some(OsString::from(base.join("gone").join(name))),
         Some(base.join("gone"))
     ));
     assert!(other_user_data(
@@ -535,7 +569,23 @@ fn only_a_turbodl_user_data_naming_another_folder_is_another_data_folder() {
     ));
     // Windows paths ignore case
     #[cfg(windows)]
-    assert!(!other(Some(base.join("turbodl-RUST").as_os_str())));
+    assert!(!other(Some(base.join(name.to_uppercase()).as_os_str())));
+}
+
+/// A debug build pointed at the installed app's folder is a run with a folder of its own (no keyring, no login item,
+/// no native host or command install): only a release build is the installed app there.
+#[test]
+fn a_debug_build_on_the_installed_apps_folder_is_another_data_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let release = root.path().join(DATA_DIR_NAME);
+    std::fs::create_dir_all(&release).unwrap();
+    assert_eq!(
+        other_user_data(
+            Some(release.into_os_string()),
+            Some(root.path().to_path_buf())
+        ),
+        cfg!(debug_assertions)
+    );
 }
 
 /// The app a client starts gets a session of its own (TS `detached: true`, Python `start_new_session`): it leaves the

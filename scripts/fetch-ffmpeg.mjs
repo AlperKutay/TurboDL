@@ -1,8 +1,11 @@
-// Linux only: puts BtbN's FFmpeg build (https://github.com/BtbN/FFmpeg-Builds) in build/ffmpeg-linux/ffmpeg.
+// Linux only: puts BtbN's FFmpeg build (https://github.com/BtbN/FFmpeg-Builds) in build/ffmpeg-linux/ffmpeg at the
+// checkout's root, where debug builds of the Rust app find it and the Linux packages take it from. Windows and macOS
+// use ffmpeg-static, the root package's devDependency (node_modules/ffmpeg-static after `pnpm install`).
 // ffmpeg-static's Linux binary links an old glibc statically, and that glibc still loads the system's gconv and NSS
 // modules at run time: it crashes on every MPEG-TS (HLS) input with glibc 2.39 or newer, and on any http://<hostname>.
 // BtbN's build links glibc dynamically (the system's) and everything else statically.
-// The archive's SHA-256 must match the release's checksums.sha256. Does nothing when the binary is already there and runs.
+// The archive's SHA-256 must match the release's checksums.sha256. Its GPL text goes next to the binary as ffmpeg.LICENSE.
+// Does nothing when the binary is already there and runs and its licence is there.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
@@ -17,6 +20,8 @@ const ASSET = "ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz";
 
 const outDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "build", "ffmpeg-linux");
 const target = path.join(outDir, "ffmpeg");
+// the GPL text from BtbN's archive, shipped next to the binary
+const licence = path.join(outDir, "ffmpeg.LICENSE");
 
 const runs = (file) => existsSync(file) && spawnSync(file, ["-version"], { timeout: 20000 }).status === 0;
 const firstLine = (file) => (spawnSync(file, ["-version"], { encoding: "utf8", timeout: 20000 }).stdout ?? "").split("\n")[0];
@@ -45,7 +50,7 @@ async function download(dir) {
 
 async function main() {
   if (process.platform !== "linux") return;
-  if (runs(target)) {
+  if (runs(target) && existsSync(licence)) {
     console.log(`ffmpeg-linux: ${firstLine(target)} (already there)`);
     return;
   }
@@ -65,7 +70,11 @@ async function main() {
     const res = spawnSync("tar", ["-xJf", got.archive, "-C", tmp, "--strip-components=2", "--wildcards", "*/bin/ffmpeg"], { encoding: "utf8" });
     const extracted = path.join(tmp, "ffmpeg");
     if (res.status !== 0 || !existsSync(extracted)) throw new Error(`tar could not extract bin/ffmpeg: ${res.stderr || res.error}`);
+    const text = spawnSync("tar", ["-xJf", got.archive, "-C", tmp, "--strip-components=1", "--wildcards", "*/LICENSE.txt"], { encoding: "utf8" });
+    const extractedLicence = path.join(tmp, "LICENSE.txt");
+    if (text.status !== 0 || !existsSync(extractedLicence)) throw new Error(`tar could not extract LICENSE.txt: ${text.stderr || text.error}`);
     mkdirSync(outDir, { recursive: true });
+    copyFileSync(extractedLicence, licence);
     copyFileSync(extracted, `${target}.part`);
     chmodSync(`${target}.part`, 0o755);
     renameSync(`${target}.part`, target);

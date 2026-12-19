@@ -21,7 +21,12 @@ struct App {
 
 impl App {
     fn start(data: &Path, port: u16) -> App {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_turbodl-app"))
+        App::start_by(Command::new(env!("CARGO_BIN_EXE_turbodl-app")), data, port)
+    }
+
+    /// `command` (the app, or a program that runs it) with the app's arguments.
+    fn start_by(mut command: Command, data: &Path, port: u16) -> App {
+        let mut child = command
             .args(["--headless", "--port", &port.to_string()])
             .env("TURBODL_USER_DATA", data)
             .stdout(Stdio::piped())
@@ -225,6 +230,172 @@ fn read_statuses(state: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// D8: `systemctl stop` (SIGTERM) and a closed terminal (SIGHUP) end a headless run on the quit path, as Ctrl-C
+/// does: a download in flight is saved as queued (a kill would leave the periodic save's "downloading"), the pid file
+/// goes and the exit code is 0 (a kill by the signal has none).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_and_sighup_quit_on_the_quit_path() {
+    for signal in ["TERM", "HUP"] {
+        let server = TestServer::start().await;
+        server.set_file(
+            "/slow.bin",
+            FileSpec {
+                throttle_bytes_per_sec: Some(100_000),
+                ..FileSpec::new(vec![7u8; 5_000_000])
+            },
+        );
+        let base = tempfile::tempdir().unwrap();
+        let data = data_dir_with_settings(base.path(), r#", "confirmBeforeDownload": false"#);
+        let mut app = App::start(data.path(), 0);
+        let port = app.port.expect("the app prints its port");
+        let (status, _) = post_download(
+            port,
+            serde_json::json!({"url": server.url("/slow.bin"), "source": "intercept"}),
+        )
+        .await;
+        assert_eq!(status, 202);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.bytes_sent() < 1000 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(server.bytes_sent() >= 1000, "the download never started");
+
+        let sent = Command::new("kill")
+            .args(["-s", signal, &app.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let exit = loop {
+            if let Some(exit) = app.child.try_wait().unwrap() {
+                break exit;
+            }
+            assert!(Instant::now() < deadline, "SIG{signal}: still running");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(exit.code(), Some(0), "SIG{signal}: {}", app.stderr_text());
+        assert!(
+            !data.path().join(turbodl_app::instance::PID_FILE).exists(),
+            "SIG{signal}: the pid file stayed"
+        );
+        assert_eq!(
+            read_statuses(&data.path().join("state.json")),
+            ["queued"],
+            "SIG{signal}"
+        );
+        server.close().await;
+    }
+}
+
+/// `nohup turbodl-app --headless &`: a hangup the app was started ignoring stays ignored (only SIGTERM ends it).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hangup_ignored_at_start_stays_ignored() {
+    let base = tempfile::tempdir().unwrap();
+    let data = data_dir_with_settings(base.path(), "");
+    let mut command = Command::new("nohup");
+    command
+        .arg(env!("CARGO_BIN_EXE_turbodl-app"))
+        .stdin(Stdio::null());
+    let mut app = App::start_by(command, data.path(), 0);
+    assert!(app.port.is_some(), "{}", app.stderr_text());
+    // nohup runs the app in its own process
+    let pid = app.child.id().to_string();
+    let kill = |signal: &str| {
+        let sent = Command::new("kill")
+            .args(["-s", signal, &pid])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+    };
+    kill("HUP");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        app.child.try_wait().unwrap().is_none(),
+        "SIGHUP ended an app started under nohup"
+    );
+    kill("TERM");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let exit = loop {
+        if let Some(exit) = app.child.try_wait().unwrap() {
+            break exit;
+        }
+        assert!(Instant::now() < deadline, "SIGTERM: still running");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(exit.code(), Some(0), "{}", app.stderr_text());
+}
+
+/// A test run (`TURBODL_USER_DATA` naming a folder of its own) reaches nothing outside its data folder: no browser
+/// manifests (`native-host/`), no copied command (`bin/`), no login item. On Unix the login item and the browsers'
+/// folders live under `$HOME`/`$XDG_CONFIG_HOME`, so a temp home catches a slip there, with launch at login on; on
+/// Windows they would be the real registry, so there it stays off and the gate itself is pinned in
+/// `tests/lifecycle.rs`. CI's `cargo test --release` runs this against the release binary too. A folder an Electron
+/// app used is not taken over either (no marker, its sealed files where they were): only the installed app does that.
+#[test]
+fn a_test_run_reaches_nothing_outside_its_data_folder() {
+    let base = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let extra = if cfg!(unix) {
+        r#", "launchAtLogin": true"#
+    } else {
+        ""
+    };
+    let data = data_dir_with_settings(base.path(), extra);
+    std::fs::write(data.path().join("Local State"), "{}").unwrap();
+    std::fs::write(data.path().join("instagram-session.bin"), b"v10sealed").unwrap();
+    std::fs::write(data.path().join("telegram-token.bin"), b"v10sealed").unwrap();
+    #[allow(unused_mut)]
+    let mut command = Command::new(env!("CARGO_BIN_EXE_turbodl-app"));
+    #[cfg(unix)]
+    command
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"));
+    // every start-up step (login item, native host, command copy) runs before the listening line
+    let app = App::start_by(command, data.path(), 0);
+    assert!(app.port.is_some(), "{}", app.stderr_text());
+    for name in [
+        "native-host",
+        "bin",
+        "rust-migrated.json",
+        "electron-backup",
+    ] {
+        assert!(!data.path().join(name).exists(), "{name} written");
+    }
+    for sealed in ["instagram-session.bin", "telegram-token.bin"] {
+        assert_eq!(
+            std::fs::read(data.path().join(sealed)).unwrap(),
+            b"v10sealed",
+            "{sealed}"
+        );
+    }
+    let mut found = Vec::new();
+    let mut dirs = vec![home.path().to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && [
+                    "turbodl.desktop",
+                    "com.turbodl.app.plist",
+                    "com.turbodl.host.json",
+                ]
+                .contains(&name)
+            {
+                found.push(path);
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "written outside the data folder: {found:?}"
+    );
+    drop(app);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn busy_port_reports_bridge_error() {
     let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -237,6 +408,57 @@ async fn busy_port_reports_bridge_error() {
     assert!(app.child.try_wait().unwrap().is_none(), "still running");
     let err = app.stderr_text();
     assert!(err.contains("Bridge failed"), "stderr: {err}");
+}
+
+/// A system without a CA store (a bare Linux without `ca-certificates`; here an empty `SSL_CERT_FILE` and
+/// `SSL_CERT_DIR`, which take the system's place): the app starts on TurboDL's own roots and says so, and the
+/// command still reaches it, quietly.
+#[cfg(target_os = "linux")]
+#[test]
+fn starts_and_answers_the_command_without_a_ca_store() {
+    let certs = tempfile::tempdir().unwrap();
+    let empty = certs.path().join("none.pem");
+    std::fs::write(&empty, "").unwrap();
+    let no_store = |command: &mut Command| {
+        command
+            .env("SSL_CERT_FILE", &empty)
+            .env("SSL_CERT_DIR", certs.path());
+    };
+    let base = tempfile::tempdir().unwrap();
+    let data = data_dir_with_settings(base.path(), "");
+    let mut app_command = Command::new(env!("CARGO_BIN_EXE_turbodl-app"));
+    no_store(&mut app_command);
+    let mut app = App::start_by(app_command, data.path(), 0);
+    assert!(app.port.is_some(), "stderr: {}", app.stderr_text());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(app.child.try_wait().unwrap().is_none(), "still running");
+    assert!(
+        app.stderr_text()
+            .contains(turbodl_core::net::NO_SYSTEM_CERTIFICATES),
+        "stderr: {}",
+        app.stderr_text()
+    );
+
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_turbodl"));
+    no_store(&mut cli);
+    let out = cli
+        .args(["list", "--json"])
+        .env("TURBODL_USER_DATA", data.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // no jobs: one JSON line per job, so none
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "");
+    // it speaks plain HTTP to the app: no note about HTTPS roots on every command
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains(turbodl_core::net::NO_SYSTEM_CERTIFICATES),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

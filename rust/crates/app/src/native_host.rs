@@ -10,8 +10,8 @@
 //! The messages are a 4-byte little-endian length and that many bytes of UTF-8 JSON, on stdin and
 //! stdout. Stdout carries only the answer's frame.
 //!
-//! [`registration`] writes the manifests that point the browsers at this exe; `main` keeps it off
-//! until cutover (the installed Electron TurboDL owns `com.turbodl.host` until then).
+//! [`registration`] writes the manifests that point the browsers at this exe; `main` registers them
+//! at every start of an installed app (a release build, not a test run), as TS did.
 
 pub mod registration;
 

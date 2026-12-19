@@ -79,7 +79,7 @@ fn recognises_a_start_by_chromium_or_firefox() {
     ])));
     // Firefox: the manifest's path and the add-on id
     assert!(is_browser_launch(&args(&[
-        r"C:\Users\a\AppData\Roaming\TurboDL-rust\native-host\firefox\com.turbodl.host.json",
+        r"C:\Users\a\AppData\Roaming\TurboDL\native-host\firefox\com.turbodl.host.json",
         "turbodl@turbodl.app"
     ])));
     assert!(!is_browser_launch(&args(&[])));

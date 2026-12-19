@@ -11,7 +11,7 @@ use turbodl_core::settings::Settings;
 
 fn settings() -> Settings {
     Settings {
-        base_dir: "C:/dl/TurboDL-rust".to_string(),
+        base_dir: "C:/dl/TurboDL".to_string(),
         capture_extensions: vec!["zip".into(), "rar".into(), "mp4".into()],
         min_capture_size: 1500,
         ..Settings::defaults(Path::new("C:/dl"))
@@ -29,7 +29,7 @@ fn patch(form: &mut SettingsForm) -> serde_json::Value {
 fn shows_the_settings_as_the_tsx_does() {
     let s = settings();
     let form = SettingsForm::new(&s);
-    assert_eq!(form.base_dir, "C:/dl/TurboDL-rust");
+    assert_eq!(form.base_dir, "C:/dl/TurboDL");
     assert_eq!(form.max_connections, s.max_connections.to_string());
     assert_eq!(form.max_concurrent, s.max_concurrent.to_string());
     assert_eq!(form.extensions, "zip rar mp4");
@@ -244,12 +244,12 @@ fn save_asks_once_and_finish_closes() {
 #[test]
 fn browse_starts_in_the_folder_and_takes_the_pick() {
     let mut form = SettingsForm::new(&settings());
-    assert_eq!(form.start_pick(), Some("C:/dl/TurboDL-rust".to_string()));
+    assert_eq!(form.start_pick(), Some("C:/dl/TurboDL".to_string()));
     assert!(form.is_picking());
     assert_eq!(form.start_pick(), None);
     form.picked(None);
     assert!(!form.is_picking());
-    assert_eq!(form.base_dir, "C:/dl/TurboDL-rust");
+    assert_eq!(form.base_dir, "C:/dl/TurboDL");
     form.start_pick();
     form.picked(Some(PathBuf::from("D:/x")));
     assert_eq!(form.base_dir, PathBuf::from("D:/x").to_string_lossy());
@@ -281,15 +281,15 @@ fn cli(installed: bool, on_path: Option<bool>) -> CliStatus {
 }
 
 #[test]
-fn the_command_line_section_says_the_command_comes_after_the_switch() {
+fn the_command_line_section_says_the_command_comes_with_the_installed_app() {
     let mut form = SettingsForm::new(&settings());
     // nothing until the status is read (TS `cli` null)
     assert_eq!(form.cli_view(), CliView::Reading);
     form.cli_read(CliStatus::default());
-    // until cutover: the preview's archive has the command, the PATH install comes with the switch
+    // TS: a dev or test run can't install it
     assert_eq!(
         form.cli_view(),
-        CliView::Unsupported("Available after the switch from the Electron app.")
+        CliView::Unsupported("Available in the installed app.")
     );
     assert_eq!(form.cli_error(), "");
 }

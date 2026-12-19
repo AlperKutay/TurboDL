@@ -9,9 +9,9 @@
 //!   `WM_SETTINGCHANGE`); macOS links `/usr/local/bin/turbodl` behind the administrator prompt; Linux links
 //!   `~/.local/bin/turbodl`. Everything outside this process goes through [`CliSystem`], so tests use a fake.
 //!
-//! Until cutover (map D3) [`INSTALL_CLI_COMMAND`] is false: the preview never copies the command or touches the
-//! PATH, and Settings says the command comes after the switch from the Electron app ([`unsupported_note`]). The
-//! command ships in the preview's archive and runs from its folder.
+//! [`write_cli_command`] and the system's deps are used only by an installed app: the real [`CliSystem`] is in the
+//! binary (`system_cli`), and `main` builds it ([`CliDeps::of_this_machine`]) only for an installed app; anything else
+//! says the command comes with the installed app ([`UNAVAILABLE`]).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,10 +21,6 @@ use std::time::{Duration, Instant};
 
 use turbodl_core::launch::Platform;
 
-/// Off until cutover: a `turbodl` on the PATH would shadow the Electron app's command (and PyPI's unrelated
-/// `turbodl`). `main` copies the command and Settings installs it only when this is on.
-pub const INSTALL_CLI_COMMAND: bool = false; // until cutover
-
 /// The command's file name, in the app's folder and in `<data dir>/bin`.
 pub const COMMAND_FILE: &str = if cfg!(windows) {
     "turbodl.exe"
@@ -33,8 +29,8 @@ pub const COMMAND_FILE: &str = if cfg!(windows) {
 };
 
 const LINK: &str = "/usr/local/bin/turbodl";
-const UNAVAILABLE: &str = "Available in the installed app.";
-const GATED: &str = "Available after the switch from the Electron app.";
+/// What Settings says when the command can't be installed from this app (debug builds and test runs).
+pub const UNAVAILABLE: &str = "Available in the installed app.";
 const UNREADABLE: &str = "Couldn't read your PATH; nothing was changed.";
 const NOT_OURS: &str = "~/.local/bin/turbodl belongs to another program.";
 const TIMED_OUT: &str = "Timed out.";
@@ -43,16 +39,6 @@ const TIMED_OUT: &str = "Timed out.";
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// osascript waits for a person typing a password.
 pub const ADMIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-
-/// What Settings says when the command can't be installed from this app: after the switch while
-/// [`INSTALL_CLI_COMMAND`] is off, else "Available in the installed app." (debug builds and test runs).
-pub fn unsupported_note() -> &'static str {
-    if INSTALL_CLI_COMMAND {
-        UNAVAILABLE
-    } else {
-        GATED
-    }
-}
 
 /// Where [`write_cli_command`] put the command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -526,146 +512,19 @@ pub fn run(file: &Path, args: &[&str], timeout: Duration) -> Result<String, CliE
     }
 }
 
-/// The real registry, `WM_SETTINGCHANGE`, osascript and file system (TS `realCliDeps`). Only [`SystemCli::deps`]
-/// makes one, and its deps say "not supported" while [`INSTALL_CLI_COMMAND`] is off: nothing reaches the system
-/// before cutover, whoever builds them.
-pub struct SystemCli(());
-
-impl SystemCli {
-    /// The deps for this machine: the data folder, `$HOME`, `$PATH`; supported when `supported` says so (an
-    /// installed app) and [`INSTALL_CLI_COMMAND`] is on.
-    pub fn deps(user_data_dir: &Path, supported: bool) -> CliDeps {
+impl CliDeps {
+    /// This machine's deps over `system`: supported (`main` makes them only for an installed app, with the real
+    /// system, which only the binary can build), this OS, the data folder, `$HOME` and `$PATH`.
+    pub fn of_this_machine(user_data_dir: &Path, system: Arc<dyn CliSystem>) -> CliDeps {
         CliDeps {
             platform: Platform::current(),
             user_data_dir: user_data_dir.to_string_lossy().into_owned(),
-            supported: supported && INSTALL_CLI_COMMAND,
+            supported: true,
             home_dir: dirs::home_dir()
                 .map(|home| home.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             path_env: std::env::var("PATH").unwrap_or_default(),
-            system: Arc::new(SystemCli(())),
+            system,
         }
-    }
-}
-
-#[cfg(windows)]
-fn environment_key(flags: u32) -> io::Result<winreg::RegKey> {
-    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-        .open_subkey_with_flags("Environment", flags)
-}
-
-impl CliSystem for SystemCli {
-    #[cfg(windows)]
-    fn read_user_path(&self) -> Result<Option<UserPath>, String> {
-        let key = environment_key(winreg::enums::KEY_READ).map_err(|err| err.to_string())?;
-        match key.get_raw_value("Path") {
-            Ok(value) => decode_user_path(value.vtype as u32, &value.bytes)
-                .map(Some)
-                .ok_or_else(|| "not a text value".to_string()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err.to_string()),
-        }
-    }
-
-    #[cfg(not(windows))]
-    fn read_user_path(&self) -> Result<Option<UserPath>, String> {
-        Err("Windows only".to_string())
-    }
-
-    #[cfg(windows)]
-    fn write_user_path(&self, path: &UserPath) -> Result<(), CliError> {
-        use winreg::enums::RegType;
-        let (_, bytes) = encode_user_path(path);
-        let vtype = match path.kind {
-            RegKind::Sz => RegType::REG_SZ,
-            RegKind::ExpandSz => RegType::REG_EXPAND_SZ,
-        };
-        let failed = |err: io::Error| CliError::Failed {
-            stderr: err.to_string(),
-            message: err.to_string(),
-        };
-        let key = environment_key(winreg::enums::KEY_SET_VALUE).map_err(failed)?;
-        key.set_raw_value(
-            "Path",
-            &winreg::RegValue {
-                bytes: bytes.into(),
-                vtype,
-            },
-        )
-        .map_err(failed)
-    }
-
-    #[cfg(not(windows))]
-    fn write_user_path(&self, _path: &UserPath) -> Result<(), CliError> {
-        Err(io::Error::from(io::ErrorKind::Unsupported).into())
-    }
-
-    #[cfg(windows)]
-    fn broadcast(&self) -> Result<(), String> {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
-        };
-        let area: Vec<u16> = "Environment\0".encode_utf16().collect();
-        let mut result = 0usize;
-        // SAFETY: `area` is a NUL-terminated UTF-16 string that outlives the call; `result` is a valid out pointer.
-        let sent = unsafe {
-            SendMessageTimeoutW(
-                HWND_BROADCAST,
-                WM_SETTINGCHANGE,
-                0,
-                area.as_ptr() as isize,
-                SMTO_ABORTIFHUNG,
-                5000,
-                &mut result,
-            )
-        };
-        if sent == 0 {
-            Err(io::Error::last_os_error().to_string())
-        } else {
-            Ok(())
-        }
-    }
-
-    #[cfg(not(windows))]
-    fn broadcast(&self) -> Result<(), String> {
-        Ok(())
-    }
-
-    fn run_admin(&self, command: &str) -> Result<(), CliError> {
-        let quoted = command.replace('\\', r"\\").replace('"', "\\\"");
-        let script = format!("do shell script \"{quoted}\" with administrator privileges");
-        run(Path::new("osascript"), &["-e", &script], ADMIN_TIMEOUT).map(drop)
-    }
-
-    fn link_target(&self, file: &str) -> Option<String> {
-        std::fs::read_link(file)
-            .ok()
-            .map(|target| target.to_string_lossy().into_owned())
-    }
-
-    fn exists(&self, file: &str) -> bool {
-        std::fs::symlink_metadata(file).is_ok()
-    }
-
-    #[cfg(unix)]
-    fn symlink(&self, target: &str, file: &str) -> io::Result<()> {
-        if let Some(parent) = Path::new(file).parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        // installing again over our own link: symlink won't overwrite
-        match std::fs::remove_file(file) {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-            _ => {}
-        }
-        std::os::unix::fs::symlink(target, file)
-    }
-
-    #[cfg(not(unix))]
-    fn symlink(&self, _target: &str, _file: &str) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-
-    fn unlink(&self, file: &str) -> io::Result<()> {
-        std::fs::remove_file(file)
     }
 }

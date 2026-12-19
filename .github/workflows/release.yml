@@ -1,7 +1,9 @@
 name: Release
 
-# Pushing a tag like v0.3.0 builds the Windows, macOS and Linux installers, the Firefox add-on and the Rust preview
-# and publishes them as a GitHub release. Run by hand, it only builds them (a dry run, nothing published).
+# Pushing a tag like v0.14.0 tests and builds TurboDL (rust/) for Windows, macOS (Apple Silicon and Intel) and Linux,
+# packages, signs and checks it, builds the Firefox add-on, and publishes them as a GitHub release. Run by hand, it does
+# the same without publishing (a dry run; its packages carry <version>+dev.<run>). Every step gates: a failing test or
+# check fails the run, and nothing is published unless every job succeeded.
 on:
   push:
     tags: ["v*"]
@@ -10,25 +12,80 @@ on:
 permissions:
   contents: write
 
+env:
+  # the Electron TurboDL the Windows and Linux packages are tested over
+  ELECTRON_RELEASE: https://github.com/AlperKutay/TurboDL/releases/download/v0.13.0
+
 jobs:
   build:
+    name: build (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest # x64 .exe
-            files: apps/desktop/release/*.exe
-          - os: macos-15 # Apple Silicon .dmg
-            files: apps/desktop/release/*.dmg
-          - os: macos-15-intel # Intel .dmg
-            files: apps/desktop/release/*.dmg
-          - os: ubuntu-latest # x64 .deb and AppImage
+          - os: windows-latest # x64 installer
+            label: windows
+            files: packaging-out/*.exe
+          - os: macos-15 # Apple Silicon dmg
+            label: macos-arm64
+            arch: arm64
+            cpu: arm64
+            files: packaging-out/*.dmg
+          - os: macos-15-intel # Intel dmg
+            label: macos-intel
+            arch: x64
+            cpu: x86_64
+            files: packaging-out/*.dmg
+          # GE75's release: the .deb needs glibc 2.35 or newer
+          - os: ubuntu-22.04 # x64 .deb and AppImage
+            label: linux
             files: |
-              apps/desktop/release/*.deb
-              apps/desktop/release/*.AppImage
+              packaging-out/*.deb
+              packaging-out/*.AppImage
     runs-on: ${{ matrix.os }}
+    # the Intel Mac builds for ~50 minutes before testing
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
+      # a tag must name the version in rust/Cargo.toml; a dry run's packages say what they are
+      - name: Version
+        shell: bash
+        run: |
+          crate="$(sed -n 's/^version = "\(.*\)"$/\1/p' rust/Cargo.toml | head -1)"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "$GITHUB_REF_NAME" = "v$crate" ] || { echo "The tag $GITHUB_REF_NAME is not v$crate (rust/Cargo.toml)" >&2; exit 1; }
+            version="$crate"
+          else
+            version="$crate+dev.$GITHUB_RUN_NUMBER"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "Packages: $version"
+      - name: Rust toolchain
+        run: rustup update stable && rustup default stable
+      # The windowing, GL and Wayland/X11 libraries are loaded at run time, so the build needs only a C compiler,
+      # cmake (both on the runners; aws-lc-sys) and the headers below. The tray is D-Bus (ksni), not GTK.
+      - name: Linux packages for the build and the checks
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config cmake libxkbcommon-dev libwayland-dev xvfb libfuse2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          cache-on-failure: true
+      # A fresh runner's first Chrome start builds its caches and can take longer than the app's 10 s start limit:
+      # start it once so the real-browser tests don't time out on it.
+      - name: Warm up Chrome
+        if: runner.os == 'Linux'
+        run: timeout 120 google-chrome --headless=new --no-sandbox --disable-gpu --dump-dom about:blank > /dev/null || true
+      - name: Test
+        working-directory: rust
+        timeout-minutes: 90
+        run: cargo test --release
+      # both programs of the package: the app and the turbodl command
+      - name: Build
+        working-directory: rust
+        run: cargo build --release -p turbodl-app
       - uses: pnpm/action-setup@v4
         with:
           version: 11.1.3
@@ -36,60 +93,112 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      # ffmpeg-static (Windows, macOS) comes with the install
       - run: pnpm install --frozen-lockfile
-      # Linux: BtbN's ffmpeg, which uses the system's glibc (ffmpeg-static's crashes there); the unit tests use it too
+      # Linux: BtbN's ffmpeg, which uses the system's glibc (ffmpeg-static's crashes there), with its licence
       - name: Linux ffmpeg
         if: runner.os == 'Linux'
-        run: node apps/desktop/scripts/fetch-ffmpeg-linux.mjs
-      - name: Unit tests
-        run: pnpm test
-        continue-on-error: true
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Python client tests
-        run: pnpm test:python
-        continue-on-error: true
-      - run: pnpm build
-      # macOS: signed with the Developer ID certificate and notarized by Apple when the secrets are set (ad hoc otherwise)
-      - name: Apple's notarization key
-        if: runner.os == 'macOS'
-        env:
-          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
-        run: |
-          if [ -n "$APPLE_API_KEY_P8" ]; then
-            printf '%s' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8"
-            echo "APPLE_API_KEY=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
-          fi
-      - name: Build the installer
-        run: pnpm --filter @turbodl/desktop exec electron-builder --config electron-builder.config.cjs --publish never
-        env:
-          # electron-builder signs only with discovery on: on for macOS with the certificate, off elsewhere
-          CSC_IDENTITY_AUTO_DISCOVERY: ${{ runner.os == 'macOS' && secrets.MAC_CERT_P12 != '' && 'true' || 'false' }}
-          CSC_LINK: ${{ runner.os == 'macOS' && secrets.MAC_CERT_P12 || '' }}
-          CSC_KEY_PASSWORD: ${{ runner.os == 'macOS' && secrets.MAC_CERT_PASSWORD || '' }}
-          APPLE_API_KEY_ID: ${{ runner.os == 'macOS' && secrets.APPLE_API_KEY_ID || '' }}
-          APPLE_API_ISSUER: ${{ runner.os == 'macOS' && secrets.APPLE_API_ISSUER || '' }}
-      # Linux: the .deb's contents, the packaged ffmpeg (HLS join, http://localhost), and the AppImage's Node mode, bridge
-      # and api.json (no e2e on any platform here). A failure fails the job, so the release does not publish.
-      - name: Check the Linux packages
+        run: node scripts/fetch-ffmpeg.mjs
+      - run: pnpm --filter @turbodl/extension build
+      # the extension's, the shared package's and the Python client's tests (once, on Linux)
+      - name: Extension, shared and Python client tests
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb
-          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2
-          xvfb-run -a pnpm --filter @turbodl/desktop smoke:packaged
-      - name: Check the Mac app's signature, notarization and Gatekeeper
-        if: runner.os == 'macOS' && env.APPLE_API_KEY != ''
+          pnpm test
+          pnpm test:python
+
+      # --- Windows: the installer, then its runner test over the Electron app (this runner only) ---
+      - name: Installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./rust/packaging/windows/package.ps1 -Version $env:VERSION -OutDir packaging-out
+      - name: Runner test (Electron 0.13.0 and the new app refused beside it, then the new installer, an update, the uninstall)
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          app="$(ls -d apps/desktop/release/mac*/TurboDL.app | head -1)"
-          codesign --verify --deep --strict --verbose=1 "$app"
-          xcrun stapler validate "$app"
-          spctl --assess --type execute --verbose "$app"
+          New-Item -ItemType Directory -Force packaging-in | Out-Null
+          Invoke-WebRequest "$env:ELECTRON_RELEASE/TurboDL-Setup-0.13.0.exe" -OutFile packaging-in/TurboDL-Setup-0.13.0.exe
+          ./rust/packaging/windows/test-installer.ps1 -ElectronSetup (Resolve-Path packaging-in/TurboDL-Setup-0.13.0.exe) -Setup (Resolve-Path "packaging-out/TurboDL-Setup-$env:VERSION.exe") -ReleaseApp (Resolve-Path rust/target/release/turbodl-app.exe)
+
+      # --- macOS: the bundle, signed and notarized (Developer ID, the repository's secrets), the dmg, the checks ---
+      - name: Bundle
+        if: runner.os == 'macOS'
+        run: bash rust/packaging/macos/bundle.sh "$VERSION" packaging-out ${{ matrix.cpu }}
+      - name: Sign, notarize, dmg
+        if: runner.os == 'macOS'
+        env:
+          MAC_CERT_P12: ${{ secrets.MAC_CERT_P12 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: bash rust/packaging/macos/package.sh "$VERSION" packaging-out ${{ matrix.arch }}
+      # a release ships only notarized dmgs; a dry run without the secrets is signed ad hoc
+      - name: Check (signature, tickets, Gatekeeper, layout, start)
+        if: runner.os == 'macOS'
+        run: |
+          notarized="$(cat packaging-out/notarized)"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$notarized" != yes ]; then
+            echo "A release must be notarized: set MAC_CERT_P12, MAC_CERT_PASSWORD, APPLE_API_KEY_P8, APPLE_API_KEY_ID and APPLE_API_ISSUER" >&2
+            exit 1
+          fi
+          bash rust/packaging/macos/check.sh packaging-out "packaging-out/TurboDL-$VERSION-${{ matrix.arch }}.dmg" "$notarized"
+
+      # --- Linux: the .deb (over Electron's, in bare containers, smoke test) and the AppImage (smoke test) ---
+      - name: .deb
+        if: runner.os == 'Linux'
+        working-directory: rust
+        run: |
+          cargo install cargo-deb --version 3.8.0 --locked
+          mkdir -p ../packaging-out
+          cargo deb -p turbodl-app --no-build --deb-version "$VERSION" --output "../packaging-out/TurboDL-$VERSION-amd64.deb"
+          dpkg-deb --info "../packaging-out/TurboDL-$VERSION-amd64.deb"
+          dpkg-deb --contents "../packaging-out/TurboDL-$VERSION-amd64.deb"
+      - name: Upgrade over the Electron package (0.13.0), then removal
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p packaging-in
+          curl -fsSL -o packaging-in/electron-0.13.0.deb "$ELECTRON_RELEASE/TurboDL-0.13.0-amd64.deb"
+          docker run --rm -v "$PWD/packaging-in:/in:ro" -v "$PWD/packaging-out:/out:ro" -v "$PWD/rust/packaging/linux:/checks:ro" \
+            ubuntu:22.04 bash /checks/check-upgrade.sh /in/electron-0.13.0.deb "/out/TurboDL-$VERSION-amd64.deb"
+      - name: Installed over a running Electron 0.13.0 (refused beside it), then taking its folder over
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD/packaging-in:/in:ro" -v "$PWD/packaging-out:/out:ro" -v "$PWD/rust/packaging/linux:/checks:ro" \
+            ubuntu:22.04 bash /checks/check-live-electron.sh /in/electron-0.13.0.deb "/out/TurboDL-$VERSION-amd64.deb"
+      # Depends only: the headless start, the window on the runner's Xvfb, and (Ubuntu 22.04) the smoke test
+      - name: Bare containers (Ubuntu 22.04 with the smoke test, Ubuntu 24.04, Debian 12)
+        if: runner.os == 'Linux'
+        run: |
+          Xvfb :99 -ac -screen 0 1280x800x24 > /dev/null 2>&1 &
+          sleep 2
+          for image in ubuntu:22.04 ubuntu:24.04 debian:12; do
+            mode=""
+            [ "$image" = ubuntu:22.04 ] && mode=smoke
+            echo "::group::$image"
+            docker run --rm -e DISPLAY=:99 -v /tmp/.X11-unix:/tmp/.X11-unix -v "$PWD/packaging-out:/out:ro" -v "$PWD/rust/packaging/linux:/checks:ro" \
+              "$image" bash /checks/check-deb.sh "/out/TurboDL-$VERSION-amd64.deb" $mode
+            echo "::endgroup::"
+          done
+      - name: AppImage
+        if: runner.os == 'Linux'
+        run: |
+          bash rust/packaging/linux/fetch-appimagetool.sh "$RUNNER_TEMP/appimage-tools"
+          bash rust/packaging/linux/appimage.sh "$VERSION" "$RUNNER_TEMP/appimage-tools" packaging-out
+      - name: AppImage smoke test (this runner, FUSE)
+        if: runner.os == 'Linux'
+        run: |
+          image="$PWD/packaging-out/TurboDL-$VERSION-x86_64.AppImage"
+          cd "$RUNNER_TEMP"
+          "$image" --appimage-extract > /dev/null
+          bash "$GITHUB_WORKSPACE/rust/packaging/linux/smoke.sh" "$image" "$RUNNER_TEMP/squashfs-root/usr/bin/turbodl" "$RUNNER_TEMP/squashfs-root/usr/bin/ffmpeg"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: installer-${{ matrix.os }}
+          name: installer-${{ matrix.label }}
           path: ${{ matrix.files }}
+          # a dry run's packages are real builds: kept a day, long enough to look at them
+          retention-days: ${{ github.ref_type == 'tag' && 7 || 1 }}
           if-no-files-found: error
 
   firefox:
@@ -118,133 +227,20 @@ jobs:
           else
             npx --yes web-ext@10.7.0 build --source-dir apps/extension/dist-firefox --artifacts-dir firefox-out
           fi
-          mv firefox-out/*.* "firefox-out/TurboDL-Firefox-${GITHUB_REF_NAME#v}.xpi"
+          # a branch's name may hold "/"
+          name="${GITHUB_REF_NAME#v}"
+          mv firefox-out/*.* "firefox-out/TurboDL-Firefox-${name//\//-}.xpi"
       - uses: actions/upload-artifact@v4
         with:
           name: installer-firefox
           path: firefox-out/*.xpi
+          retention-days: ${{ github.ref_type == 'tag' && 7 || 1 }}
           if-no-files-found: error
 
-  # The Rust preview: a separate download next to the installers. Its tests run first (they spawn the built binary).
-  rust-preview:
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            label: windows-x64
-          - os: macos-15 # Apple Silicon
-            label: macos-arm64
-          - os: ubuntu-22.04
-            label: linux-x64
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        working-directory: rust
-    steps:
-      - uses: actions/checkout@v4
-      - name: Rust toolchain
-        run: rustup update stable && rustup default stable
-      # The windowing, GL and Wayland/X11 libraries are loaded at run time, so the build needs only a C compiler,
-      # cmake (both on the runners; aws-lc-sys) and the headers below. The tray is D-Bus (ksni), not GTK.
-      - name: Linux build packages
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config cmake libxkbcommon-dev libwayland-dev
-      # A fresh runner's first Chrome start builds its caches and can take longer than the app's 10 s start limit:
-      # start it once so the real-browser tests don't time out on it.
-      - name: Warm up Chrome
-        if: runner.os == 'Linux'
-        run: timeout 120 google-chrome --headless=new --no-sandbox --disable-gpu --dump-dom about:blank > /dev/null || true
-      - name: Test
-        timeout-minutes: 50
-        run: cargo test --release
-      # both programs of the package: the app and the turbodl command
-      - name: Build
-        run: cargo build --release -p turbodl-app
-      # ffmpeg goes next to the binary (a release build looks only there); ffmpeg-static comes with the pnpm install
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11.1.3
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-      - name: Install ffmpeg
-        working-directory: .
-        run: pnpm install --frozen-lockfile
-      # Linux: BtbN's ffmpeg, which uses the system's glibc (ffmpeg-static's crashes there)
-      - name: Linux ffmpeg
-        if: runner.os == 'Linux'
-        working-directory: .
-        run: node apps/desktop/scripts/fetch-ffmpeg-linux.mjs
-      # the browser extension goes next to the binary as `extension/`, which Settings copies to Documents
-      - name: Build the extension
-        working-directory: .
-        run: pnpm --filter @turbodl/extension build
-      - name: Package (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        working-directory: .
-        run: |
-          $tag = $env:GITHUB_REF_NAME -replace '/', '-'
-          $dir = "rust-preview-out/pkg"
-          New-Item -ItemType Directory -Force $dir | Out-Null
-          Copy-Item rust/target/release/turbodl-app.exe $dir
-          # the command line, next to the app (not on the PATH until the switch from the Electron app)
-          Copy-Item rust/target/release/turbodl.exe $dir -ErrorAction Stop
-          Copy-Item .github/rust-preview/README.txt $dir
-          Copy-Item rust/crates/app/assets/fonts/OFL.txt "$dir/LICENSE.NotoSansSymbols2.txt" -ErrorAction Stop
-          Copy-Item apps/extension/dist "$dir/extension" -Recurse -ErrorAction Stop
-          $ff = "apps/desktop/node_modules/ffmpeg-static"
-          Copy-Item "$ff/ffmpeg.exe" $dir
-          # ffmpeg-static only warns when it could not fetch these: the archive must not ship without them
-          Copy-Item "$ff/ffmpeg.exe.LICENSE", "$ff/ffmpeg.exe.README" $dir -ErrorAction Stop
-          Compress-Archive -Path "$dir/*" -DestinationPath "rust-preview-out/TurboDL-rust-preview-$tag-windows-x64.zip"
-      - name: Package (macOS)
-        if: runner.os == 'macOS'
-        working-directory: .
-        run: |
-          tag="${GITHUB_REF_NAME//\//-}"
-          mkdir -p rust-preview-out/pkg
-          cp rust/target/release/turbodl-app rust/target/release/turbodl .github/rust-preview/README.txt rust-preview-out/pkg/
-          cp -R apps/extension/dist rust-preview-out/pkg/extension
-          cp rust/crates/app/assets/fonts/OFL.txt rust-preview-out/pkg/LICENSE.NotoSansSymbols2.txt
-          ff=apps/desktop/node_modules/ffmpeg-static
-          cp "$ff/ffmpeg" rust-preview-out/pkg/
-          # ffmpeg-static only warns when it could not fetch these: the archive must not ship without them
-          cp "$ff/ffmpeg.LICENSE" "$ff/ffmpeg.README" rust-preview-out/pkg/
-          # ffmpeg-static fetches the build for the runner's CPU: it must be the Apple Silicon one
-          file rust-preview-out/pkg/ffmpeg | grep arm64
-          chmod +x rust-preview-out/pkg/ffmpeg
-          (cd rust-preview-out/pkg && zip -q -r "../TurboDL-rust-preview-$tag-macos-arm64.zip" *)
-      - name: Package (Linux)
-        if: runner.os == 'Linux'
-        working-directory: .
-        run: |
-          tag="${GITHUB_REF_NAME//\//-}"
-          mkdir -p rust-preview-out/pkg
-          cp rust/target/release/turbodl-app rust/target/release/turbodl .github/rust-preview/README.txt rust-preview-out/pkg/
-          cp -R apps/extension/dist rust-preview-out/pkg/extension
-          cp apps/desktop/build/ffmpeg-linux/ffmpeg rust-preview-out/pkg/
-          # fetch-ffmpeg-linux.mjs keeps only bin/ffmpeg from BtbN's archive: a note points to its licence
-          cp .github/rust-preview/LICENSE.ffmpeg.txt rust-preview-out/pkg/
-          cp rust/crates/app/assets/fonts/OFL.txt rust-preview-out/pkg/LICENSE.NotoSansSymbols2.txt
-          tar -C rust-preview-out/pkg -czf "rust-preview-out/TurboDL-rust-preview-$tag-linux-x64.tar.gz" turbodl-app turbodl ffmpeg extension README.txt LICENSE.ffmpeg.txt LICENSE.NotoSansSymbols2.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: installer-rust-${{ matrix.label }}
-          path: |
-            rust-preview-out/*.zip
-            rust-preview-out/*.tar.gz
-          if-no-files-found: error
-
+  # only for a tag, and only when every build and the add-on succeeded
   release:
-    needs: [build, firefox, rust-preview]
-    # the Rust preview is optional: publish whatever it produced, but never let it block the release
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && needs.build.result == 'success' && needs.firefox.result == 'success' }}
+    needs: [build, firefox]
+    if: ${{ startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -252,8 +248,11 @@ jobs:
         with:
           path: installers
           merge-multiple: true
+      # the repository variable RELEASE_AS_PRERELEASE = true publishes a pre-release that doesn't become Latest
       - uses: softprops/action-gh-release@v2
         with:
           name: TurboDL ${{ github.ref_name }}
           body_path: .github/release-notes/${{ github.ref_name }}.md
           files: installers/*
+          prerelease: ${{ vars.RELEASE_AS_PRERELEASE == 'true' }}
+          make_latest: ${{ vars.RELEASE_AS_PRERELEASE == 'true' && 'false' || 'true' }}

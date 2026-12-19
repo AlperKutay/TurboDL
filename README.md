@@ -13,7 +13,7 @@ A download manager for Windows, macOS and Linux, inspired by IDM. It comes with 
 - **Queue and scheduler** — start downloads at a set time and shut down or sleep the computer when they finish.
 - **Automatic sorting** — files go into Video, Music, Programs, Archives, Documents, Images and Other folders.
 - **Clipboard** — copying a download link offers to download it.
-- **Notifications** — clicking "Download complete" shows the file in File Explorer, Finder or your file manager.
+- **Notifications** — TurboDL tells you when a download completes.
 
 ## Command line
 
@@ -180,51 +180,74 @@ tdl.instagram_login(); tdl.instagram_logout(); tdl.info()
 
 ## Download
 
-Installers for Windows, macOS and Linux and the Firefox add-on are on the [Releases](https://github.com/AlperKutay/TurboDL/releases) page.
+Installers for Windows, macOS and Linux and the Firefox add-on are on the [Releases](https://github.com/AlperKutay/TurboDL/releases) page. TurboDL is written in Rust (`rust/` in this repository) since 0.14.0.
+
+| File | For |
+|---|---|
+| `TurboDL-Setup-<version>.exe` | Windows 10/11 (x64). Installs for your user only, into `%LOCALAPPDATA%\Programs\TurboDL`, with no administrator rights. It is not signed: if Windows says "Windows protected your PC", choose **More info**, then **Run anyway**. |
+| `TurboDL-<version>-arm64.dmg` | macOS on Apple Silicon. Signed and notarized: drag TurboDL to Applications. |
+| `TurboDL-<version>-x64.dmg` | macOS on Intel. The same. |
+| `TurboDL-<version>-amd64.deb` | Linux (x64): Ubuntu, Debian and other .deb systems |
+| `TurboDL-<version>-x86_64.AppImage` | Linux (x64), any distribution, without installing |
+| `TurboDL-Firefox-<version>.xpi` | the Firefox add-on |
+
+TurboDL keeps its data (downloads list, settings, Instagram backups' records, the Telegram bot's settings) in its user data folder: `%APPDATA%\TurboDL` on Windows, `~/Library/Application Support/TurboDL` on macOS, `~/.config/TurboDL` on Linux (or `$XDG_CONFIG_HOME/TurboDL`). Uninstalling keeps it; delete it by hand to remove everything. The Instagram session and the Telegram bot token are sealed with keys kept in your system's credential store (Windows Credential Manager, macOS Keychain, a Secret Service keyring on Linux) under "TurboDL".
+
+Instagram needs Google Chrome or Microsoft Edge installed (Chromium works too on macOS and Linux; a Snap Chromium may not): TurboDL reads Instagram's pages in a hidden browser with a profile of its own, never your everyday one, and "Sign in to Instagram" opens a separate window of it.
+
+Notifications tell you when a download completes. Clicking one doesn't open the file yet; that comes back in a 0.14 update.
 
 ### Linux
 
-TurboDL runs on Linux x64. It is built for glibc 2.28 or newer and tested on Ubuntu 22.04 and 24.04; other distributions with glibc 2.28 or newer should work. Older systems are not supported. Two files are on the Releases page:
+TurboDL runs on Linux x64 with glibc 2.35 or newer: Ubuntu 22.04 or newer, Debian 12 or newer, and other distributions of that age. Older systems are not supported.
 
-- **.deb** (Ubuntu, Debian and other .deb systems): `sudo apt install ./TurboDL-<version>-amd64.deb`. It installs to `/opt/TurboDL` and adds TurboDL to the app menu. Remove it with `sudo apt remove turbodl`.
-- **AppImage** (any x64 distribution, no install): `chmod +x TurboDL-<version>-x86_64.AppImage`, then run it. It needs libfuse2 (`libfuse2` on Ubuntu 22.04, `libfuse2t64` on 24.04).
+- **.deb**: `sudo apt install ./TurboDL-<version>-amd64.deb`. It installs to `/opt/TurboDL` (the program is `/opt/TurboDL/turbodl-app`, also `/usr/bin/turbodl-app`) and adds TurboDL to the app menu. It upgrades an installed TurboDL 0.13 or earlier in place. Remove it with `sudo apt remove turbodl`.
+- **AppImage**: `chmod +x TurboDL-<version>-x86_64.AppImage`, then run it. It needs libfuse2 (`libfuse2` on Ubuntu 22.04, `libfuse2t64` on 24.04). After moving it or switching to a newer one, start it once from its new place, so the browser extension, `turbodl` and the start at login follow.
 
 Notes:
 
-- After moving the AppImage or switching to a newer one, start it once from its new place, so the browser extension, `turbodl` and Launch at login follow.
 - The program is `turbodl-app`; `turbodl` is the command-line tool.
-- TurboDL shows a tray icon where the desktop has an AppIndicator/StatusNotifier host (on GNOME, the AppIndicator extension). Without one, start TurboDL again (from the app menu for the .deb, or by running the AppImage) to show its window.
+- Message boxes need `zenity` (the .deb recommends it).
+- TurboDL shows a tray icon where the desktop has an AppIndicator/StatusNotifier host (on GNOME, the AppIndicator extension). Without one, TurboDL shows its window even when it starts at login or with `--hidden`, and closing the window quits it (the old app stayed hidden). Enable the AppIndicator extension, or, to run it without a window (a server, a systemd unit), start `turbodl-app --headless`.
 - Firefox or Chromium installed as a Snap may not be able to start TurboDL. Open it yourself then.
 - Opera's Linux folder for the extension's connection to TurboDL has not been confirmed yet.
 - Without a keyring, the Instagram sign-in lasts until TurboDL quits.
-- TurboDL is not signed and does not update itself; download new versions from Releases.
+- TurboDL does not update itself; download new versions from Releases.
 
-## Rust preview
+## Updating from 0.13 or earlier
 
-Each release also has a preview of TurboDL rewritten in Rust (`rust/` in this repository): `TurboDL-rust-preview-<tag>-windows-x64.zip`, `-macos-arm64.zip` and `-linux-x64.tar.gz`. Unpack it and run `turbodl-app`; there is nothing to install.
+0.14.0 replaces the Electron app with the Rust one. Your downloads list, settings and Instagram backups' records are kept, in the same data folder.
 
-- It runs next to the regular app and keeps its own data folder (`TurboDL-rust`) and download folder (`Downloads/TurboDL-rust`).
-- It does downloads from the browser extension and from Add URL (segmented, multi-connection), the queue, the tray, settings, notifications and clipboard links. Video downloads work too (video pages such as YouTube, HLS and DASH streams): yt-dlp and Deno are fetched on first use into the `tools` folder of its data folder, and ffmpeg ships in the archive next to `turbodl-app`. The scheduler and the [Telegram bot](#telegram-bot) are in too: use a separate test bot for the preview until the switch, as two apps on one bot token get in each other's way.
-- The `turbodl` command is in the archive next to `turbodl-app`, not on the PATH: run it from that folder. The Python client reaches the preview with `TurboDL(user_data=...)` set to the preview's data folder (`TURBODL_USER_DATA` set to any other folder makes a preview started by the client or the command a test copy).
-- Instagram is in (Saved, post, reel and story links, Profiles with backups and profile lists): it needs Chrome or Edge installed, reads Instagram in a browser profile of its own (never your everyday one) and asks you to sign in once in its own window; public profiles also read without signing in, more slowly.
-- The extension talks to port 47123, which the regular app uses too: close the regular TurboDL for the preview to receive browser downloads.
-- Windows may say "Windows protected your PC" for the unsigned preview: choose **More info**, then **Run anyway**. The macOS build is not signed either: right-click it and choose Open.
-- If the preview starts first (or its "Start TurboDL when the computer starts" setting is on), it takes port 47123 and the regular app then shows its port banner.
-- To remove it: turn off its start at login (or delete the Run value `TurboDL (Rust preview)`), quit it and delete its folder, then delete its data folder (`%APPDATA%\TurboDL-rust` on Windows, `~/Library/Application Support/TurboDL-rust` on macOS, `~/.local/share/TurboDL-rust` on Linux) and, on Windows, the key `HKCU\Software\Classes\AppUserModelId\TurboDL.RustPreview`. The `README.txt` inside the download lists every step.
-- On Linux, message boxes need `zenity`, and the tray icon needs an AppIndicator/StatusNotifier host.
+1. **Remove the Rust preview first**, if you tried it: quit it, turn off its start at login, delete its folder and its data folder (`TurboDL-rust`), as its `README.txt` says.
+2. **Install 0.14.0 over the old TurboDL**:
+   - Windows: run the new installer. It closes the old TurboDL, removes it with its own uninstaller (keeping your data) and installs the new one in `%LOCALAPPDATA%\Programs\TurboDL`, a new folder. Start Menu and desktop shortcuts are made again; a taskbar pin of the old app has to be pinned again. If the installer says the old TurboDL could not be removed, its uninstaller is missing: install TurboDL 0.13.0 again from its release page, then run the 0.14.0 installer.
+   - macOS: drag TurboDL from the dmg to Applications and replace the old one.
+   - Linux: `sudo apt install ./TurboDL-<version>-amd64.deb` (upgrades the `turbodl` package), or use the new AppImage.
+3. **Start TurboDL once** after updating (the Windows installer does it for you). That first start takes the old data over and points the browser extension's connection and the `turbodl` command at the new app; until then the extension can't start TurboDL.
+4. **Sign in to Instagram again** and **enter the Telegram bot token again** (Settings → Telegram, or `turbodl telegram token`): the old app's sealed session and token can't be read by the new one. TurboDL says so once, on its Instagram screens, on the first start ("TurboDL was updated. Sign in to Instagram once more and enter the Telegram bot token again."); a start in the tray or with `--headless` may not show it.
+
+What else to know:
+
+- The old app's stores as it left them are kept in `electron-backup` in the data folder. If anything of the takeover fails, `crash.log` in the data folder says what.
+- If TurboDL says it "couldn't keep a copy of the old TurboDL's files (…)", it doesn't start until that file can be read: close the program holding it, or move the named file out of the TurboDL folder by hand (`crash.log` names it).
+- A TurboDL 0.13 still running on the same data folder is refused: quit it first.
+- A `turbodl` command of the old app that was running during the update keeps working until it ends; start TurboDL once more afterwards to update the command.
+- **macOS: if TurboDL now opens its window at every login**, or starts at login with Start at login off, remove the old TurboDL entry in System Settings → General → Login Items.
+- **Going back to 0.13.0**: on macOS, turn Start at login off in 0.14 first. Uninstall 0.14.0, install 0.13.0. To keep the old sign-in and token, in the data folder delete `instagram-session.bin` and `telegram-token.bin` if they exist (0.14's own files, which 0.13 can't read), then rename `instagram-session.electron.bin` to `instagram-session.bin` and `telegram-token.electron.bin` to `telegram-token.bin`. `electron-backup` holds the old app's stores from before the switch, if you want them back as they were. Updating to 0.14 again takes the folder over again, but `electron-backup` keeps only the first switch's copy.
 
 ## Build from source
 
-You need Node.js 22 or newer, pnpm 11 and git.
+You need Rust (stable, 1.99 or newer), Node.js 22 or newer, pnpm 11 and git. On Linux, also `pkg-config`, `cmake`, `libxkbcommon-dev` and `libwayland-dev`.
 
 ```bash
-pnpm install
-pnpm dist
+pnpm install                          # the extension's tools and ffmpeg (ffmpeg-static) for Windows and macOS
+node scripts/fetch-ffmpeg.mjs         # Linux only: BtbN's ffmpeg, checked against its SHA-256 list
+pnpm build                            # the extension, then cargo build --release (rust/target/release)
 ```
 
-The installer is created in `apps/desktop/release/` (`.exe` on Windows, `.dmg` on macOS, `.deb` and `.AppImage` on Linux, built on Linux). The app is not signed, so Windows and macOS show a warning the first time you open it.
+`rust/target/release/turbodl-app` is the app and `turbodl` the command; a release build looks for `ffmpeg` and `extension/` next to them. The packages are made by the scripts in `rust/packaging/` (Inno Setup on Windows, `bundle.sh` and `package.sh` on macOS, cargo-deb and `appimage.sh` on Linux), as `.github/workflows/release.yml` runs them.
 
-On Linux the build fetches [BtbN's ffmpeg](https://github.com/BtbN/FFmpeg-Builds) (`apps/desktop/scripts/fetch-ffmpeg-linux.mjs`, checked against the release's SHA-256 list), whose glibc is the system's.
+Debug builds (`cargo run`) use their own data folder (`TurboDL-dev`), so they never touch an installed TurboDL's; they find ffmpeg in `node_modules/ffmpeg-static` (after `pnpm install` at the root) or, on Linux, in `build/ffmpeg-linux` (after `node scripts/fetch-ffmpeg.mjs`). Pass `--port` (`pnpm dev` uses 47124) when an installed TurboDL holds port 47123.
 
 ### Browser extension
 
@@ -244,23 +267,30 @@ Safari is not supported.
 ## Development
 
 ```bash
-pnpm dev         # run the app in development mode
-pnpm test        # unit and integration tests
+pnpm dev         # the extension, then the app in a debug build (data folder TurboDL-dev, port 47124)
+pnpm test:rust   # the app's tests (cargo test in rust/)
+pnpm test        # the extension's and the shared package's tests
+pnpm test:python # the Python client's tests
 pnpm typecheck   # type check
-pnpm e2e         # end-to-end tests (needs: pnpm --filter @turbodl/extension exec playwright install chromium)
+pnpm e2e         # the extension's end-to-end tests (needs: pnpm --filter @turbodl/extension exec playwright install chromium)
 ```
 
 ## Project structure
 
 ```
-packages/shared    code shared by the app and the extension
-apps/desktop       Electron app (download engine, video engine, UI)
+rust/crates/core   the engine: downloads, video, Instagram, jobs API, Telegram bot, settings and stores
+rust/crates/app    the app (turbodl-app: window, tray, browser connection) and the turbodl command
+rust/crates/cli    the command line's parsing and client
+rust/packaging     installers and packages per OS
 apps/extension     browser extension (Manifest V3)
+packages/shared    code shared by the extension (and the old app)
+clients/python     the Python client
+apps/desktop       the Electron app up to 0.13, kept for reference for one release; not built
 ```
 
 ## Notes
 
-- yt-dlp and Deno are downloaded on first use. ffmpeg is bundled through [ffmpeg-static](https://github.com/eugeneware/ffmpeg-static) on Windows and macOS, and from [BtbN's FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) on Linux. These tools have their own licenses.
+- yt-dlp and Deno are downloaded on first use. ffmpeg is bundled: [ffmpeg-static](https://github.com/eugeneware/ffmpeg-static)'s on Windows and macOS, [BtbN's FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) on Linux (its licence ships next to it). These tools have their own licenses.
 - DRM-protected videos cannot be downloaded. Respect the terms of the sites you download from.
 - Signed in, Instagram features use your own Instagram session (stored encrypted). TurboDL paces its requests and stops when Instagram asks it to slow down, but Instagram may still limit accounts (or, signed out, this computer) that download a lot.
 - TurboDL is not affiliated with Internet Download Manager.

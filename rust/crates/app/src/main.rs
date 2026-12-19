@@ -2,9 +2,17 @@
 //! the tray on the main thread. `--hidden` starts in the tray; `--headless` runs without a window
 //! until Ctrl-C (the integration tests use it). Started by a browser (`chrome-extension://…`, or
 //! Firefox's add-on id) it is the native messaging host instead (`native_host`): no lock, no
-//! window, no data folder. Registering that host with the browsers stays off until cutover
-//! (`REGISTER_NATIVE_HOST`). Quitting (the tray's Quit, or closing the window
-//! when it doesn't go to the tray) shuts the core down, which writes state.json, then exits 0.
+//! window, no data folder. Quitting (the tray's Quit, closing the window when it doesn't go to the
+//! tray, or a signal that ends the process: SIGTERM, SIGHUP, a closed console, see `lifecycle`)
+//! shuts the core down, which writes state.json, then exits 0, with or without a window.
+//!
+//! What reaches the system outside the data folder (the browsers' native host registration, the
+//! `turbodl` command in `<data dir>/bin` and Settings' PATH install, launch at login, the real
+//! power runner, taking over an Electron TurboDL's folder and its login item) is only for an
+//! installed app: a release build, not a test run ([`installed_run`]). Debug builds keep to
+//! `TurboDL-dev` (D11) and their own keyring service and notification identity; every run but the
+//! installed app (debug builds and test runs) first downloads into `<Downloads>/TurboDL-dev` with
+//! the clipboard unwatched (`StartOptions::isolated`).
 //!
 //! The scheduler's after-all sleep and shutdown run through [`SystemPowerRunner`], which only
 //! this file can build: tests (and the library they link) can't reach it. Debug builds,
@@ -14,9 +22,6 @@
 //! Release builds have no console, so what stops the app is also said in a message box, except
 //! in `--headless` runs. A bridge that can't bind doesn't stop the app: the window's banner says
 //! why.
-//!
-//! The `turbodl` command is copied into `<data dir>/bin` and Settings can put it on the PATH only in an installed
-//! app, and not before cutover (`cli_install::INSTALL_CLI_COMMAND`).
 //!
 //! `api.json` tells the API's clients to start this exe in the mode it runs in (`--hidden`, or
 //! `--headless` for a headless run), never with its `--port`. A headless run also keeps its
@@ -31,9 +36,10 @@ use std::time::Duration;
 
 use eframe::egui;
 use turbodl_app::autostart::{self, Autostart, LaunchAtLogin};
-use turbodl_app::cli_install::{self, INSTALL_CLI_COMMAND, SystemCli};
+use turbodl_app::cli_install;
 use turbodl_app::core::{AppCore, AppPaths, StartError, StartOptions, TelegramOptions};
 use turbodl_app::instance::{self, ShowServer};
+use turbodl_app::lifecycle::{self, Termination, parse_args};
 use turbodl_app::native_host::{
     self,
     registration::{Hkcu, RegisterOptions, register_native_host},
@@ -43,32 +49,10 @@ use turbodl_app::ui::{self, WindowCommand, WindowRemote, tray::Tray};
 use turbodl_app::{clipboard, notify};
 use turbodl_core::launch::{client_launch, system_env};
 
-struct Args {
-    port: Option<u16>,
-    hidden: bool,
-    headless: bool,
-}
-
-fn parse_args(args: &[String]) -> Result<Args, String> {
-    let mut parsed = Args {
-        port: None,
-        hidden: false,
-        headless: false,
-    };
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--port" => {
-                let value = it.next().ok_or("--port needs a number")?;
-                parsed.port = Some(value.parse().map_err(|_| format!("bad port: {value}"))?);
-            }
-            "--hidden" => parsed.hidden = true,
-            "--headless" => parsed.headless = true,
-            other => return Err(format!("unknown argument: {other}")),
-        }
-    }
-    Ok(parsed)
-}
+/// The command line install's real system: only this binary can build it.
+mod system_cli;
+/// The real Electron checks of the data folder's takeover: only this binary can build them.
+mod system_migration;
 
 /// Says why the app stops: on stderr, and in a message box when `alert` (not `--headless`).
 fn report(alert: bool, message: &str) {
@@ -87,10 +71,6 @@ fn fail(alert: bool, message: &str, code: i32) -> ! {
     report(alert, message);
     std::process::exit(code);
 }
-
-/// Until cutover the installed Electron TurboDL owns `com.turbodl.host`: the preview must not
-/// point the browsers at itself, so `register_with_browsers` never runs.
-const REGISTER_NATIVE_HOST: bool = false; // until cutover
 
 fn main() {
     let raw: Vec<String> = std::env::args_os()
@@ -113,7 +93,17 @@ fn main() {
         Ok(runtime) => runtime,
         Err(err) => fail(alert, &format!("Cannot start the runtime: {err}"), 1),
     };
+    // SIGTERM, SIGHUP or a closed console from here on quits as the tray's Quit does (D8), once
+    // the core runs: never the default kill
+    let termination = {
+        let _inside = runtime.enter();
+        Termination::listen()
+            .inspect_err(|err| eprintln!("Cannot listen for the signals that end the app: {err}"))
+            .ok()
+    };
     let paths = AppPaths::from_env();
+    // before anything below can panic (the start's options reach the system): a box and the crash log, not silence
+    install_panic_hook(paths.data_dir.clone(), alert);
     // test runs (TURBODL_USER_DATA) never get the keyring, and say so
     let plan =
         turbodl_app::instagram::platform::run_plan(test_run(), |name| std::env::var(name).ok());
@@ -133,12 +123,16 @@ fn main() {
             &system_env(),
             args.headless,
         )),
-        cli_install: install_cli_command().then(|| SystemCli::deps(&paths.data_dir, true)),
+        cli_install: installed_run().then(|| system_cli::deps(&paths.data_dir)),
+        isolated: !installed_run(),
+        migration: installed_run().then(|| {
+            Arc::new(system_migration::SystemElectron)
+                as Arc<dyn turbodl_app::migrate::ElectronSystem>
+        }),
         telegram: telegram_options(test_run(), std::env::var(TELEGRAM_TEST_API_ENV).ok()),
         ..StartOptions::default()
     };
     let data_dir = paths.data_dir.clone();
-    install_panic_hook(data_dir.clone(), alert);
     // no Instagram browser starts until the start sweep has run: the gate closes before anything could start one
     // (the sweep itself runs once this is the only copy, below). Nothing awaited inside `AppCore::start` may reach a
     // browser launch (`instagram_browser::launch`): it would wait for a gate that opens only after start returns.
@@ -157,6 +151,15 @@ fn main() {
         }
         Err(err) => fail(alert, &err.to_string(), 1),
     };
+    if let Some(mut termination) = termination {
+        let core = Arc::downgrade(&core);
+        runtime.spawn(async move {
+            termination.recv().await;
+            if let Some(core) = core.upgrade() {
+                core.request_quit();
+            }
+        });
+    }
     // only the copy holding the data folder gets here; there before the "listening" line. A headless run's replaces
     // one a killed copy left; any other run clears it, so the file only ever names a headless copy
     if !args.headless {
@@ -168,12 +171,15 @@ fn main() {
     // thread; it may list processes)
     runtime.spawn_blocking(sweep);
     // TS `writeCliLauncher` on every installed start: the command next to this exe, copied where the PATH points
-    if install_cli_command() {
+    if installed_run() {
         write_cli_command(&data_dir);
     }
     // let the extension start TurboDL; debug builds and test runs (TURBODL_USER_DATA) must not
-    // touch the real browser registration (TS: packaged, without TURBODL_USER_DATA)
-    if REGISTER_NATIVE_HOST && !cfg!(debug_assertions) && !test_run() {
+    // touch the real browser registration (TS: packaged, without TURBODL_USER_DATA). Over an
+    // Electron install these are the files and keys it registered, now naming this exe; its
+    // launchers went in `AppCore::start` (the migration), so both steps must run on that start
+    // (`tests/migrate.rs`)
+    if installed_run() {
         register_with_browsers(&data_dir);
     }
     let bridge = core.snapshot().bridge;
@@ -194,7 +200,7 @@ fn main() {
                     std::future::pending::<()>().await;
                 }
             };
-            // or the scheduler's after-all quit
+            // or a quit request: the scheduler's after-all quit, or a signal that ends the process
             tokio::select! {
                 () = ctrl_c => {}
                 () = quit_request => {}
@@ -216,16 +222,21 @@ fn main() {
         let server = server
             .inspect_err(|err| eprintln!("A second launch cannot show this window: {err}"))
             .ok();
-        // headless runs (the integration tests) never read the clipboard or show toasts
+        // headless runs (the integration tests) never read the clipboard or show toasts, and test
+        // runs show none either (TS `notificationIdentity`)
         let background = runtime.enter();
-        let watchers = [
-            clipboard::follow_setting(
+        let mut watchers = vec![clipboard::follow_setting(
+            core.clone(),
+            Arc::new(clipboard::SystemClipboard),
+            clipboard::POLL_INTERVAL,
+        )];
+        let identity = notify::notification_identity(cfg!(debug_assertions), test_run());
+        if identity.enabled {
+            watchers.push(notify::follow_completions(
                 core.clone(),
-                Arc::new(clipboard::SystemClipboard),
-                clipboard::POLL_INTERVAL,
-            ),
-            notify::follow_completions(core.clone(), Arc::new(notify::SystemNotifier)),
-        ];
+                Arc::new(notify::SystemNotifier::new(identity.app_user_model_id)),
+            ));
+        }
         drop(background);
         let result = run_window(core.clone(), args.hidden, remote);
         for watcher in watchers {
@@ -313,10 +324,13 @@ fn run_native_host() -> ! {
 
 /// TS `registerNativeHost` at start-up: the manifests under the data folder, pointing at this exe
 /// (an AppImage's file), registered with the installed browsers. Only behind
-/// [`REGISTER_NATIVE_HOST`].
+/// [`installed_run`]; a failure goes to `crash.log` too (Electron's launchers are gone by now).
 fn register_with_browsers(data_dir: &std::path::Path) {
     let (Some(home), Ok(exe)) = (dirs::home_dir(), std::env::current_exe()) else {
-        eprintln!("Could not register the browser launcher: no home folder or exe path");
+        turbodl_app::crash::report(
+            data_dir,
+            "Could not register the browser launcher: no home folder or exe path",
+        );
         return;
     };
     let var = |name| std::env::var(name).ok();
@@ -333,22 +347,23 @@ fn register_with_browsers(data_dir: &std::path::Path) {
         only: None,
     };
     if let Err(err) = register_native_host(&options) {
-        eprintln!("Could not register the browser launcher: {err}");
+        turbodl_app::crash::report(
+            data_dir,
+            &format!("Could not register the browser launcher: {err}"),
+        );
     }
 }
 
-/// Whether this run copies the command and lets Settings put it on the PATH: after cutover, in an installed app
-/// (TS: packaged, without `TURBODL_USER_DATA`).
-fn install_cli_command() -> bool {
-    INSTALL_CLI_COMMAND && !cfg!(debug_assertions) && !test_run()
-}
-
-/// Copies `turbodl` from next to this exe into `<data dir>/bin`. Only behind [`install_cli_command`].
+/// Copies `turbodl` from next to this exe into `<data dir>/bin`. Only behind [`installed_run`]; a failure
+/// goes to `crash.log` too.
 fn write_cli_command(data_dir: &std::path::Path) {
     let source = std::env::current_exe().map(|exe| exe.with_file_name(cli_install::COMMAND_FILE));
     match source.and_then(|source| cli_install::write_cli_command(&source, data_dir)) {
         Ok(_) => {}
-        Err(err) => eprintln!("Could not write the turbodl command: {err}"),
+        Err(err) => turbodl_app::crash::report(
+            data_dir,
+            &format!("Could not write the turbodl command: {err}"),
+        ),
     }
 }
 
@@ -373,19 +388,26 @@ fn telegram_options(test_run: bool, test_api: Option<String>) -> Option<Telegram
         })
 }
 
-/// A run with a data folder of its own (`TURBODL_USER_DATA` naming another folder than the preview's): tests and dev
-/// runs. The variable naming the preview's own folder (an API client started the app with it) is the normal app.
+/// A run with a data folder of its own (`TURBODL_USER_DATA` naming another folder than this build's default): tests
+/// and side-by-side runs. The variable naming the default folder itself (an API client started the app with it) is
+/// the normal app. The default is found as the folder itself is ([`turbodl_core::user_data::default_data_root`]).
 fn test_run() -> bool {
     turbodl_core::user_data::other_user_data(
         std::env::var_os(turbodl_core::user_data::USER_DATA_ENV),
-        dirs::data_dir(),
+        turbodl_core::user_data::default_data_root(),
     )
 }
 
-/// Launch at login under the preview's name; none for test runs (`TURBODL_USER_DATA`), which must
-/// not change the system's login items (as TS `index.ts`).
+/// The installed app: a release build that is not a test run ([`lifecycle::installed_run`]).
+fn installed_run() -> bool {
+    lifecycle::installed_run(cfg!(debug_assertions), test_run())
+}
+
+/// Launch at login under TurboDL's name, for an installed app only: test runs
+/// (`TURBODL_USER_DATA`) must not change the system's login items (as TS `index.ts`), and a debug
+/// build's exe is no login item.
 fn system_launch_at_login() -> Option<Arc<dyn LaunchAtLogin>> {
-    if test_run() {
+    if !installed_run() {
         return None;
     }
     match Autostart::system() {
@@ -434,7 +456,7 @@ impl PowerRunner for DryPowerRunner {
 /// The real power runner for the installed app only: never in a debug build, a `--headless`
 /// run or a run with its own data folder (`TURBODL_USER_DATA`: tests and dev runs).
 fn power_runner(headless: bool) -> Arc<dyn PowerRunner> {
-    if cfg!(debug_assertions) || headless || test_run() {
+    if headless || !installed_run() {
         Arc::new(DryPowerRunner)
     } else {
         Arc::new(SystemPowerRunner(()))
@@ -452,6 +474,8 @@ fn run_window(
         .with_title(ui::TITLE)
         .with_inner_size(ui::SIZE)
         .with_min_inner_size(ui::MIN_SIZE)
+        // the `.desktop` file's name (Wayland's app id, X11's WM_CLASS): the dock's icon and pins
+        .with_app_id("turbodl-app")
         .with_visible(!hidden);
     match eframe::icon_data::from_png_bytes(ui::ICON_PNG) {
         Ok(icon) => viewport = viewport.with_icon(Arc::new(icon)),

@@ -7,11 +7,12 @@
 //!   command starts through `api.json`'s `launch` (`turbodl-app --headless`, map D5) never binds 47123. That app is
 //!   stopped by the process id in its `turbodl.pid`, once that id is alive, isn't the first app's, and its API
 //!   answers with the folder's token.
-//! - "shows the Command line section in Settings" is `tests/settings_form.rs` (the gated note) and the
-//!   `<data dir>/bin` check below (nothing copied before cutover).
-//! - The Python cases run `python -I -X utf8` (no `PYTHONPATH`, no site packages, no script folder on the path): the
-//!   client's folder is handed to the script, which puts it on `sys.path`. They are skipped, with a note on stderr,
-//!   when no Python 3.9+ is found (`scripts/python-lookup.cjs`' rules).
+//! - "shows the Command line section in Settings" is `tests/settings_form.rs` and `tests/window_flows.rs` (the note),
+//!   and the `<data dir>/bin` check below (a test run copies nothing).
+//! - The Python cases run `python -I -B -X utf8` (no `PYTHONPATH`, no site packages, no script folder on the path, no
+//!   `.pyc` files): the client's folder is handed to the script, which puts it on `sys.path`. They are skipped,
+//!   with a note on stderr, when no Python 3.9+ is found (`scripts/python-lookup.cjs`' rules). One case runs the
+//!   client the GE75 bot pins (v0.8.0, kept in `tests/fixtures/turbodl-client-0.8.0`) instead of the repo's.
 //!
 //! The TS specs ran on Windows only (Playwright drove the Electron window); these run wherever the binaries build.
 
@@ -310,8 +311,8 @@ async fn gets_a_file_and_prints_its_path() {
     let printed = lines(&r.stdout);
     assert_eq!(printed.len(), 1, "{r:?}");
     assert_eq!(std::fs::read(printed[0]).unwrap(), data);
-    // no `bin` folder. This shows only that a test run never copies the command: `TURBODL_USER_DATA` makes this a
-    // test run, so it holds whatever `INSTALL_CLI_COMMAND` says. The gate itself is pinned in `tests/cli_install.rs`.
+    // no `bin` folder: `TURBODL_USER_DATA` makes this a test run, which never copies the command (only an installed
+    // app does)
     assert!(!profile.data().join("bin").exists());
 }
 
@@ -688,8 +689,27 @@ fn python_client_dir() -> PathBuf {
         .expect("clients/python")
 }
 
+/// The client the GE75 bot installs, pinned to the v0.8.0 tag (`tests/fixtures/turbodl-client-0.8.0/README.md`).
+fn pinned_client_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/turbodl-client-0.8.0")
+        .canonicalize()
+        .expect("tests/fixtures/turbodl-client-0.8.0")
+}
+
 /// Runs a Python script that imports `turbodl_client` from the repo, against the profile; `None` without Python.
 async fn run_python(profile: &Profile, server: &TestServer, source: &str) -> Option<Ran> {
+    run_python_with(profile, server, source, python_client_dir()).await
+}
+
+/// [`run_python`] with the `turbodl_client` of `client` (its parent folder, the script's `sys.argv[1]`); the
+/// profile's data folder is `sys.argv[2]`.
+async fn run_python_with(
+    profile: &Profile,
+    server: &TestServer,
+    source: &str,
+    client: PathBuf,
+) -> Option<Ran> {
     let Some((cmd, args)) = find_python() else {
         eprintln!("skipped: Python 3.9+ not found");
         return None;
@@ -704,9 +724,10 @@ async fn run_python(profile: &Profile, server: &TestServer, source: &str) -> Opt
     let mut command = Command::new(cmd);
     command
         .args(args)
-        .args(["-I", "-X", "utf8"])
+        .args(["-I", "-B", "-X", "utf8"])
         .arg(&script)
-        .arg(python_client_dir())
+        .arg(client)
+        .arg(profile.data())
         .current_dir(dir.path());
     child_env(&mut command, profile, server, &[]);
     let ran = tokio::task::spawn_blocking(move || run_to_end(command, Duration::from_secs(90)))
@@ -800,6 +821,67 @@ async fn python_lists_a_profiles_posts_as_the_bot_does() {
             "POST DO2 False 2 image,image",
             "FAILED 0",
             "STATE done"
+        ],
+        "{r:?}"
+    );
+    // a list downloads nothing
+    assert!(!profile.base_dir().join("Instagram").exists());
+}
+
+/// The GE75 bot's client as it is installed there (pinned to v0.8.0), used as the bot uses it
+/// (`yolobot/detection/sources/instagram_turbodl.py`): a client that never starts the app, its `features` check, a
+/// profile's posts with `since`, `limit` and `known`, and a post link's single post, read then closed. Signed in, and
+/// signed out as the GE75 app is right after the update (the sign-in is asked again).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pinned_0_8_0_python_client_lists_posts_as_the_ge75_bot_does() {
+    pinned_client_lists_posts(&[]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pinned_0_8_0_python_client_lists_posts_signed_out_as_the_ge75_bot_does() {
+    pinned_client_lists_posts(&[SIGNED_OUT]).await;
+}
+
+async fn pinned_client_lists_posts(extra: &[(&str, &str)]) {
+    let server = demo_server().await;
+    let profile = Profile::new();
+    let _app = App::start(&profile, &server, extra);
+    let source = [
+        "import sys",
+        "from datetime import datetime",
+        "import turbodl_client",
+        "from turbodl_client import TurboDL",
+        "print(\"CLIENT\", turbodl_client.__version__)",
+        "client = TurboDL(user_data=sys.argv[2], start=False)",
+        "print(\"FEATURE\", \"posts\" in (client.info().get(\"features\") or []))",
+        "posts = client.posts(\"https://www.instagram.com/demo.open/\", since=datetime(2020, 1, 1), limit=2,",
+        "                     known=[\"DO1\"])",
+        "for p in posts:",
+        "    print(\"POST\", p.code, p.known, p.sign_in_only, p.taken_at, len(p.items),",
+        "          \",\".join(i.kind for i in p.items), all(i.url for i in p.items))",
+        "print(\"FAILED\", posts.job.failed_items)",
+        "print(\"STATE\", posts.job.state)",
+        "one = client.posts(\"https://www.instagram.com/p/DO3/\")",
+        "post = next(one, None)",
+        "print(\"ONE\", post.code, post.owner, len(post.items))",
+        "one.close()",
+        "",
+    ]
+    .join("\n");
+    let Some(r) = run_python_with(&profile, &server, &source, pinned_client_dir()).await else {
+        return;
+    };
+    assert_eq!(r.code, Some(0), "{r:?}");
+    assert_eq!(
+        lines(&r.stdout),
+        [
+            "CLIENT 0.2.0",
+            "FEATURE True",
+            "POST DO1 True False None 0  True",
+            "POST DO2 False False None 2 image,image True",
+            "FAILED 0",
+            "STATE done",
+            "ONE DO3 demo.open 2",
         ],
         "{r:?}"
     );

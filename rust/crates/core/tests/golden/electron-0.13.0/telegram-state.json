@@ -1,0 +1,35 @@
+{
+  "botId": 7000000001,
+  "offset": 815000124,
+  "jobs": [
+    {
+      "jobId": "job-1797",
+      "chatId": 123456789,
+      "messageId": 501,
+      "kind": "instagramProfile",
+      "label": "@first.one",
+      "started": true
+    },
+    {
+      "jobId": "job-1798",
+      "chatId": 123456789,
+      "messageId": 502,
+      "kind": "file",
+      "label": "dataset.zip",
+      "started": true,
+      "ended": true
+    },
+    {
+      "jobId": "job-1799",
+      "chatId": 123456789,
+      "messageId": 503,
+      "kind": "link",
+      "label": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    }
+  ],
+  "list": {
+    "chatId": 123456789,
+    "messageId": 490,
+    "active": true
+  }
+}

@@ -1,7 +1,7 @@
 //! Launch at login: a port of `apps/desktop/src/main/autostart.ts` (the Linux autostart entry)
 //! plus what Electron's `app.setLoginItemSettings({ openAtLogin, args: ["--hidden"] })` does on
-//! Windows (a Run value) and macOS (here a LaunchAgent). Until cutover everything carries the
-//! preview identity, never the Electron app's Run value, LaunchAgent or `.desktop` file.
+//! Windows (a Run value) and macOS (here a LaunchAgent), under TurboDL's identity. The Linux entry
+//! is the Electron app's own file (`turbodl.desktop`), rewritten in place.
 //!
 //! Where the entry goes is a [`Target`], so tests write to a temp key or folder. The texts and
 //! the file targets build on every platform; only the Run value needs Windows.
@@ -10,14 +10,17 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// The preview's name: the Run value's name and the autostart entry's `Name`.
-pub const NAME: &str = "TurboDL (Rust preview)";
+/// The autostart entry's `Name` (and the tray's tooltip).
+pub const NAME: &str = "TurboDL";
 /// `HKCU\<RUN_KEY>`: what Windows starts at login.
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-/// The LaunchAgent's label (and file name, with `.plist`).
-pub const LAUNCH_AGENT_LABEL: &str = "app.turbodl.rustpreview";
+/// The Run value's name. Electron's own value (its name is Electron's) is left to the migration, which finds it by
+/// its data.
+pub const RUN_VALUE: &str = "TurboDL";
+/// The LaunchAgent's label (and file name, with `.plist`): the app's bundle id.
+pub const LAUNCH_AGENT_LABEL: &str = "com.turbodl.app";
 /// The autostart entry's file name (TS `turbodl.desktop`).
-pub const DESKTOP_FILE: &str = "turbodl-rust-preview.desktop";
+pub const DESKTOP_FILE: &str = "turbodl.desktop";
 /// What the app is started with at login: the window stays in the tray.
 pub const HIDDEN: &str = "--hidden";
 
@@ -65,12 +68,12 @@ pub enum Target {
     DesktopEntry(PathBuf),
 }
 
-/// This system's place for the preview's entry. `xdg_config_home` is `$XDG_CONFIG_HOME`.
+/// This system's place for the entry. `xdg_config_home` is `$XDG_CONFIG_HOME`.
 pub fn system_target(home: &Path, xdg_config_home: Option<&OsStr>) -> Target {
     if cfg!(windows) {
         Target::RunValue {
             key: RUN_KEY.to_string(),
-            value: NAME.to_string(),
+            value: RUN_VALUE.to_string(),
         }
     } else if cfg!(target_os = "macos") {
         Target::LaunchAgent(launch_agent_file(home))
@@ -79,14 +82,14 @@ pub fn system_target(home: &Path, xdg_config_home: Option<&OsStr>) -> Target {
     }
 }
 
-/// `~/Library/LaunchAgents/app.turbodl.rustpreview.plist`.
+/// `~/Library/LaunchAgents/com.turbodl.app.plist`.
 pub fn launch_agent_file(home: &Path) -> PathBuf {
     home.join("Library")
         .join("LaunchAgents")
         .join(format!("{LAUNCH_AGENT_LABEL}.plist"))
 }
 
-/// TS `autostartFile`: `<$XDG_CONFIG_HOME or ~/.config>/autostart/turbodl-rust-preview.desktop`.
+/// TS `autostartFile`: `<$XDG_CONFIG_HOME or ~/.config>/autostart/turbodl.desktop`.
 pub fn desktop_entry_file(xdg_config_home: Option<&OsStr>, home: &Path) -> PathBuf {
     let config = match xdg_config_home {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
@@ -131,7 +134,7 @@ pub fn desktop_exec_arg(arg: &str) -> String {
     format!("\"{quoted}\"")
 }
 
-/// TS `autostartEntry`, named after the preview.
+/// TS `autostartEntry`.
 pub fn desktop_entry(launch: &Launch) -> String {
     let file = launch.exe.to_string_lossy();
     let exec: Vec<String> = std::iter::once(file.as_ref())
@@ -259,8 +262,8 @@ fn apply_run_value(_key: &str, _value: &str, _enabled: bool, _launch: &Launch) -
 pub trait LaunchAtLogin: Send + Sync {
     fn apply(&self, enabled: bool) -> io::Result<()>;
 
-    /// Whether the entry is written again at every start, as TS does on Linux: a moved AppImage
-    /// rewrites it.
+    /// Whether the entry is written again at every start, as TS does on Linux (a moved AppImage
+    /// rewrites it).
     fn refresh_at_start(&self) -> bool {
         false
     }
@@ -274,7 +277,7 @@ pub struct Autostart {
 }
 
 impl Autostart {
-    /// This program, at this system's place for the preview.
+    /// This program, at this system's place for the entry.
     pub fn system() -> io::Result<Autostart> {
         let home = dirs::home_dir()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home folder"))?;
@@ -291,7 +294,9 @@ impl LaunchAtLogin for Autostart {
         apply(&self.target, enabled, &self.launch)
     }
 
+    /// On every OS: the exe moved at the switch from the Electron app (and an AppImage or an
+    /// installer can move it again), so the entry follows it at each start.
     fn refresh_at_start(&self) -> bool {
-        matches!(self.target, Target::DesktopEntry(_))
+        true
     }
 }

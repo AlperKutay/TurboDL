@@ -909,29 +909,35 @@ fn answers_available_in_the_installed_app() {
     assert!(fake.events().is_empty());
 }
 
-// ---- the gate (D3) ----
+// ---- the system's deps ----
 
-/// The system's install can't be had while the gate is off: its deps say "not supported", so no install, remove or
-/// status call reaches the registry or a bin folder, whoever builds them.
+/// This machine's deps (what `main` gives an installed app, there with the real system, which only the binary can
+/// build): supported, this OS, the data folder, `$HOME` and `$PATH`, and every call through the given system.
 #[test]
-fn the_systems_install_is_not_supported_until_the_switch() {
+fn this_machines_deps_are_supported_and_call_the_given_system() {
     let dir = tempfile::tempdir().unwrap();
-    let d = cli_install::SystemCli::deps(dir.path(), true);
-    assert!(!d.supported);
-    assert_eq!(cli_status(&d), CliStatus::default());
+    let fake = Arc::new(Fake::default());
+    let d = CliDeps::of_this_machine(dir.path(), fake.clone());
+    assert!(d.supported);
+    assert_eq!(d.platform, Platform::current());
+    assert_eq!(d.user_data_dir, dir.path().to_string_lossy());
+    assert_eq!(d.path_env, std::env::var("PATH").unwrap_or_default());
     assert_eq!(
-        install_cli(&d),
-        Err("Available in the installed app.".to_string())
+        d.home_dir,
+        dirs::home_dir()
+            .map(|home| home.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    );
+    assert_eq!(install_cli(&d), Ok(()));
+    assert!(
+        !fake.events().is_empty() || !fake.links().is_empty() || !fake.admin().is_empty(),
+        "the install went to the fake"
     );
 }
 
 #[test]
-fn stays_off_until_the_switch_from_the_electron_app() {
-    const { assert!(!cli_install::INSTALL_CLI_COMMAND) };
-    assert_eq!(
-        cli_install::unsupported_note(),
-        "Available after the switch from the Electron app."
-    );
+fn says_the_command_comes_with_the_installed_app() {
+    assert_eq!(cli_install::UNAVAILABLE, "Available in the installed app.");
 }
 
 // ---- AppCore: what Settings asks ----
@@ -960,7 +966,7 @@ async fn core_with(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_app_says_the_command_comes_after_the_switch_and_touches_nothing() {
+async fn an_app_without_the_systems_deps_says_the_installed_app_has_it_and_touches_nothing() {
     let (_root, core) = core_with(None).await;
     assert_eq!(
         core.cli_status().await,
@@ -971,9 +977,9 @@ async fn the_app_says_the_command_comes_after_the_switch_and_touches_nothing() {
             on_path: None,
         }
     );
-    let gated = "Available after the switch from the Electron app.".to_string();
-    assert_eq!(core.change_cli(true).await.0, Err(gated.clone()));
-    assert_eq!(core.change_cli(false).await.0, Err(gated));
+    let unavailable = "Available in the installed app.".to_string();
+    assert_eq!(core.change_cli(true).await.0, Err(unavailable.clone()));
+    assert_eq!(core.change_cli(false).await.0, Err(unavailable));
     core.shutdown().await.unwrap();
 }
 

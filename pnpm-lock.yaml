@@ -11,6 +11,9 @@ importers:
       '@resvg/resvg-js':
         specifier: 2.6.2
         version: 2.6.2
+      ffmpeg-static:
+        specifier: 5.3.0
+        version: 5.3.0
 
   apps/desktop:
     devDependencies:

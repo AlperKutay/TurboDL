@@ -93,13 +93,16 @@ fn component(id: &str) -> String {
 /// were unreachable).
 fn http_client(timeout: Option<Duration>) -> Option<reqwest::Client> {
     // Node's `http.request` follows no redirect: a 3xx is the answer
-    let mut builder = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none());
-    if let Some(timeout) = timeout {
-        builder = builder.timeout(timeout);
-    }
-    builder.build().ok()
+    turbodl_core::net::build_local_client(|| {
+        let builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+        match timeout {
+            Some(timeout) => builder.timeout(timeout),
+            None => builder,
+        }
+    })
+    .ok()
 }
 
 fn is_ok(status: u16) -> bool {

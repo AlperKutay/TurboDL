@@ -416,8 +416,11 @@ fn add_url_takes_a_copied_link_and_its_confirmation_window_opens_once() {
     assert!(has(&out, "Add URL"));
     s.click(bottom(&out, "Add").rect.center());
 
-    let out = s.until("the confirmation window", |out, _| has(out, DETAILS));
-    assert!(!has(&out, "Download address"), "Add URL closed");
+    // the window comes with the core's pending download, Add URL goes with its call's answer: a frame or more apart
+    // on a loaded machine, so both are waited for
+    let out = s.until("the confirmation window, Add URL closed", |out, _| {
+        has(out, DETAILS) && !has(out, "Download address")
+    });
     assert_eq!(nodes(&out, DETAILS).len(), 1);
     for _ in 0..5 {
         assert_eq!(nodes(&s.frame(vec![]), DETAILS).len(), 1, "one window");
@@ -463,9 +466,11 @@ fn a_pasted_link_is_checked_at_once_and_errors_stay_in_the_dialog() {
 
     let url = s.url("/files/b.mp3");
     s.frame(vec![Event::Paste(url)]);
-    s.until("the confirmation window", |out, _| has(out, DETAILS));
-    let out = s.frame(vec![]);
-    assert!(!has(&out, "Download address"), "Add URL closed by itself");
+    // (Add URL closes with its call's answer, which can come a frame after the window)
+    let out = s.until(
+        "the confirmation window, Add URL closed by itself",
+        |out, _| has(out, DETAILS) && !has(out, "Download address"),
+    );
     s.click(top(&out, "Cancel").rect.center());
     s.until("the window closed", |out, _| !has(out, DETAILS));
     assert!(s.core.snapshot().pending.is_empty(), "cancel drops it");
@@ -688,19 +693,19 @@ fn settings_save_the_draft_and_cancel_drops_it() {
 const BY_ACCOUNT: &str = "Put Instagram downloads in a folder per account";
 
 /// TS e2e "shows the Command line section in Settings": the section, between Instagram and System, with its note.
-/// Until cutover the note says the command comes after the switch (the TS one: "Available in the installed app.").
+/// A test run has no install of its own: the note says the installed app has it (TS).
 #[test]
 fn settings_show_the_command_line_section() {
-    const GATED: &str = "Available after the switch from the Electron app.";
+    const UNAVAILABLE: &str = "Available in the installed app.";
     let mut s = Shell::start();
     let out = s.frame(vec![]);
     s.click(top(&out, "Settings").rect.center());
     s.frame(vec![]);
-    let out = scroll_settings_to(&mut s, GATED);
+    let out = scroll_settings_to(&mut s, UNAVAILABLE);
     let heading = top(&out, "Command line");
     assert!(top(&out, BY_ACCOUNT).rect.max.y < heading.rect.min.y);
-    assert!(heading.rect.max.y < top(&out, GATED).rect.min.y);
-    assert!(top(&out, GATED).rect.max.y < top(&out, TRAY).rect.min.y);
+    assert!(heading.rect.max.y < top(&out, UNAVAILABLE).rect.min.y);
+    assert!(top(&out, UNAVAILABLE).rect.max.y < top(&out, TRAY).rect.min.y);
     assert!(!has(&out, "Install command line tool"));
 }
 
@@ -1177,6 +1182,26 @@ fn the_after_all_quit_closes_the_window_like_the_trays_quit() {
     assert!(s.scheduled.as_ref().unwrap().power.actions().is_empty());
 }
 
+/// D8: a signal that ends the process (SIGTERM from `systemctl stop`, a closed console) asks the core
+/// to quit; a window hidden in the tray (`--hidden`) closes for good as on the tray's Quit, and
+/// `main` then shuts the core down.
+#[test]
+fn a_quit_request_closes_a_window_hidden_in_the_tray() {
+    let mut s = Shell::start_with(true, true);
+    s.frame(vec![]);
+    let core = s.core.clone();
+    core.request_quit();
+    logic_until(&mut s, "the close", |commands| {
+        commands.contains(&ViewportCommand::Close)
+    });
+    // the close that follows is not turned into a hide
+    let commands = root_commands(&s.frame_with(vec![], true));
+    assert!(
+        !commands.contains(&ViewportCommand::CancelClose),
+        "{commands:?}"
+    );
+}
+
 // ---- the Telegram section ----
 
 const TELEGRAM_ON: &str = "Enable the Telegram bot";
@@ -1194,6 +1219,13 @@ fn every_text(output: &FullOutput) -> Vec<String> {
         .flatten()
         .map(str::to_string)
         .collect()
+}
+
+/// The section's last call has answered: its controls, the on/off box among them, are off while one runs. The bot's
+/// status (what the waits below look for) can show a change before the call that made it answers, a frame or more
+/// apart on a loaded machine, and a click in between does nothing.
+fn answered(output: &FullOutput) -> bool {
+    !top(output, TELEGRAM_ON).disabled
 }
 
 /// The input named `name` (not its label).
@@ -1222,7 +1254,6 @@ fn the_telegram_section_saves_the_token_pairs_and_unpairs_through_its_own_calls(
         &out,
         "Create a bot with @BotFather in Telegram, paste its token here, then pair your chat."
     ));
-    assert!(has(&out, turbodl_app::ui::telegram_section::PREVIEW_NOTE));
     assert_eq!(top(&out, TELEGRAM_ON).toggled, Some(false));
     let out = s.until("no token yet", |out, _| has(out, "No bot token yet."));
     assert!(bottom(&out, "Pair").disabled);
@@ -1243,7 +1274,10 @@ fn the_telegram_section_saves_the_token_pairs_and_unpairs_through_its_own_calls(
     s.click(top(&out, "Save token").rect.center());
     let out = s.until("saved", |out, core| {
         // ("Saved" alone is also the sidebar's Instagram section)
-        core.snapshot().telegram.token_set && has(out, "Replace") && has(out, "Off.")
+        core.snapshot().telegram.token_set
+            && has(out, "Replace")
+            && has(out, "Off.")
+            && answered(out)
     });
     assert!(!has(&out, "Save token"), "the field went");
     assert!(!bottom(&out, "Pair").disabled);
@@ -1286,7 +1320,7 @@ fn the_telegram_section_saves_the_token_pairs_and_unpairs_through_its_own_calls(
         .text(OWNER, &format!("/start {code}"));
     let connected = format!("Connected as @{FAKE_BOT_NAME}.");
     let out = s.until("paired", |out, _| {
-        has(out, "Bound to 42") && has(out, &connected)
+        has(out, "Bound to 42") && has(out, &connected) && answered(out)
     });
     assert!(has(&out, &format!("Saved (@{FAKE_BOT_NAME})")));
     assert_eq!(top(&out, TELEGRAM_ON).toggled, Some(true));
@@ -1296,12 +1330,14 @@ fn the_telegram_section_saves_the_token_pairs_and_unpairs_through_its_own_calls(
     // off, then Unpair, then Remove
     s.click(top(&out, TELEGRAM_ON).rect.center());
     let out = s.until("off", |out, core| {
-        !core.snapshot().settings.telegram.enabled && has(out, "Off.")
+        !core.snapshot().settings.telegram.enabled && has(out, "Off.") && answered(out)
     });
     assert_eq!(top(&out, TELEGRAM_ON).toggled, Some(false));
     s.click(top(&out, "Unpair").rect.center());
     let out = s.until("unpaired", |out, core| {
-        core.snapshot().settings.telegram.chat_id.is_none() && !has(out, "Bound to 42")
+        core.snapshot().settings.telegram.chat_id.is_none()
+            && !has(out, "Bound to 42")
+            && answered(out)
     });
     assert!(input_node(&out, "Chat").value.as_deref() == Some(""));
     s.click(top(&out, "Remove").rect.center());
@@ -1338,7 +1374,9 @@ fn the_telegram_section_binds_a_chat_and_the_dialogs_save_leaves_the_bot_alone()
     let out = s.frame(vec![]);
     s.click(top(&out, "Bind").rect.center());
     let out = s.until("bound", |out, core| {
-        core.snapshot().settings.telegram.chat_id == Some(42) && has(out, "Bound to 42")
+        core.snapshot().settings.telegram.chat_id == Some(42)
+            && has(out, "Bound to 42")
+            && answered(out)
     });
     assert!(!has(&out, "A chat id is a whole number above 0."));
 

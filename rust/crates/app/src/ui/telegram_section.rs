@@ -4,8 +4,7 @@
 //! that takes its text goes, or at Cancel, and neither the field nor a call shows the token in its `Debug` text or to
 //! screen readers.
 //!
-//! Beyond the TSX: [`PREVIEW_NOTE`] (D-T4, shown until the switch from the Electron app: [`preview_note`]), and the
-//! chat field also refuses ids past 2^53 - 1 itself, in the service's words.
+//! Beyond the TSX: the chat field also refuses ids past 2^53 - 1 itself, in the service's words.
 
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,22 +15,11 @@ use turbodl_core::telegram::types::{CHAT_ID_PROBLEM, TelegramState, TelegramStat
 
 use super::modals::{self, ButtonKind, button, check, error_text, field_label, input};
 use super::theme::palette_of;
-use crate::cli_install::INSTALL_CLI_COMMAND;
 
 pub const HEADING: &str = "Telegram";
 pub const ENABLE: &str = "Enable the Telegram bot";
 pub const NOTE: &str =
     "Create a bot with @BotFather in Telegram, paste its token here, then pair your chat.";
-/// Not in the TSX (D-T4): the preview and the Electron app keep their own bot settings until the switch.
-pub const PREVIEW_NOTE: &str = "Preview: use a separate test bot until the switch from the Electron app. Two \
-                                apps on one bot token get in each other's way: Telegram lets only one of them \
-                                read its messages, and the chat may be answered twice.";
-/// [`PREVIEW_NOTE`] until the switch from the Electron app: the same switch that lets the command line be installed
-/// ([`INSTALL_CLI_COMMAND`]), so the cutover takes the note away.
-pub fn preview_note() -> Option<&'static str> {
-    (!INSTALL_CLI_COMMAND).then_some(PREVIEW_NOTE)
-}
-
 pub const TOKEN_LABEL: &str = "Bot token";
 pub const CHAT_LABEL: &str = "Chat";
 pub const SAVE_TOKEN: &str = "Save token";
@@ -327,9 +315,6 @@ pub fn section(
     }
     // `.field-note`: under its box
     modals::muted(ui, NOTE);
-    if let Some(note) = preview_note() {
-        modals::muted(ui, note);
-    }
 
     let width = ui.available_width();
     ui.add_space(4.0);

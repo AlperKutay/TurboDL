@@ -142,6 +142,7 @@ use crate::controller::{
 };
 use crate::instagram::platform::{InstagramPlatform, NoInstagram};
 use crate::instagram::view::{InstagramState, OpenRequest};
+use crate::migrate::{self, ElectronSystem};
 use crate::paths;
 use crate::pending::{DownloadDecision, PendingDownload, PendingList};
 use crate::power::{PowerAction, PowerRunner, RecordingPowerRunner};
@@ -176,12 +177,29 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
-    /// `$TURBODL_USER_DATA` or `<data dir>/TurboDL-rust`, and the user's Downloads folder.
+    /// `$TURBODL_USER_DATA` or `<config dir>/TurboDL` (debug builds: `TurboDL-dev`), and the user's Downloads folder.
     pub fn from_env() -> Self {
         Self {
             data_dir: paths::user_data_dir(),
             downloads_dir: paths::downloads_dir(),
         }
+    }
+}
+
+/// The settings a first start (no settings.json) takes: the Electron app's, or for an isolated run
+/// ([`StartOptions::isolated`]) its own download folder and no clipboard watching.
+fn first_start_settings(downloads_dir: &Path, isolated: bool) -> Settings {
+    let defaults = Settings::defaults(downloads_dir);
+    if !isolated {
+        return defaults;
+    }
+    Settings {
+        base_dir: downloads_dir
+            .join(turbodl_core::user_data::DEV_DATA_DIR_NAME)
+            .to_string_lossy()
+            .into_owned(),
+        watch_clipboard: false,
+        ..defaults
     }
 }
 
@@ -232,6 +250,12 @@ pub struct StartOptions {
     /// Turns launch at login on and off when the setting changes; `None` touches nothing (the
     /// default, so tests and `TURBODL_USER_DATA` runs never change the system's login items).
     pub launch_at_login: Option<Arc<dyn LaunchAtLogin>>,
+    /// Not the installed app (a debug build or a test run; `main` sets it from
+    /// [`crate::lifecycle::installed_run`]): a first start downloads into `<Downloads>/TurboDL-dev`
+    /// and doesn't watch the clipboard, so it never shares the installed app's download folder
+    /// (two apps' `<name>.turbodl` files) or answers its copied links. `false` (the default): the
+    /// Electron app's defaults.
+    pub isolated: bool,
     /// Test seam (TS `ytdlpCommand`): runs a stand-in instead of the downloaded yt-dlp.
     pub ytdlp_command: Option<YtdlpCommand>,
     /// The ffmpeg that joins tracks; `None`: the one next to the executable, if any.
@@ -257,13 +281,16 @@ pub struct StartOptions {
     /// the app's own rules for this run; by default this executable, in the tray.
     pub launch: Option<ApiLaunch>,
     /// Puts the `turbodl` command on the PATH from Settings. `None` (the default) touches nothing and answers that
-    /// the command comes later: only `main` passes the system's, in an installed app once
-    /// [`crate::cli_install::INSTALL_CLI_COMMAND`] is on.
+    /// the installed app has it: only `main` passes the system's, in an installed app.
     pub cli_install: Option<CliDeps>,
     /// How the Telegram bot reaches Telegram and keeps its token (TS `telegram`). `None` (the default, every test):
     /// the token in a plain file and an address where nothing answers ([`NO_TELEGRAM_API`]); only `main` passes
     /// Telegram's own and the keyring.
     pub telegram: Option<TelegramOptions>,
+    /// Takes over an Electron TurboDL's data folder (`migrate`), and refuses the start while an Electron copy runs on
+    /// it. `None` (the default, every test run and debug build): nothing is adopted or checked; only `main` passes
+    /// the system's, in an installed app.
+    pub migration: Option<Arc<dyn ElectronSystem>>,
 }
 
 impl Default for StartOptions {
@@ -275,6 +302,7 @@ impl Default for StartOptions {
             save_debounce: Duration::from_millis(250),
             quit_wait: Duration::from_secs(5),
             launch_at_login: None,
+            isolated: false,
             ytdlp_command: None,
             ffmpeg_path: None,
             power: Arc::new(RecordingPowerRunner::default()),
@@ -287,6 +315,7 @@ impl Default for StartOptions {
             launch: None,
             cli_install: None,
             telegram: None,
+            migration: None,
         }
     }
 }
@@ -300,6 +329,10 @@ pub enum StartError {
     AlreadyRunning,
     /// `state.json` could be neither read nor copied aside: a save would replace it.
     State(io::Error),
+    /// An Electron TurboDL runs on the data folder.
+    ElectronRunning,
+    /// The Electron app's stores couldn't be kept before taking its folder over (what failed); nothing was changed.
+    Takeover(String),
 }
 
 impl fmt::Display for StartError {
@@ -310,6 +343,12 @@ impl fmt::Display for StartError {
                 f.write_str("TurboDL is already running with this data folder.")
             }
             StartError::State(err) => write!(f, "State file problem: {err}"),
+            StartError::ElectronRunning => f.write_str(migrate::STILL_RUNNING),
+            StartError::Takeover(err) => write!(
+                f,
+                "TurboDL couldn't keep a copy of the old TurboDL's files ({err}). Nothing was changed: close what \
+                 uses them and start TurboDL again."
+            ),
         }
     }
 }
@@ -500,7 +539,7 @@ pub struct AppCore {
     documents_dir: PathBuf,
     extension_dir: PathBuf,
     cli_install: Option<CliDeps>,
-    /// Cancelled when the after-all action is to quit the app (see [`AppCore::quit_request`]).
+    /// Cancelled when something asks the app to quit ([`AppCore::request_quit`]).
     quit_request: CancellationToken,
     events: broadcast::Sender<CoreEvent>,
     waker: Mutex<Option<Waker>>,
@@ -568,9 +607,23 @@ impl AppCore {
     /// snapshot's `bridge` says why, as the banner does.
     pub async fn start(paths: AppPaths, options: StartOptions) -> Result<Arc<AppCore>, StartError> {
         let instance_lock = lock_data_dir(&paths.data_dir)?;
+        // before anything reads the folder: an Electron copy on it stops the start, Electron's data is taken over
+        let update_note = match &options.migration {
+            Some(system) => migrate::adopt(
+                &paths.data_dir,
+                &options.version,
+                system.as_ref(),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .map_err(|refusal| match refusal {
+                migrate::Refusal::ElectronRunning => StartError::ElectronRunning,
+                migrate::Refusal::Backup(err) => StartError::Takeover(err),
+            })?,
+            None => None,
+        };
         let settings_file = SettingsFile::new(
             &paths.data_dir,
-            paths::default_settings(&paths.downloads_dir),
+            first_start_settings(&paths.downloads_dir, options.isolated),
             options.save_debounce,
         );
         let settings: SharedSettings = Arc::new(Mutex::new(settings_file.load()));
@@ -632,7 +685,8 @@ impl AppCore {
         let platform = options.instagram;
         let telegram_options = options.telegram;
         // the kept session, read on the blocking threads (it may ask the keyring); TS reads it in the constructor
-        let session = instagram::load_session(&paths.data_dir, platform.as_ref()).await;
+        let session =
+            instagram::load_session(&paths.data_dir, platform.as_ref(), update_note).await;
         let core = Arc::new_cyclic(|me| AppCore {
             instagram: instagram::Instagram::new(instagram::Wiring {
                 me: me.clone(),
@@ -1385,31 +1439,35 @@ impl AppCore {
         self.scheduler.cancel_countdown();
     }
 
-    /// True once the scheduler's after-all action asked the app to quit.
+    /// True once something asked the app to quit ([`AppCore::request_quit`]).
     pub fn quit_requested(&self) -> bool {
         self.quit_request.is_cancelled()
     }
 
-    /// Completes when the scheduler's after-all action asks the app to quit (TS `ui.quit()`):
-    /// the window then quits as through the tray's Quit, a `--headless` run as on Ctrl-C. The
-    /// waker runs too, so a window hidden in the tray sees it.
+    /// Completes when something asks the app to quit ([`AppCore::request_quit`]): the window
+    /// then quits as through the tray's Quit, a `--headless` run as on Ctrl-C.
     pub fn quit_request(&self) -> impl Future<Output = ()> + Send + 'static {
         self.quit_request.clone().cancelled_owned()
     }
 
     /// The after-all action, once its countdown ended: sleep and shutdown go to the power runner,
-    /// quit to [`AppCore::quit_request`].
+    /// quit to [`AppCore::request_quit`].
     fn run_after_all(&self, action: AfterAllAction) {
         if self.quitting.is_cancelled() {
             return;
         }
         match PowerAction::from_after_all(action) {
             Some(power) => self.power.run(power),
-            None => {
-                self.quit_request.cancel();
-                self.wake();
-            }
+            None => self.request_quit(),
         }
+    }
+
+    /// Asks the app to quit as the tray's Quit does (TS `ui.quit()`): the scheduler's after-all quit,
+    /// or a signal that ends the process (SIGTERM, a closed console). The waker runs too, so a window
+    /// hidden in the tray sees it.
+    pub fn request_quit(&self) {
+        self.quit_request.cancel();
+        self.wake();
     }
 
     /// TS `noteOwnClipboardText`: text TurboDL puts on the clipboard itself ("Copy link") must
@@ -1645,7 +1703,7 @@ impl AppCore {
     /// Settings' "Install command line tool" (`install`) or "Remove", then the status afterwards (TS `changeCli`).
     pub async fn change_cli(&self, install: bool) -> (Result<(), String>, CliStatus) {
         let result = match self.cli_install.clone() {
-            None => Err(cli_install::unsupported_note().to_string()),
+            None => Err(cli_install::UNAVAILABLE.to_string()),
             Some(deps) => self
                 .blocking(move || {
                     if install {

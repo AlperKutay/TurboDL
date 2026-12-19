@@ -213,6 +213,7 @@ impl CdpPage {
             cache: false,
             profiles: &self.shared.profiles,
             running: &self.shared.running,
+            start_limit: self.shared.start_limit,
         })
         .await?;
         // closed while the browser started: no page is made at all
@@ -423,6 +424,7 @@ pub(crate) async fn browser_agent(shared: &Shared) -> Result<String, String> {
         cache: false,
         profiles: &shared.profiles,
         running: &shared.running,
+        start_limit: shared.start_limit,
     })
     .await?;
     // dropped (the browser torn down) on a blocking thread, on every way out

@@ -1,13 +1,13 @@
 //! Launch at login (`apps/desktop/test/autostart.test.ts`, plus the Windows Run value and the
-//! macOS LaunchAgent Electron's `setLoginItemSettings` makes) under the preview identity. Every
+//! macOS LaunchAgent Electron's `setLoginItemSettings` makes) under TurboDL's identity. Every
 //! test writes to an injected place: a temp folder, or on Windows a temp key under
 //! `HKCU\Software\TurboDL-rust-test-<uuid>`, deleted afterwards. The real Run key is never touched.
 
 use std::path::{Path, PathBuf};
 
 use turbodl_app::autostart::{
-    Autostart, DESKTOP_FILE, LAUNCH_AGENT_LABEL, Launch, LaunchAtLogin, NAME, RUN_KEY, Target,
-    app_file, apply, desktop_entry, desktop_entry_file, desktop_exec_arg, launch_agent,
+    Autostart, DESKTOP_FILE, LAUNCH_AGENT_LABEL, Launch, LaunchAtLogin, NAME, RUN_KEY, RUN_VALUE,
+    Target, app_file, apply, desktop_entry, desktop_entry_file, desktop_exec_arg, launch_agent,
     launch_agent_file, run_command, system_target,
 };
 
@@ -19,11 +19,12 @@ fn launch(exe: &str) -> Launch {
 }
 
 #[test]
-fn the_preview_identity_is_not_the_electron_apps() {
-    assert_eq!(NAME, "TurboDL (Rust preview)");
+fn the_entries_carry_turbodls_identity() {
+    assert_eq!(NAME, "TurboDL");
+    assert_eq!(RUN_VALUE, "TurboDL");
     assert_eq!(RUN_KEY, r"Software\Microsoft\Windows\CurrentVersion\Run");
-    assert_eq!(LAUNCH_AGENT_LABEL, "app.turbodl.rustpreview");
-    assert_eq!(DESKTOP_FILE, "turbodl-rust-preview.desktop");
+    assert_eq!(LAUNCH_AGENT_LABEL, "com.turbodl.app");
+    assert_eq!(DESKTOP_FILE, "turbodl.desktop");
 }
 
 #[test]
@@ -62,21 +63,21 @@ fn an_appimage_starts_from_its_file_not_its_mount() {
 }
 
 #[test]
-fn the_system_target_is_the_preview_ones() {
+fn the_system_target_is_turbodls() {
     let target = system_target(Path::new("/home/a"), None);
     if cfg!(windows) {
         assert_eq!(
             target,
             Target::RunValue {
                 key: RUN_KEY.to_string(),
-                value: NAME.to_string()
+                value: RUN_VALUE.to_string()
             }
         );
     } else if cfg!(target_os = "macos") {
         assert_eq!(
             target,
             Target::LaunchAgent(PathBuf::from(
-                "/home/a/Library/LaunchAgents/app.turbodl.rustpreview.plist"
+                "/home/a/Library/LaunchAgents/com.turbodl.app.plist"
             ))
         );
     } else {
@@ -86,7 +87,7 @@ fn the_system_target_is_the_preview_ones() {
                 Path::new("/home/a")
                     .join(".config")
                     .join("autostart")
-                    .join("turbodl-rust-preview.desktop")
+                    .join("turbodl.desktop")
             )
         );
     }
@@ -131,7 +132,7 @@ fn writes_an_entry_that_starts_turbodl_hidden_skipped_once_its_file_is_gone() {
         [
             "[Desktop Entry]",
             "Type=Application",
-            "Name=TurboDL (Rust preview)",
+            "Name=TurboDL",
             "Comment=Starts TurboDL in the background",
             r#"Exec="/home/a/My Apps/TurboDL.AppImage" --hidden"#,
             "TryExec=/home/a/My Apps/TurboDL.AppImage",
@@ -195,7 +196,7 @@ fn the_launch_agent_runs_the_exe_hidden_at_login() {
         Path::new("/Users/a")
             .join("Library")
             .join("LaunchAgents")
-            .join("app.turbodl.rustpreview.plist")
+            .join("com.turbodl.app.plist")
     );
     assert_eq!(
         launch_agent(&launch("/Applications/Tom & Jerry's <Apps>/TurboDL")),
@@ -205,7 +206,7 @@ fn the_launch_agent_runs_the_exe_hidden_at_login() {
             r#"<plist version="1.0">"#,
             "<dict>",
             "  <key>Label</key>",
-            "  <string>app.turbodl.rustpreview</string>",
+            "  <string>com.turbodl.app</string>",
             "  <key>ProgramArguments</key>",
             "  <array>",
             "    <string>/Applications/Tom &amp; Jerry&apos;s &lt;Apps&gt;/TurboDL</string>",
@@ -242,17 +243,17 @@ fn writes_and_removes_the_launch_agent() {
 }
 
 #[test]
-fn only_a_desktop_entry_is_refreshed_at_start() {
-    // TS rewrites the Linux entry on every start (a moved AppImage); Electron does nothing on
-    // Windows and macOS until the setting changes
+fn every_entry_is_refreshed_at_start() {
+    // TS rewrites the Linux entry on every start (a moved AppImage); here every OS does, as the
+    // exe moved at the switch from the Electron app (and an installer can move it again)
     let item = |target| Autostart {
         target,
         launch: launch("/a"),
     };
     assert!(item(Target::DesktopEntry(PathBuf::from("/x"))).refresh_at_start());
-    assert!(!item(Target::LaunchAgent(PathBuf::from("/x"))).refresh_at_start());
+    assert!(item(Target::LaunchAgent(PathBuf::from("/x"))).refresh_at_start());
     assert!(
-        !item(Target::RunValue {
+        item(Target::RunValue {
             key: "k".into(),
             value: "v".into()
         })
@@ -304,24 +305,24 @@ mod registry {
         let key = TempKey::new();
         let target = Target::RunValue {
             key: key.0.clone(),
-            value: NAME.to_string(),
+            value: RUN_VALUE.to_string(),
         };
         // switching it off where there is nothing creates nothing
         apply(&target, false, &launch(r"C:\a\turbodl-app.exe")).unwrap();
         assert!(!key.exists());
         apply(&target, true, &launch(r"C:\a\turbodl-app.exe")).unwrap();
         assert_eq!(
-            key.value(NAME).unwrap(),
+            key.value(RUN_VALUE).unwrap(),
             r#""C:\a\turbodl-app.exe" --hidden"#
         );
         apply(&target, true, &launch(r"D:\b c\turbodl-app.exe")).unwrap();
         assert_eq!(
-            key.value(NAME).unwrap(),
+            key.value(RUN_VALUE).unwrap(),
             r#""D:\b c\turbodl-app.exe" --hidden"#
         );
         apply(&target, false, &launch(r"D:\b c\turbodl-app.exe")).unwrap();
         assert_eq!(
-            key.value(NAME).unwrap_err().kind(),
+            key.value(RUN_VALUE).unwrap_err().kind(),
             std::io::ErrorKind::NotFound
         );
         apply(&target, false, &launch(r"D:\b c\turbodl-app.exe")).unwrap();
@@ -333,16 +334,19 @@ mod registry {
         let (k, _) = RegKey::predef(HKEY_CURRENT_USER)
             .create_subkey(&key.0)
             .unwrap();
-        k.set_value("TurboDL", &r#""C:\electron\TurboDL.exe" --hidden"#)
-            .unwrap();
+        k.set_value(
+            "electron.app.TurboDL",
+            &r#""C:\electron\TurboDL.exe" --hidden"#,
+        )
+        .unwrap();
         let target = Target::RunValue {
             key: key.0.clone(),
-            value: NAME.to_string(),
+            value: RUN_VALUE.to_string(),
         };
         apply(&target, true, &launch(r"C:\a\turbodl-app.exe")).unwrap();
         apply(&target, false, &launch(r"C:\a\turbodl-app.exe")).unwrap();
         assert_eq!(
-            key.value("TurboDL").unwrap(),
+            key.value("electron.app.TurboDL").unwrap(),
             r#""C:\electron\TurboDL.exe" --hidden"#
         );
     }
@@ -353,16 +357,16 @@ mod registry {
         let item = Autostart {
             target: Target::RunValue {
                 key: key.0.clone(),
-                value: NAME.to_string(),
+                value: RUN_VALUE.to_string(),
             },
             launch: launch(r"C:\a\turbodl-app.exe"),
         };
         item.apply(true).unwrap();
         assert_eq!(
-            key.value(NAME).unwrap(),
+            key.value(RUN_VALUE).unwrap(),
             r#""C:\a\turbodl-app.exe" --hidden"#
         );
         item.apply(false).unwrap();
-        assert!(key.value(NAME).is_err());
+        assert!(key.value(RUN_VALUE).is_err());
     }
 }

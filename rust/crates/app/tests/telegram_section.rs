@@ -3,8 +3,8 @@
 //! `tests/window_flows.rs`.
 
 use turbodl_app::ui::telegram_section::{
-    COULD_NOT_CHANGE, PREVIEW_NOTE, TelegramAnswer, TelegramCall, TelegramForm, bound_line,
-    pairing_line, preview_note, saved_line, status_line,
+    COULD_NOT_CHANGE, TelegramAnswer, TelegramCall, TelegramForm, bound_line, pairing_line,
+    saved_line, status_line,
 };
 use turbodl_core::telegram::types::{TelegramPairing, TelegramState, TelegramStatus};
 
@@ -94,15 +94,6 @@ fn names_the_saved_token_the_bound_chat_and_a_live_pairing() {
         ..pairing
     };
     assert_eq!(pairing_line(&bound, 0), None);
-}
-
-#[test]
-fn has_the_preview_note_until_the_switch() {
-    assert!(PREVIEW_NOTE.contains("separate test bot"), "{PREVIEW_NOTE}");
-    assert_eq!(
-        preview_note(),
-        (!turbodl_app::cli_install::INSTALL_CLI_COMMAND).then_some(PREVIEW_NOTE)
-    );
 }
 
 #[test]

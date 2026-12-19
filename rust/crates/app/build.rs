@@ -3,7 +3,7 @@
 //! that binary: the package's `turbodl.exe` (the command line) is not the app.
 //!
 //! `assets/turbodl.ico` is committed, not generated at build time: it was made once from
-//! `apps/desktop/resources/icons/icon.png` (the Electron app's icon) as one multi-size file
+//! `assets/icons/icon.png` (the Electron app's icon) as one multi-size file
 //! (16, 24, 32, 48, 64, 128, 256), so the build needs no image crates. To change the icon,
 //! regenerate that file from the PNG.
 
@@ -16,8 +16,8 @@ fn main() {
     let mut resource = winresource::WindowsResource::new();
     resource
         .set_icon("assets/turbodl.ico")
-        .set("ProductName", "TurboDL (Rust preview)")
-        .set("FileDescription", "TurboDL (Rust preview)")
+        .set("ProductName", "TurboDL")
+        .set("FileDescription", "TurboDL")
         // FileVersion and ProductVersion come from CARGO_PKG_VERSION; no CompanyName
         .set("InternalName", "turbodl-app")
         .set("OriginalFilename", "turbodl-app.exe");

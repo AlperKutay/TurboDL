@@ -1,7 +1,7 @@
 //! The real process around [`run`] (TS `cli/index.ts`): its arguments, folder, streams, terminal and Ctrl+C, the
-//! bot token read from stdin ([`crate::secret`]), the app's data folder (`user_data_dir`, the app's own rule: the preview's `TurboDL-rust` until the switch from the
-//! Electron app), and the app started detached as the native host starts it; on a single-threaded runtime. The
-//! `turbodl` binary is only a call to [`main`].
+//! bot token read from stdin ([`crate::secret`]), the app's data folder (`user_data_dir`, the app's own rule, so a
+//! debug command finds a debug app), and the app started detached as the native host starts it; on a
+//! single-threaded runtime. The `turbodl` binary is only a call to [`main`].
 //!
 //! Not ported: the TS skipped an AppImage launcher's `--no-sandbox` first argument; this command is its own program,
 //! started by no AppImage launcher.
