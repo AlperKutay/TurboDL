@@ -102,6 +102,8 @@ fn main() {
             .ok()
     };
     let paths = AppPaths::from_env();
+    // before anything below can panic (the start's options reach the system): a box and the crash log, not silence
+    install_panic_hook(paths.data_dir.clone(), alert);
     // test runs (TURBODL_USER_DATA) never get the keyring, and say so
     let plan =
         turbodl_app::instagram::platform::run_plan(test_run(), |name| std::env::var(name).ok());
@@ -131,7 +133,6 @@ fn main() {
         ..StartOptions::default()
     };
     let data_dir = paths.data_dir.clone();
-    install_panic_hook(data_dir.clone(), alert);
     // no Instagram browser starts until the start sweep has run: the gate closes before anything could start one
     // (the sweep itself runs once this is the only copy, below). Nothing awaited inside `AppCore::start` may reach a
     // browser launch (`instagram_browser::launch`): it would wait for a gate that opens only after start returns.
