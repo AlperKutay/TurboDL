@@ -384,10 +384,16 @@ async fn a_job_that_reads_as_ended_keeps_no_screen_backup_out() {
     );
 }
 
-/// A screen backup started while the last screen job's end is still being told: it waits for the lane's turn, runs,
-/// and the late end of the old job tells the screen nothing over the new one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn a_screen_backup_started_while_the_last_ones_end_is_told_runs_after_it() {
+/// A screen job of sample.user (posts, then highlights) that has ended but whose end isn't told yet: it reads as
+/// ended and still holds the lane's turn until the returned sender lets its end go on. The site also has
+/// second.user (one post).
+struct Parked {
+    s: Screen,
+    first: String,
+    go: std::sync::mpsc::Sender<()>,
+}
+
+async fn parked_first_job() -> Parked {
     let second = ProfileSpec::new(person("55", "second.user"), vec![vec![photo("4")]]);
     let s = screen_rig(profiles(vec![sample(), second])).await;
     // the second page opened is the highlights part's: the first job waits between its parts until the test lets it
@@ -405,7 +411,8 @@ async fn a_screen_backup_started_while_the_last_ones_end_is_told_runs_after_it()
     let parked = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (go, wait) = std::sync::mpsc::channel::<()>();
     let wait = Mutex::new(wait);
-    let _unsubscribe = s.r.jobs.subscribe(&first, {
+    // (dropping what subscribe returns keeps the listener)
+    let _ = s.r.jobs.subscribe(&first, {
         let parked = parked.clone();
         move |event: &JobEvent| {
             if matches!(&event.body, JobEventBody::State { state } if state.is_ended()) {
@@ -417,6 +424,14 @@ async fn a_screen_backup_started_while_the_last_ones_end_is_told_runs_after_it()
     let_in.send_replace(true);
     until(|| parked.load(std::sync::atomic::Ordering::SeqCst)).await;
     assert!(s.r.jobs.get(&first).unwrap().state.is_ended());
+    Parked { s, first, go }
+}
+
+/// A screen backup started while the last screen job's end is still being told: it waits for the lane's turn, runs,
+/// and the late end of the old job tells the screen nothing over the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_screen_backup_started_while_the_last_ones_end_is_told_runs_after_it() {
+    let Parked { s, first, go } = parked_first_job().await;
     let started = {
         let screen = s.screen.clone();
         tokio::spawn(async move {
@@ -445,6 +460,33 @@ async fn a_screen_backup_started_while_the_last_ones_end_is_told_runs_after_it()
         s.told().last().cloned().flatten().map(|v| v.username),
         Some("second.user".to_string())
     );
+}
+
+/// Two screen backups started at once in that moment: the first job reads as ended, so one of them gets through; its
+/// fresh job waits in the lane, so the other is refused. Exactly one new job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn two_screen_backups_started_while_the_last_ones_end_is_told_let_one_through() {
+    let Parked { s, first, go } = parked_first_job().await;
+    let start = |username: &'static str| {
+        let screen = s.screen.clone();
+        tokio::spawn(async move { screen.start_profile_backup(username, &POSTS_ONLY).await })
+    };
+    let (a, b) = (start("second.user"), start("sample.user"));
+    // one is refused at once; the other's job is made and waits for the turn the first job still holds
+    until(|| a.is_finished() || b.is_finished()).await;
+    until(|| s.jobs().len() == 2).await;
+    assert!(!(a.is_finished() && b.is_finished()));
+    go.send(()).unwrap();
+    let mut answers = vec![a.await.unwrap(), b.await.unwrap()];
+    answers.sort_by_key(|answer| answer.is_ok());
+    assert_eq!(
+        answers,
+        [StartResult::failed(BACKUP_RUNNING), StartResult::Ok]
+    );
+    let jobs = s.jobs();
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    assert_eq!(s.r.ended(&jobs[0].id).await.state, JobState::Done);
+    assert_eq!(s.r.ended(&first).await.state, JobState::Done);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

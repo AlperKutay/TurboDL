@@ -223,7 +223,8 @@ impl InstagramLane {
     }
 
     /// A job holds the turn or waits for it: a backup started outside the lane now would come between its parts. A
-    /// job that reads as ended counts no more, though it may hold the turn a moment longer: it has no parts left.
+    /// job that reads as ended counts no more, though it may hold the turn a moment longer: it starts no further part.
+    /// A backup it already started is still seen by `Backups::is_running`, which the callers ask too.
     pub fn busy(&self) -> bool {
         let turn = self.shared.turn();
         turn.holder.as_ref().is_some_and(|job| !job.is_ending())
