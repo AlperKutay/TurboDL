@@ -25,7 +25,7 @@ use turbodl_core::instagram::options::{DEFAULT_SAVE_OPTIONS, ProfileSaveOptions}
 use turbodl_core::instagram::profile::InstagramProfile;
 use turbodl_core::instagram::profile_service::{ProfileResult, tagged_unreadable};
 use turbodl_core::instagram::saved::{SavedErrorKind, SavedPost};
-use turbodl_core::jobs::model::{JobKind, JobReason, JobRequest, JobState};
+use turbodl_core::jobs::model::{JobEvent, JobEventBody, JobKind, JobReason, JobRequest, JobState};
 use turbodl_core::jobs::screen_job::{
     ScreenBackupState, ScreenBackupView, ScreenBackups, ScreenBackupsDeps, profile_account,
 };
@@ -330,6 +330,52 @@ async fn refuses_a_screen_backup_while_a_job_holds_the_lane() {
     assert_eq!(s.jobs().len(), 1);
     let_in.send_replace(true);
     assert_eq!(s.r.ended(&id).await.state, JobState::Done);
+    assert_eq!(
+        s.screen
+            .start_profile_backup("sample.user", &POSTS_ONLY)
+            .await,
+        StartResult::Ok
+    );
+}
+
+/// A job that reads as ended keeps no screen backup out: its end is told (to its listeners, the screens, an API
+/// stream) before the lane passes its turn on, and whoever hears it, or reads the jobs then, may start the next
+/// backup at once (the TS app, single-threaded, never showed that moment).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_that_reads_as_ended_keeps_no_screen_backup_out() {
+    let mut empty = ProfileSpec::new(person("53", "other.user"), vec![vec![]]);
+    empty.profile.post_count = Some(0);
+    let s = screen_rig(profiles(vec![sample(), empty])).await;
+    let (let_in, gate) = watch::channel(false);
+    s.r.r.fake.tweaks().profile_gate_on = Some(Arc::new(move |username, _| {
+        (username == "other.user").then(|| gate.clone())
+    }));
+    s.r.sign_in();
+    let id =
+        s.r.jobs
+            .create(JobRequest::url("https://www.instagram.com/other.user/"))
+            .id;
+    until(|| s.opened().contains(&"other.user".to_string())).await;
+    assert!(s.r.r.lane.busy());
+    // as the job's end is told: whether it reads as ended, and whether a screen backup would be kept out
+    let heard: Arc<Mutex<Option<(bool, bool)>>> = Arc::default();
+    let _unsubscribe = s.r.jobs.subscribe(&id, {
+        let (heard, jobs, lane, id) = (
+            heard.clone(),
+            s.r.jobs.clone(),
+            s.r.r.lane.clone(),
+            id.clone(),
+        );
+        move |event: &JobEvent| {
+            if matches!(event.body, JobEventBody::End { .. }) {
+                let ended = jobs.get(&id).is_some_and(|j| j.state.is_ended());
+                *heard.lock().unwrap() = Some((ended, lane.busy()));
+            }
+        }
+    });
+    let_in.send_replace(true);
+    assert_eq!(s.r.ended(&id).await.state, JobState::Done);
+    assert_eq!(*heard.lock().unwrap(), Some((true, false)));
     assert_eq!(
         s.screen
             .start_profile_backup("sample.user", &POSTS_ONLY)

@@ -153,6 +153,24 @@ async fn is_busy_while_a_job_holds_the_turn_or_waits_for_it_and_free_once_they_e
 }
 
 #[tokio::test(start_paused = true)]
+async fn counts_a_job_that_reads_as_ended_no_more_though_it_holds_the_turn_until_its_end() {
+    let l = lane();
+    let (a, b) = (Job::new(), Job::new());
+    assert_eq!(l.backup(&a.lane, starts(StartResult::Ok).1).await, ok());
+    a.lane.ending();
+    assert!(!l.busy());
+    // a job waiting behind it still counts, and gets the turn only at the end
+    let second = spawn_backup(&l, &b, StartResult::Ok);
+    flush().await;
+    assert!(l.busy());
+    assert!(!second.is_finished());
+    a.lane.end();
+    assert_eq!(second.await.unwrap(), ok());
+    b.lane.ending();
+    assert!(!l.busy());
+}
+
+#[tokio::test(start_paused = true)]
 async fn leaves_a_cancelled_waiting_job_out() {
     let l = lane();
     let (a, b) = (Job::new(), Job::new());

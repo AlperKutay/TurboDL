@@ -439,6 +439,8 @@ impl JobRecord {
                 }
             }
             job.ended_at = Some((inner.now)());
+            // read as ended from here on: the lane keeps nobody out for it while its end is told
+            inner.lane.ending();
             let ended = job.state;
             let last = job.clone();
             inner.queue(&state, JobEventBody::State { state: ended });

@@ -12,6 +12,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use futures_util::future::BoxFuture;
@@ -40,6 +41,8 @@ type OnEnd = Box<dyn FnOnce() + Send>;
 struct JobTokens {
     cancel: CancellationToken,
     ended: CancellationToken,
+    /// Set once the job reads as ended ([`LaneJob::ending`]), before its end is told and its turn passed on.
+    ending: AtomicBool,
     /// What runs as [`LaneJob::end`] ends the job (the lane giving up its turn), each once.
     on_end: Mutex<Vec<OnEnd>>,
 }
@@ -51,6 +54,7 @@ impl LaneJob {
             tokens: Arc::new(JobTokens {
                 cancel,
                 ended,
+                ending: AtomicBool::new(false),
                 on_end: Mutex::new(Vec::new()),
             }),
         }
@@ -64,10 +68,18 @@ impl LaneJob {
         &self.tokens.ended
     }
 
+    /// The job reads as ended from now on (its record says so), though its end is still being told and its turn
+    /// passes on only at [`Self::end`]: the lane no longer counts it [`busy`](InstagramLane::busy). Whoever reads the
+    /// job as ended may start a backup at once (in TS nothing ran between the two).
+    pub fn ending(&self) {
+        self.tokens.ending.store(true, Ordering::SeqCst);
+    }
+
     /// The job has ended: fires `ended`, and the turn it held is the next job's before this returns (as the TS
     /// lane's `job.ended.then` runs before whoever awaited the end after it). A job ended by its token alone gives
     /// the turn up a moment later, from a task of the lane's.
     pub fn end(&self) {
+        self.ending();
         let ends = {
             let mut on_end = self.tokens.on_end.lock().unwrap_or_else(|e| e.into_inner());
             self.tokens.ended.cancel();
@@ -87,6 +99,10 @@ impl LaneJob {
         } else {
             on_end.push(f);
         }
+    }
+
+    fn is_ending(&self) -> bool {
+        self.tokens.ending.load(Ordering::SeqCst)
     }
 
     fn is(&self, other: &LaneJob) -> bool {
@@ -206,10 +222,12 @@ impl InstagramLane {
         }
     }
 
-    /// A job holds the turn or waits for it: a backup started outside the lane now would come between its parts.
+    /// A job holds the turn or waits for it: a backup started outside the lane now would come between its parts. A
+    /// job that reads as ended counts no more, though it may hold the turn a moment longer: it has no parts left.
     pub fn busy(&self) -> bool {
         let turn = self.shared.turn();
-        turn.holder.is_some() || !turn.queue.is_empty()
+        turn.holder.as_ref().is_some_and(|job| !job.is_ending())
+            || turn.queue.iter().any(|(job, _)| !job.is_ending())
     }
 
     /// Starts a backup in its turn: one lane job at a time in arrival order, then once the backup slot is free (also
