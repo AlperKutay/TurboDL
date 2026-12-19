@@ -48,7 +48,6 @@ CloseApplications=no
 SetupLogging=yes
 
 [Tasks]
-; checked by default over an Electron install, whose uninstaller removes its desktop shortcut (InitializeWizard)
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [InstallDelete]
@@ -62,6 +61,8 @@ Source: "{#PackageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 ; the AppUserModelID the Electron app's shortcut had: notifications and taskbar pins keep their identity
 Name: "{autoprograms}\TurboDL"; Filename: "{app}\turbodl-app.exe"; AppUserModelID: "com.turbodl.app"
 Name: "{autodesktop}\TurboDL"; Filename: "{app}\turbodl-app.exe"; AppUserModelID: "com.turbodl.app"; Tasks: desktopicon
+; over the Electron app, whose uninstaller removed its desktop shortcut: the new one takes its place
+Name: "{autodesktop}\TurboDL"; Filename: "{app}\turbodl-app.exe"; AppUserModelID: "com.turbodl.app"; Check: ReplacedElectron
 
 [Run]
 ; the first start takes over an Electron install's data, points the browsers and the command at this app: it runs
@@ -75,6 +76,16 @@ const
   ElectronGuid = 'f67a3020-5c30-52e0-9f65-f2281b3c0783';
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\';
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+
+var
+  // set by RemoveElectron once it removed an Electron install
+  ElectronRemoved: Boolean;
+
+// [Icons]: the Electron app's desktop shortcut is made again for the new app.
+function ReplacedElectron(): Boolean;
+begin
+  Result := ElectronRemoved;
+end;
 
 // Stops the processes named Names (comma separated, without .exe) whose program lies in Dir, and only those: the
 // Electron app's TurboDL.exe and the new turbodl.exe share a name. False when PowerShell couldn't run it (blocked
@@ -180,14 +191,8 @@ begin
   // the uninstaller run with _?= leaves itself (and whatever else is left) in the folder
   if not DelTree(Dir, True, True, True) then
     Log('Could not delete what is left of ' + Dir);
+  ElectronRemoved := True;
   Log('Removed the Electron TurboDL');
-end;
-
-procedure InitializeWizard();
-begin
-  // the Electron app had a desktop shortcut, which its uninstaller removes: the new one takes its place
-  if ElectronDirBeside(ExpandConstant('{localappdata}\Programs\TurboDL')) <> '' then
-    WizardSelectTasks('desktopicon');
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
