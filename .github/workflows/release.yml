@@ -118,7 +118,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force packaging-in | Out-Null
           Invoke-WebRequest "$env:ELECTRON_RELEASE/TurboDL-Setup-0.13.0.exe" -OutFile packaging-in/TurboDL-Setup-0.13.0.exe
-          ./rust/packaging/windows/test-installer.ps1 -ElectronSetup (Resolve-Path packaging-in/TurboDL-Setup-0.13.0.exe) -Setup (Resolve-Path "packaging-out/TurboDL-Setup-$env:VERSION.exe") -App (Resolve-Path rust/target/release/turbodl-app.exe)
+          ./rust/packaging/windows/test-installer.ps1 -ElectronSetup (Resolve-Path packaging-in/TurboDL-Setup-0.13.0.exe) -Setup (Resolve-Path "packaging-out/TurboDL-Setup-$env:VERSION.exe") -ReleaseApp (Resolve-Path rust/target/release/turbodl-app.exe)
 
       # --- macOS: the bundle, signed and notarized (Developer ID, the repository's secrets), the dmg, the checks ---
       - name: Bundle

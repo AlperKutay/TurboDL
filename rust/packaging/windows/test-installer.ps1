@@ -2,7 +2,7 @@
 # user's registry and data folder; never run it on a real PC).
 #   1. the Electron TurboDL 0.13.0 installed silently and started (its data, launchers and browser registration);
 #      while it runs, the check that keeps the new app off its folder (D10): its lockfile can't be opened to write
-#      (shared as the new app opens it), and the new app (`-App`, the release build, started as an installed run:
+#      (shared as the new app opens it), and the new app (`-ReleaseApp`, the release build, started as an installed run:
 #      no TURBODL_USER_DATA) refuses to start, leaving the folder as it was (no marker, no electron-backup,
 #      state.json unchanged);
 #   2. the new installer run silently while that copy runs: Electron's folder, keys and processes gone; the new
@@ -15,7 +15,7 @@
 param(
   [Parameter(Mandatory)] [string] $ElectronSetup,
   [Parameter(Mandatory)] [string] $Setup,
-  [Parameter(Mandatory)] [string] $App
+  [Parameter(Mandatory)] [string] $ReleaseApp
 )
 $ErrorActionPreference = "Continue"
 
@@ -61,8 +61,8 @@ if ($newKey -or (Test-Path $app) -or (Test-Path $data)) { throw "This runner alr
 # else of the build next to it)
 $appCopy = Join-Path $env:RUNNER_TEMP "turbodl-d10\turbodl-app.exe"
 New-Item -ItemType Directory -Force (Split-Path $appCopy) | Out-Null
-Copy-Item -LiteralPath $App -Destination $appCopy
-Write-Host "the release app for step 1b: $App ($((Get-Item -LiteralPath $App).Length) bytes), copied to $appCopy"
+Copy-Item -LiteralPath $ReleaseApp -Destination $appCopy
+Write-Host "the release app for step 1b: $ReleaseApp ($((Get-Item -LiteralPath $ReleaseApp).Length) bytes), copied to $appCopy"
 
 Write-Host "== 1. the Electron TurboDL 0.13.0"
 Check ((Run-Setup $ElectronSetup @("/S")) -eq 0) "Electron's installer exited 0"
