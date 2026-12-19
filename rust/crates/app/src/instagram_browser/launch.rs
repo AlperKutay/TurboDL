@@ -29,8 +29,8 @@ use tokio_util::sync::CancellationToken;
 use turbodl_core::media::process::{ToolProcess, spawn_tool_tied};
 
 /// How long the browser may take to start listening (about 1 s as a rule): shorter than the finder's 12 s, so a
-/// browser that never starts reaches the user as such.
-const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// browser that never starts reaches the user as such. The app's limit; tests may give a longer one.
+pub const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a killed browser is waited for before its profile is removed.
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 /// How long removing the profile is retried (Windows keeps a dead browser's files locked for a moment, longer under
@@ -54,6 +54,8 @@ pub(crate) struct Launch<'a> {
     pub profiles: &'a Path,
     /// Counts the browser from its profile's making to its removal.
     pub running: &'a RunningBrowsers,
+    /// How long it may take to open its DevTools port: [`START_TIMEOUT`] in the app.
+    pub start_limit: Duration,
 }
 
 /// How many browsers started here are running or still being torn down, from the making of their profile folder
@@ -326,7 +328,7 @@ async fn start(o: &Launch<'_>, profile: &Path) -> Result<Started, String> {
     let stderr = process.child.stderr.take();
     let mut tasks: Vec<JoinHandle<()>> = drain(process.child.stdout.take()).into_iter().collect();
     let listening = match stderr {
-        Some(stderr) => tokio::time::timeout(START_TIMEOUT, devtools_address(stderr))
+        Some(stderr) => tokio::time::timeout(o.start_limit, devtools_address(stderr))
             .await
             .ok()
             .flatten(),
@@ -420,6 +422,7 @@ mod tests {
                 cache: false,
                 profiles: dir.path(),
                 running: &running,
+                start_limit: START_TIMEOUT,
             })
             .await;
             assert!(launched.is_err());

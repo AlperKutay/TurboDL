@@ -14,6 +14,7 @@ mod sweep;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use turbodl_core::instagram::driver::{PageFactory, PagingMatcher, ProfileDriver, SignInWindow};
@@ -22,7 +23,7 @@ use turbodl_core::instagram::signed_out::{OperationIds, operation_ids};
 use turbodl_core::model::BrowserCookie;
 use url::Url;
 
-pub use launch::{Counted, RunningBrowsers};
+pub use launch::{Counted, RunningBrowsers, START_TIMEOUT};
 pub use page::CdpPage;
 pub use signin::NO_WINDOW;
 pub use sweep::{sweep_at_start, sweep_profiles};
@@ -106,6 +107,9 @@ pub struct BrowserOptions {
     pub profiles: PathBuf,
     /// Tests only: the sign-in page in a headless browser instead of a window.
     pub headless_sign_in: bool,
+    /// How long a browser may take to start: [`START_TIMEOUT`]; tests that start many at once on a loaded machine
+    /// give it longer.
+    pub start_limit: Duration,
 }
 
 impl BrowserOptions {
@@ -118,6 +122,7 @@ impl BrowserOptions {
             ids: operation_ids(),
             profiles,
             headless_sign_in: false,
+            start_limit: START_TIMEOUT,
         }
     }
 }
@@ -129,6 +134,7 @@ pub(crate) struct Shared {
     pub ids: &'static OperationIds,
     pub profiles: PathBuf,
     pub headless_sign_in: bool,
+    pub start_limit: Duration,
     /// A page's scripts were fetched again for the signed-out queries' ids: once per `CdpBrowser`, so once per run
     /// as long as the app shares one `CdpBrowser` (TS: once per app run).
     pub rescanned: AtomicBool,
@@ -170,6 +176,7 @@ impl CdpBrowser {
                 ids: o.ids,
                 profiles: o.profiles,
                 headless_sign_in: o.headless_sign_in,
+                start_limit: o.start_limit,
                 rescanned: AtomicBool::new(false),
                 running: RunningBrowsers::default(),
                 user_agent: Mutex::new(None),

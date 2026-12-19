@@ -118,6 +118,7 @@ pub(crate) async fn sign_in(
         cache: true,
         profiles: &shared.profiles,
         running: &shared.running,
+        start_limit: shared.start_limit,
     })
     .await?;
     let Some(page) = window_page(&chrome).await else {

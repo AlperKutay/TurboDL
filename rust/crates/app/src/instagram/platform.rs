@@ -36,7 +36,9 @@ use turbodl_core::jobs::job_record::JobClock;
 use turbodl_core::model::BrowserCookie;
 
 use super::pictures::{HttpPictures, PictureFetch};
-use crate::instagram_browser::{BrowserOptions, CdpBrowser, RunningBrowsers, profiles_root};
+use crate::instagram_browser::{
+    BrowserOptions, CdpBrowser, RunningBrowsers, START_TIMEOUT, profiles_root,
+};
 use crate::session_crypt::KeyringCrypt;
 
 /// Instagram's pages, sign-in and session as the app reads them (TS `InstagramDeps`). Each method is asked once, as
@@ -347,6 +349,7 @@ impl BrowserPlatform {
             ids: operation_ids(),
             profiles: profiles_root(&o.data_dir),
             headless_sign_in: false,
+            start_limit: START_TIMEOUT,
         });
         let site = o
             .test_site

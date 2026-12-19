@@ -22,6 +22,10 @@ use turbodl_core::model::{BrowserCookie, SameSite};
 use turbodl_testkit::process::process_alive;
 use turbodl_testkit::{FileSpec, HandlerAnswer, TestServer};
 
+/// How long a browser may take to start here: every test starts its own at once, and a slow runner (the macOS Intel
+/// one) took longer than the app's 10 s for the first of them.
+const START_LIMIT: Duration = Duration::from_secs(60);
+
 /// The installed browser, or a note that the test is skipped.
 /// `TURBODL_TEST_BROWSER`: the browser the tests run (Edge, say, where Chrome is found first).
 fn test_browser() -> Option<PathBuf> {
@@ -84,6 +88,7 @@ fn rig_on(server: TestServer) -> Rig {
         ids,
         profiles: profiles.path().to_path_buf(),
         headless_sign_in: true,
+        start_limit: START_LIMIT,
     });
     Rig {
         server,
@@ -1038,6 +1043,7 @@ async fn the_start_sweep_keeps_a_running_browser_s_profile_and_removes_left_ones
         ids: rig.ids,
         profiles: root.clone(),
         headless_sign_in: true,
+        start_limit: START_LIMIT,
     });
     // what a killed TurboDL left: a profile with a cookie database, and one whose name only starts like the live one
     let page = browser.page(&[], posts_request);
