@@ -57,6 +57,12 @@ $lnk = Join-Path $programs "TurboDL.lnk"
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $newKey = Get-Item "$uninstall\*" -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like "*_is1" }
 if ($newKey -or (Test-Path $app) -or (Test-Path $data)) { throw "This runner already has a TurboDL: the test needs a clean user." }
+# the release app for step 1b, copied aside before anything is installed (with its folder's name, so it finds nothing
+# else of the build next to it)
+$appCopy = Join-Path $env:RUNNER_TEMP "turbodl-d10\turbodl-app.exe"
+New-Item -ItemType Directory -Force (Split-Path $appCopy) | Out-Null
+Copy-Item -LiteralPath $App -Destination $appCopy
+Write-Host "the release app for step 1b: $App ($((Get-Item -LiteralPath $App).Length) bytes), copied to $appCopy"
 
 Write-Host "== 1. the Electron TurboDL 0.13.0"
 Check ((Run-Setup $ElectronSetup @("/S")) -eq 0) "Electron's installer exited 0"
@@ -88,17 +94,29 @@ try {
 Check $held "Electron's lockfile can't be opened to write (a sharing violation)"
 $stateFile = Join-Path $data "state.json"
 $stateBefore = if (Test-Path $stateFile) { (Get-FileHash $stateFile).Hash } else { "none" }
-$refusedOut = Join-Path $env:RUNNER_TEMP "turbodl-d10.out"
-$refusedErr = Join-Path $env:RUNNER_TEMP "turbodl-d10.err"
+Write-Host "  starting $appCopy (there: $(Test-Path -LiteralPath $appCopy))"
 # an installed run: no TURBODL_USER_DATA, so the folder is %APPDATA%\TurboDL, Electron's (a disposable runner)
-Remove-Item Env:TURBODL_USER_DATA -ErrorAction SilentlyContinue
-$refused = Start-Process -FilePath $App -ArgumentList @("--headless", "--port", "0") -PassThru -RedirectStandardOutput $refusedOut -RedirectStandardError $refusedErr
-$null = $refused.Handle
-$ended = $refused.WaitForExit(60000)
-if (-not $ended) { Stop-Process -Id $refused.Id -Force -ErrorAction SilentlyContinue }
-$said = (Get-Content $refusedErr -Raw -ErrorAction SilentlyContinue) + (Get-Content $refusedOut -Raw -ErrorAction SilentlyContinue)
+$start = [Diagnostics.ProcessStartInfo]::new($appCopy)
+foreach ($arg in "--headless", "--port", "0") { $start.ArgumentList.Add($arg) }
+$start.UseShellExecute = $false
+$start.RedirectStandardOutput = $true
+$start.RedirectStandardError = $true
+$start.WorkingDirectory = Split-Path $appCopy
+$null = $start.Environment.Remove("TURBODL_USER_DATA")
+$ended = $false
+$said = ""
+try {
+  $refused = [Diagnostics.Process]::Start($start)
+  $out = $refused.StandardOutput.ReadToEndAsync()
+  $err = $refused.StandardError.ReadToEndAsync()
+  $ended = $refused.WaitForExit(60000)
+  if (-not $ended) { $refused.Kill($true) }
+  $said = $err.Result + $out.Result
+} catch {
+  Write-Host "  couldn't start it: $($_.Exception.Message)"
+}
 Write-Host "  the new app said: $said"
-Check ($ended -and $refused.ExitCode -eq 1) "the new app refused to start (exit $(if ($ended) { $refused.ExitCode } else { 'none: still running' }))"
+Check ($ended -and $refused.ExitCode -eq 1) "the new app refused to start (exit $(if ($ended) { $refused.ExitCode } else { 'none' }))"
 Check ($said -like "*The old TurboDL is still running*") "it said the old TurboDL is still running"
 Check (-not (Test-Path $marker)) "no takeover marker"
 Check (-not (Test-Path (Join-Path $data "electron-backup"))) "no electron-backup"
