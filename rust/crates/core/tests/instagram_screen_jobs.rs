@@ -384,6 +384,69 @@ async fn a_job_that_reads_as_ended_keeps_no_screen_backup_out() {
     );
 }
 
+/// A screen backup started while the last screen job's end is still being told: it waits for the lane's turn, runs,
+/// and the late end of the old job tells the screen nothing over the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_screen_backup_started_while_the_last_ones_end_is_told_runs_after_it() {
+    let second = ProfileSpec::new(person("55", "second.user"), vec![vec![photo("4")]]);
+    let s = screen_rig(profiles(vec![sample(), second])).await;
+    // the second page opened is the highlights part's: the first job waits between its parts until the test lets it
+    let let_in = s.hold_profile_page(2);
+    s.r.sign_in();
+    assert_eq!(
+        s.screen
+            .start_profile_backup("sample.user", &POSTS_AND_HIGHLIGHTS)
+            .await,
+        StartResult::Ok
+    );
+    let first = s.jobs()[0].id.clone();
+    until(|| s.opened().len() >= 2).await;
+    // the first job's end waits here, after it reads as ended and before its end is told and its turn passed on
+    let parked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let _unsubscribe = s.r.jobs.subscribe(&first, {
+        let parked = parked.clone();
+        move |event: &JobEvent| {
+            if matches!(&event.body, JobEventBody::State { state } if state.is_ended()) {
+                parked.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(20));
+            }
+        }
+    });
+    let_in.send_replace(true);
+    until(|| parked.load(std::sync::atomic::Ordering::SeqCst)).await;
+    assert!(s.r.jobs.get(&first).unwrap().state.is_ended());
+    let started = {
+        let screen = s.screen.clone();
+        tokio::spawn(async move {
+            screen
+                .start_profile_backup("second.user", &POSTS_ONLY)
+                .await
+        })
+    };
+    // not refused: its job is made, and waits for the turn the first job still holds
+    until(|| s.jobs().len() == 2 || started.is_finished()).await;
+    assert_eq!(s.jobs().len(), 2, "{:?}", s.jobs());
+    assert!(!started.is_finished());
+    go.send(()).unwrap();
+    assert_eq!(started.await.unwrap(), StartResult::Ok);
+    let second_id = s.jobs()[0].id.clone();
+    assert_ne!(second_id, first);
+    assert_eq!(s.r.ended(&second_id).await.state, JobState::Done);
+    assert_eq!(s.r.ended(&first).await.state, JobState::Done);
+    // the screen follows the second job to its end; the first one's late end told it nothing
+    let last = s.screen.view().unwrap();
+    assert_eq!(
+        (last.username.as_str(), last.state),
+        ("second.user", ScreenBackupState::Done)
+    );
+    assert_eq!(
+        s.told().last().cloned().flatten().map(|v| v.username),
+        Some("second.user".to_string())
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refuses_a_screen_backup_with_nothing_to_save() {
     let s = screen_rig(profiles(vec![sample()])).await;
