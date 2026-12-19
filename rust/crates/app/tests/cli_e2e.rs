@@ -830,12 +830,22 @@ async fn python_lists_a_profiles_posts_as_the_bot_does() {
 
 /// The GE75 bot's client as it is installed there (pinned to v0.8.0), used as the bot uses it
 /// (`yolobot/detection/sources/instagram_turbodl.py`): a client that never starts the app, its `features` check, a
-/// profile's posts with `since`, `limit` and `known`, and a post link's single post, read then closed.
+/// profile's posts with `since`, `limit` and `known`, and a post link's single post, read then closed. Signed in, and
+/// signed out as the GE75 app is right after the update (the sign-in is asked again).
 #[tokio::test(flavor = "multi_thread")]
 async fn the_pinned_0_8_0_python_client_lists_posts_as_the_ge75_bot_does() {
+    pinned_client_lists_posts(&[]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pinned_0_8_0_python_client_lists_posts_signed_out_as_the_ge75_bot_does() {
+    pinned_client_lists_posts(&[SIGNED_OUT]).await;
+}
+
+async fn pinned_client_lists_posts(extra: &[(&str, &str)]) {
     let server = demo_server().await;
     let profile = Profile::new();
-    let _app = App::start(&profile, &server, &[]);
+    let _app = App::start(&profile, &server, extra);
     let source = [
         "import sys",
         "from datetime import datetime",
