@@ -248,8 +248,11 @@ jobs:
         with:
           path: installers
           merge-multiple: true
+      # the repository variable RELEASE_AS_PRERELEASE = true publishes a pre-release that doesn't become Latest
       - uses: softprops/action-gh-release@v2
         with:
           name: TurboDL ${{ github.ref_name }}
           body_path: .github/release-notes/${{ github.ref_name }}.md
           files: installers/*
+          prerelease: ${{ vars.RELEASE_AS_PRERELEASE == 'true' }}
+          make_latest: ${{ vars.RELEASE_AS_PRERELEASE == 'true' && 'false' || 'true' }}
