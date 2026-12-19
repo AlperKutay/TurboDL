@@ -208,7 +208,7 @@ Notes:
 
 - The program is `turbodl-app`; `turbodl` is the command-line tool.
 - Message boxes need `zenity` (the .deb recommends it).
-- TurboDL shows a tray icon where the desktop has an AppIndicator/StatusNotifier host (on GNOME, the AppIndicator extension). Without one, closing the window quits TurboDL; to run it without a window (a server, say), start `turbodl-app --headless`.
+- TurboDL shows a tray icon where the desktop has an AppIndicator/StatusNotifier host (on GNOME, the AppIndicator extension). Without one, TurboDL shows its window even when it starts at login or with `--hidden`, and closing the window quits it (the old app stayed hidden). Enable the AppIndicator extension, or, to run it without a window (a server, a systemd unit), start `turbodl-app --headless`.
 - Firefox or Chromium installed as a Snap may not be able to start TurboDL. Open it yourself then.
 - Opera's Linux folder for the extension's connection to TurboDL has not been confirmed yet.
 - Without a keyring, the Instagram sign-in lasts until TurboDL quits.
@@ -232,7 +232,8 @@ What else to know:
 - If TurboDL says it "couldn't keep a copy of the old TurboDL's files (…)", it doesn't start until that file can be read: close the program holding it, or move the named file out of the TurboDL folder by hand (`crash.log` names it).
 - A TurboDL 0.13 still running on the same data folder is refused: quit it first.
 - A `turbodl` command of the old app that was running during the update keeps working until it ends; start TurboDL once more afterwards to update the command.
-- **Going back to 0.13.0**: uninstall 0.14.0, install 0.13.0, and in the data folder rename `instagram-session.electron.bin` to `instagram-session.bin` and `telegram-token.electron.bin` to `telegram-token.bin` to keep the old sign-in and token. `electron-backup` holds the old app's stores from before the switch, if you want them back as they were. Updating to 0.14 again takes the folder over again, but `electron-backup` keeps only the first switch's copy.
+- **macOS: if TurboDL now opens its window at every login**, or starts at login with Start at login off, remove the old TurboDL entry in System Settings → General → Login Items.
+- **Going back to 0.13.0**: on macOS, turn Start at login off in 0.14 first. Uninstall 0.14.0, install 0.13.0. To keep the old sign-in and token, in the data folder delete `instagram-session.bin` and `telegram-token.bin` if they exist (0.14's own files, which 0.13 can't read), then rename `instagram-session.electron.bin` to `instagram-session.bin` and `telegram-token.electron.bin` to `telegram-token.bin`. `electron-backup` holds the old app's stores from before the switch, if you want them back as they were. Updating to 0.14 again takes the folder over again, but `electron-backup` keeps only the first switch's copy.
 
 ## Build from source
 
