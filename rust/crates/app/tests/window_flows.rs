@@ -416,8 +416,11 @@ fn add_url_takes_a_copied_link_and_its_confirmation_window_opens_once() {
     assert!(has(&out, "Add URL"));
     s.click(bottom(&out, "Add").rect.center());
 
-    let out = s.until("the confirmation window", |out, _| has(out, DETAILS));
-    assert!(!has(&out, "Download address"), "Add URL closed");
+    // the window comes with the core's pending download, Add URL goes with its call's answer: a frame or more apart
+    // on a loaded machine, so both are waited for
+    let out = s.until("the confirmation window, Add URL closed", |out, _| {
+        has(out, DETAILS) && !has(out, "Download address")
+    });
     assert_eq!(nodes(&out, DETAILS).len(), 1);
     for _ in 0..5 {
         assert_eq!(nodes(&s.frame(vec![]), DETAILS).len(), 1, "one window");
@@ -463,9 +466,11 @@ fn a_pasted_link_is_checked_at_once_and_errors_stay_in_the_dialog() {
 
     let url = s.url("/files/b.mp3");
     s.frame(vec![Event::Paste(url)]);
-    s.until("the confirmation window", |out, _| has(out, DETAILS));
-    let out = s.frame(vec![]);
-    assert!(!has(&out, "Download address"), "Add URL closed by itself");
+    // (Add URL closes with its call's answer, which can come a frame after the window)
+    let out = s.until(
+        "the confirmation window, Add URL closed by itself",
+        |out, _| has(out, DETAILS) && !has(out, "Download address"),
+    );
     s.click(top(&out, "Cancel").rect.center());
     s.until("the window closed", |out, _| !has(out, DETAILS));
     assert!(s.core.snapshot().pending.is_empty(), "cancel drops it");
