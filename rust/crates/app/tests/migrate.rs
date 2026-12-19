@@ -927,8 +927,53 @@ mod unix {
         assert!(!singleton_socket_answers(dir.path()));
     }
 
-    /// A socket the app can't reach for another reason (no access, a path too long, another mount namespace): it
-    /// can't tell, so it counts as running, and says so in the crash log.
+    /// A data folder whose `SingletonSocket` path is too long for a socket address (a long user name, a deep
+    /// `XDG_CONFIG_HOME`): the link is read and its short target connected to, so it is free unless a copy answers.
+    #[test]
+    fn a_long_data_folder_counts_as_running_only_when_its_socket_answers() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = long_folder(root.path());
+        assert!(!singleton_socket_answers(&dir));
+        let sockets = tempfile::tempdir().unwrap();
+        let socket = sockets.path().join("SingletonSocket");
+        let listener = UnixListener::bind(&socket).unwrap();
+        symlink(&socket, dir.join("SingletonSocket")).unwrap();
+        assert!(singleton_socket_answers(&dir));
+        drop(listener);
+        assert!(!singleton_socket_answers(&dir));
+        assert!(!dir.join("crash.log").exists());
+    }
+
+    /// A link to a socket path no socket address holds: no copy can listen there.
+    #[test]
+    fn a_link_to_a_socket_path_no_address_holds_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let far = long_folder(dir.path()).join("SingletonSocket");
+        std::fs::write(&far, b"").unwrap();
+        symlink(&far, dir.path().join("SingletonSocket")).unwrap();
+        assert!(!singleton_socket_answers(dir.path()));
+    }
+
+    /// A relative link is read from the data folder.
+    #[test]
+    fn a_relative_link_is_read_from_the_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let _listener = UnixListener::bind(dir.path().join("real-socket")).unwrap();
+        symlink("real-socket", dir.path().join("SingletonSocket")).unwrap();
+        assert!(singleton_socket_answers(dir.path()));
+    }
+
+    /// A folder under `root` whose `SingletonSocket` path is longer than a socket address holds (104 bytes on macOS,
+    /// 108 on Linux).
+    fn long_folder(root: &std::path::Path) -> std::path::PathBuf {
+        let long = root.join("a-folder-name-long-enough-to-matter".repeat(4));
+        std::fs::create_dir_all(&long).unwrap();
+        assert!(long.join("SingletonSocket").as_os_str().len() > 110);
+        long
+    }
+
+    /// A socket the app can't reach for another reason (no access, another mount namespace): it can't tell, so it
+    /// counts as running, and says so in the crash log.
     #[test]
     fn a_socket_that_cant_be_reached_counts_as_running_and_is_logged() {
         let dir = tempfile::tempdir().unwrap();

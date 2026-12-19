@@ -35,14 +35,24 @@ pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// host name and pid say nothing sure (a host renamed by the network, a pid handed to another process since).
 /// Connecting only: nothing is sent, and the copy drops the connection when no message comes.
 ///
-/// Only "no such socket" (no link, a dangling one) and "refused" (nothing listens) are free. Anything else (no
-/// access, a path too long, a socket in another mount namespace, no answer within [`CONNECT_TIMEOUT`]) can't tell,
-/// so it counts as running, and is said on stderr and in the crash log.
+/// The link is read, and the socket it names connected to: Chromium makes that socket under a short temp folder, so
+/// a long data folder path is no trouble. Free: no link, a dangling one, nothing listening ("refused"), and a socket
+/// path too long for a socket address (no running copy listens on one). Anything else (no access, a socket in
+/// another mount namespace, no answer within [`CONNECT_TIMEOUT`]) can't tell, so it counts as running, and is said
+/// on stderr and in the crash log.
 #[cfg(unix)]
 pub fn singleton_socket_answers(data_dir: &Path) -> bool {
     use std::io::ErrorKind;
 
-    let socket = data_dir.join("SingletonSocket");
+    let link = data_dir.join("SingletonSocket");
+    let socket = match std::fs::symlink_metadata(&link) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return false,
+        // a relative target is read from the data folder; an absolute one replaces it
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::read_link(&link)
+            .map(|target| data_dir.join(target))
+            .unwrap_or(link),
+        _ => link,
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     {
         let socket = socket.clone();
@@ -62,7 +72,7 @@ pub fn singleton_socket_answers(data_dir: &Path) -> bool {
         Err(err)
             if matches!(
                 err.kind(),
-                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::InvalidInput
             ) =>
         {
             false
