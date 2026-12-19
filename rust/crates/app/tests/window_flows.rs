@@ -1216,6 +1216,13 @@ fn every_text(output: &FullOutput) -> Vec<String> {
         .collect()
 }
 
+/// The section's last call has answered: its controls, the on/off box among them, are off while one runs. The bot's
+/// status (what the waits below look for) can show a change before the call that made it answers, a frame or more
+/// apart on a loaded machine, and a click in between does nothing.
+fn answered(output: &FullOutput) -> bool {
+    !top(output, TELEGRAM_ON).disabled
+}
+
 /// The input named `name` (not its label).
 fn input_node(output: &FullOutput, name: &str) -> Node {
     nodes(output, name)
@@ -1262,7 +1269,10 @@ fn the_telegram_section_saves_the_token_pairs_and_unpairs_through_its_own_calls(
     s.click(top(&out, "Save token").rect.center());
     let out = s.until("saved", |out, core| {
         // ("Saved" alone is also the sidebar's Instagram section)
-        core.snapshot().telegram.token_set && has(out, "Replace") && has(out, "Off.")
+        core.snapshot().telegram.token_set
+            && has(out, "Replace")
+            && has(out, "Off.")
+            && answered(out)
     });
     assert!(!has(&out, "Save token"), "the field went");
     assert!(!bottom(&out, "Pair").disabled);
@@ -1305,7 +1315,7 @@ fn the_telegram_section_saves_the_token_pairs_and_unpairs_through_its_own_calls(
         .text(OWNER, &format!("/start {code}"));
     let connected = format!("Connected as @{FAKE_BOT_NAME}.");
     let out = s.until("paired", |out, _| {
-        has(out, "Bound to 42") && has(out, &connected)
+        has(out, "Bound to 42") && has(out, &connected) && answered(out)
     });
     assert!(has(&out, &format!("Saved (@{FAKE_BOT_NAME})")));
     assert_eq!(top(&out, TELEGRAM_ON).toggled, Some(true));
@@ -1315,12 +1325,14 @@ fn the_telegram_section_saves_the_token_pairs_and_unpairs_through_its_own_calls(
     // off, then Unpair, then Remove
     s.click(top(&out, TELEGRAM_ON).rect.center());
     let out = s.until("off", |out, core| {
-        !core.snapshot().settings.telegram.enabled && has(out, "Off.")
+        !core.snapshot().settings.telegram.enabled && has(out, "Off.") && answered(out)
     });
     assert_eq!(top(&out, TELEGRAM_ON).toggled, Some(false));
     s.click(top(&out, "Unpair").rect.center());
     let out = s.until("unpaired", |out, core| {
-        core.snapshot().settings.telegram.chat_id.is_none() && !has(out, "Bound to 42")
+        core.snapshot().settings.telegram.chat_id.is_none()
+            && !has(out, "Bound to 42")
+            && answered(out)
     });
     assert!(input_node(&out, "Chat").value.as_deref() == Some(""));
     s.click(top(&out, "Remove").rect.center());
@@ -1357,7 +1369,9 @@ fn the_telegram_section_binds_a_chat_and_the_dialogs_save_leaves_the_bot_alone()
     let out = s.frame(vec![]);
     s.click(top(&out, "Bind").rect.center());
     let out = s.until("bound", |out, core| {
-        core.snapshot().settings.telegram.chat_id == Some(42) && has(out, "Bound to 42")
+        core.snapshot().settings.telegram.chat_id == Some(42)
+            && has(out, "Bound to 42")
+            && answered(out)
     });
     assert!(!has(&out, "A chat id is a whole number above 0."));
 
