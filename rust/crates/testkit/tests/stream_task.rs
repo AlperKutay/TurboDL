@@ -19,10 +19,10 @@ use turbodl_core::engine::http::{EngineError, Headers, HttpClient};
 use turbodl_core::engine::task::TaskHandle;
 use turbodl_core::media::resolve::{
     DRM_MESSAGE, Resolved, Resolver, ResolverDeps, STREAM_DRM_MESSAGE, TrackPlan, TrackSource,
-    create_resolver,
+    create_resolver, resolve_hls,
 };
 use turbodl_core::media::stream_task::{
-    StreamTask, StreamTaskOptions, stream_temp_files, track_file_name,
+    EXPIRED_WAITS, StreamTask, StreamTaskOptions, stream_temp_files, track_file_name,
 };
 use turbodl_core::media::tools::{StatusFn, ToolPaths};
 use turbodl_core::media::ytdlp_process::{ToolCommand, YtdlpCommand};
@@ -289,6 +289,7 @@ fn options(resolve: Resolver) -> StreamTaskOptions {
     StreamTaskOptions {
         retry_base: Duration::from_millis(10),
         idle_timeout: Duration::from_secs(5),
+        expired_waits: vec![Duration::from_millis(10); 2],
         ..StreamTaskOptions::new(
             HttpClient::new(),
             Arc::new(|| 4),
@@ -1008,6 +1009,40 @@ async fn the_ytdlp_fallback_downloads_a_hls_stream_and_its_pause_kills_ytdlps_tr
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_with_nothing_to_download_fails_instead_of_completing_empty() {
+    let env = Env::new().await;
+    // what yt-dlp says about a site's home page: a feed, no formats
+    let info =
+        json!({ "_type": "playlist", "id": "recommended", "title": "recommended", "entries": [] });
+    env.server.set_file(
+        "/empty.info.json",
+        FileSpec::new(info.to_string().into_bytes()),
+    );
+    let command: YtdlpCommand = Arc::new(|_: &ToolPaths| ToolCommand {
+        file: PathBuf::from(YTDLP),
+        args: Vec::new(),
+    });
+    let mut rec = env.record(
+        json!({ "type": "ytdlp", "pageUrl": env.server.url("/empty"), "formatSelector": "bv*+ba/b" }),
+        "mp4",
+    );
+    rec.filename = "recommended.mp4".into();
+    let opts = StreamTaskOptions {
+        fallback: ytdlp_fallback(Vec::new()),
+        ..options(real_resolver(Some(command)))
+    };
+    let rec = run(rec, opts).await;
+    assert_eq!(rec.status, DownloadStatus::Error);
+    assert_eq!(
+        rec.error.as_deref(),
+        Some("No downloadable video or audio was found on this page.")
+    );
+    assert_eq!(rec.completed_at, None);
+    assert!(!env.dir().join("recommended.mp4").exists());
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reports_drm_and_other_resolver_errors() {
     let env = Env::new().await;
     let refuse: Resolver = Arc::new(|_: &DownloadRecord, _: CancellationToken| {
@@ -1077,6 +1112,178 @@ async fn fails_with_the_servers_message_when_a_track_is_gone() {
     let rec = run(env.page_record(), options(fixed(tracks))).await;
     assert_eq!(rec.status, DownloadStatus::Error);
     assert!(rec.error.unwrap().contains("404"));
+    env.close().await;
+}
+
+/// A resolver that answers `answers[n]` on its n-th call (the last one from then on) and
+/// counts its calls.
+fn counting(answers: Vec<Resolved>) -> (Resolver, Arc<Mutex<usize>>) {
+    let calls: Arc<Mutex<usize>> = Arc::default();
+    let resolver: Resolver = Arc::new({
+        let calls = calls.clone();
+        move |_: &DownloadRecord, _: CancellationToken| {
+            let n = {
+                let mut calls = calls.lock().unwrap();
+                *calls += 1;
+                *calls - 1
+            };
+            let resolved = answers[n.min(answers.len() - 1)].clone();
+            Box::pin(async move { Ok(resolved) })
+        }
+    });
+    (resolver, calls)
+}
+
+/// The video at `video` and the audio (same format ids every time) at `audio`.
+fn tracks_at(env: &Env, video: &str, audio: &str) -> Resolved {
+    Resolved::Tracks(vec![
+        env.file_track(
+            "v1",
+            TrackRole::Video,
+            video,
+            "mp4",
+            Some(env.video.len() as u64),
+            None,
+        ),
+        env.file_track(
+            "a1",
+            TrackRole::Audio,
+            audio,
+            "m4a",
+            Some(env.audio.len() as u64),
+            Some(16 * KIB as u64),
+        ),
+    ])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_track_refused_with_403_is_fetched_again_from_freshly_resolved_addresses() {
+    let env = Env::new().await;
+    env.server.set_status("/expired-a.m4a", 403);
+    env.server
+        .set_file("/second-v.mp4", FileSpec::new(env.video.clone()));
+    // the second resolve moves both tracks: the finished video must not be fetched again
+    let (resolver, calls) = counting(vec![
+        tracks_at(&env, "/v.mp4", "/expired-a.m4a"),
+        tracks_at(&env, "/second-v.mp4", "/a.m4a"),
+    ]);
+    let rec = run(env.page_record(), options(resolver)).await;
+    assert_eq!(rec.status, DownloadStatus::Completed, "{:?}", rec.error);
+    assert_eq!(*calls.lock().unwrap(), 2, "resolved once more");
+    assert_eq!(
+        parts(&env.joined("Clip.mp4")),
+        [
+            ("0:v:0", env.video.as_slice()),
+            ("1:a:0", env.audio.as_slice())
+        ]
+    );
+    assert_eq!(env.hits("/second-v.mp4"), 0, "the finished video is kept");
+    assert_eq!(env.listing(), ["Clip.mp4"]);
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_track_still_refused_with_403_fails_after_two_more_resolves() {
+    let env = Env::new().await;
+    env.server.set_status("/expired-a.m4a", 403);
+    env.server
+        .set_file("/second-v.mp4", FileSpec::new(env.video.clone()));
+    let (resolver, calls) = counting(vec![
+        tracks_at(&env, "/v.mp4", "/expired-a.m4a"),
+        tracks_at(&env, "/second-v.mp4", "/expired-a.m4a"),
+    ]);
+    let rec = run(env.page_record(), options(resolver)).await;
+    assert_eq!(rec.status, DownloadStatus::Error);
+    assert_eq!(
+        rec.error.as_deref(),
+        Some("Access denied (403). The link may have expired.")
+    );
+    assert_eq!(*calls.lock().unwrap(), 3, "the first resolve and two more");
+    let tracks = &rec.stream.as_ref().unwrap().tracks;
+    assert!(tracks[0].done, "the finished video stays done");
+    assert!(!tracks[1].done);
+    assert_eq!(env.hits("/second-v.mp4"), 0, "the video was fetched once");
+    assert!(rec.resumable);
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fragment_refused_with_403_is_fetched_again_without_the_finished_fragments() {
+    let env = Env::new().await;
+    let segments = env.serve_media("/h1", 4, 8 * KIB, 3, None);
+    env.serve_media("/h2", 4, 8 * KIB, 3, None);
+    env.server.set_status("/h1/seg2.ts", 403);
+    let client = HttpClient::new();
+    let cancel = CancellationToken::new();
+    let mut plans = Vec::new();
+    for prefix in ["/h1", "/h2"] {
+        let url = env.server.url(&format!("{prefix}/index.m3u8"));
+        plans.push(
+            resolve_hls(&client, &url, None, &Headers::new(), &cancel)
+                .await
+                .unwrap(),
+        );
+    }
+    let (resolver, calls) = counting(plans);
+    let rec = run(env.page_record(), one_connection(options(resolver))).await;
+    assert_eq!(rec.status, DownloadStatus::Completed, "{:?}", rec.error);
+    assert_eq!(*calls.lock().unwrap(), 2);
+    assert_eq!(env.joined("Clip.mp4").inputs[0].data, segments.concat());
+    for (i, hits) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
+        assert_eq!(env.hits(&format!("/h2/seg{i}.ts")), hits, "seg{i}");
+    }
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_while_waiting_to_resolve_again_stops_at_once() {
+    let env = Env::new().await;
+    env.server.set_status("/expired-a.m4a", 403);
+    let (resolver, calls) = counting(vec![tracks_at(&env, "/v.mp4", "/expired-a.m4a")]);
+    let opts = StreamTaskOptions {
+        expired_waits: vec![Duration::from_secs(60)],
+        ..options(resolver)
+    };
+    let task = Arc::new(StreamTask::new(env.page_record(), opts));
+    let paused = pause_when(&task, "the refused audio", |rec| {
+        rec.stream.as_ref().unwrap().tracks.get(1).is_some_and(|t| {
+            t.file
+                .as_ref()
+                .is_some_and(|f| f.status == DownloadStatus::Error)
+        })
+    })
+    .await;
+    assert_eq!(paused.status, DownloadStatus::Paused);
+    assert_eq!(paused.error, None);
+    assert_eq!(*calls.lock().unwrap(), 1, "not resolved again");
+    env.close().await;
+}
+
+#[test]
+fn waits_two_then_five_seconds_before_resolving_again() {
+    let opts = StreamTaskOptions::new(
+        HttpClient::new(),
+        Arc::new(|| 1),
+        None,
+        fixed(Resolved::Fallback),
+        Arc::new(|_| panic!("no fallback expected")),
+    );
+    assert_eq!(
+        opts.expired_waits,
+        [Duration::from_secs(2), Duration::from_secs(5)]
+    );
+    assert_eq!(EXPIRED_WAITS[..], opts.expired_waits[..]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn other_track_errors_are_not_resolved_again() {
+    let env = Env::new().await;
+    env.server.set_status("/missing.m4a", 404);
+    let (resolver, calls) = counting(vec![tracks_at(&env, "/v.mp4", "/missing.m4a")]);
+    let rec = run(env.page_record(), options(resolver)).await;
+    assert_eq!(rec.status, DownloadStatus::Error);
+    assert!(rec.error.unwrap().contains("404"));
+    assert_eq!(*calls.lock().unwrap(), 1);
     env.close().await;
 }
 

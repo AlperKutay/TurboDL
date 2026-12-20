@@ -155,6 +155,18 @@ async fn adds_up_progress_across_separately_downloaded_parts() {
 }
 
 #[tokio::test]
+async fn fails_when_ytdlp_ends_without_downloading_a_file() {
+    let dir = temp();
+    let rec = run(record("empty", dir.path())).await;
+    assert_eq!(rec.status, DownloadStatus::Error);
+    assert_eq!(
+        rec.error.as_deref(),
+        Some("No downloadable video or audio was found on this page.")
+    );
+    assert_eq!(rec.completed_at, None);
+}
+
+#[tokio::test]
 async fn reports_ytdlp_errors() {
     let dir = temp();
     let rec = run(record("error", dir.path())).await;
