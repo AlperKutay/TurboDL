@@ -27,6 +27,10 @@ use crate::model::{DownloadRecord, DownloadStatus};
 
 /// Bytes of yt-dlp's stderr kept for the error message.
 const STDERR_TAIL: usize = 8000;
+/// yt-dlp ended well but named no file and none is there: a page with nothing to download (a
+/// site's home page is a feed, often an empty one). Not in the TS, which completed such a
+/// download with nothing on disk.
+pub const NOTHING_DOWNLOADED: &str = "No downloadable video or audio was found on this page.";
 
 /// Makes sure yt-dlp is there; reports what it is doing ("Preparing video tools: …").
 pub type ToolsWithStatus =
@@ -69,6 +73,19 @@ fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Marks the download done with the size of its file.
+fn complete(rec: &mut DownloadRecord) {
+    match std::fs::metadata(Path::new(&rec.dir).join(&rec.filename)) {
+        Ok(meta) => {
+            rec.size = Some(meta.len());
+            rec.received = meta.len();
+        }
+        Err(_) => rec.size = Some(rec.received),
+    }
+    rec.status = DownloadStatus::Completed;
+    rec.completed_at = Some(now_ms());
 }
 
 /// Reads yt-dlp's stdout: progress lines update the record and `live` (parts downloaded one
@@ -201,25 +218,25 @@ impl YtdlpTask {
             });
             return Ok(());
         }
-        if let Some(file_path) = result.file_path {
-            let path = Path::new(&file_path);
-            if let Some(name) = path.file_name() {
-                rec.filename = name.to_string_lossy().into_owned();
+        match result.file_path {
+            Some(file_path) => {
+                let path = Path::new(&file_path);
+                if let Some(name) = path.file_name() {
+                    rec.filename = name.to_string_lossy().into_owned();
+                }
+                rec.dir = match path.parent() {
+                    Some(dir) if !dir.as_os_str().is_empty() => dir.to_string_lossy().into_owned(),
+                    _ => ".".to_string(),
+                };
             }
-            rec.dir = match path.parent() {
-                Some(dir) if !dir.as_os_str().is_empty() => dir.to_string_lossy().into_owned(),
-                _ => ".".to_string(),
-            };
-        }
-        match std::fs::metadata(Path::new(&rec.dir).join(&rec.filename)) {
-            Ok(meta) => {
-                rec.size = Some(meta.len());
-                rec.received = meta.len();
+            None if !Path::new(&rec.dir).join(&rec.filename).exists() => {
+                rec.status = DownloadStatus::Error;
+                rec.error = Some(NOTHING_DOWNLOADED.to_string());
+                return Ok(());
             }
-            Err(_) => rec.size = Some(rec.received),
+            None => {}
         }
-        rec.status = DownloadStatus::Completed;
-        rec.completed_at = Some(now_ms());
+        complete(&mut rec);
         Ok(())
     }
 

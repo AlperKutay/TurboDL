@@ -1,7 +1,8 @@
 //! A stand-in for yt-dlp in tests (port of `apps/desktop/test/fixtures/fake-ytdlp.mjs`, plus
 //! modes for timeouts and process trees). Behaviour is chosen by the path of the URL (the last
 //! argument): `error`, `login`, `login-gated`, `garbage`, `args`, `sleep`, `tree`, `slow`,
-//! `two-parts`, anything else downloads normally. With `-J` it prints media info; pages on `127.0.0.1` describe
+//! `two-parts`, `empty` (exits without writing a file, like yt-dlp on a page with nothing to
+//! download), anything else downloads normally. With `-J` it prints media info; pages on `127.0.0.1` describe
 //! themselves: `GET <page>.info.json?f=<the -f selector>` on that server.
 //!
 //! Arguments before the real ones that start with `--fake-` control the fake (tests pass them
@@ -178,6 +179,9 @@ fn main() {
 
 /// Progress lines, then the file (1500 bytes) and its `TDLFILE` line.
 fn download(mode: &str, template: &str, cookie_file: Option<&str>) {
+    if mode == "empty" {
+        return;
+    }
     let file = template
         .replace("%(title).150B", "Vidéo Zoë")
         .replace("%(ext)s", "mp4");

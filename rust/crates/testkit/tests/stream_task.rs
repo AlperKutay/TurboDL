@@ -1009,6 +1009,40 @@ async fn the_ytdlp_fallback_downloads_a_hls_stream_and_its_pause_kills_ytdlps_tr
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_with_nothing_to_download_fails_instead_of_completing_empty() {
+    let env = Env::new().await;
+    // what yt-dlp says about a site's home page: a feed, no formats
+    let info =
+        json!({ "_type": "playlist", "id": "recommended", "title": "recommended", "entries": [] });
+    env.server.set_file(
+        "/empty.info.json",
+        FileSpec::new(info.to_string().into_bytes()),
+    );
+    let command: YtdlpCommand = Arc::new(|_: &ToolPaths| ToolCommand {
+        file: PathBuf::from(YTDLP),
+        args: Vec::new(),
+    });
+    let mut rec = env.record(
+        json!({ "type": "ytdlp", "pageUrl": env.server.url("/empty"), "formatSelector": "bv*+ba/b" }),
+        "mp4",
+    );
+    rec.filename = "recommended.mp4".into();
+    let opts = StreamTaskOptions {
+        fallback: ytdlp_fallback(Vec::new()),
+        ..options(real_resolver(Some(command)))
+    };
+    let rec = run(rec, opts).await;
+    assert_eq!(rec.status, DownloadStatus::Error);
+    assert_eq!(
+        rec.error.as_deref(),
+        Some("No downloadable video or audio was found on this page.")
+    );
+    assert_eq!(rec.completed_at, None);
+    assert!(!env.dir().join("recommended.mp4").exists());
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reports_drm_and_other_resolver_errors() {
     let env = Env::new().await;
     let refuse: Resolver = Arc::new(|_: &DownloadRecord, _: CancellationToken| {
