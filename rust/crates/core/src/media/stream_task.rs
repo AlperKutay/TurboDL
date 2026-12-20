@@ -6,6 +6,11 @@
 //! In the TS the tracks' inner records are shared objects; here the inner HTTP task and the
 //! fragment downloader own theirs, and their live state is copied into the record's track list
 //! every 250 ms, when the record is read, and when a track ends.
+//!
+//! Unlike the TS, a track the server refuses (403) does not end the download at once: YouTube
+//! sometimes refuses the audio's first requests right after a burst of video fragments. The
+//! addresses are resolved again (as a Resume does) after 2 s, then after 5 s; finished tracks and
+//! fragments are kept. Only after that does it fail, with the same "Access denied (403)…" text.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -22,7 +27,7 @@ use super::resolve::{Resolved, Resolver, TrackPlan, TrackSource};
 use super::ytdlp::DEFAULT_FORMAT;
 use crate::consts::TEMP_SUFFIX;
 use crate::engine::fragments::{FragmentPlan, FragmentRunOptions, download_fragments};
-use crate::engine::http::{EngineError, HttpClient};
+use crate::engine::http::{EngineError, HttpClient, http_error_message};
 use crate::engine::speed::{SpeedMeter, estimate_eta};
 use crate::engine::task::{HttpDownloadTask, HttpTaskOptions, TaskHandle};
 use crate::engine::worker::lock;
@@ -38,6 +43,8 @@ const JOINING: &str = "Joining…";
 const MISSING: &str = "Stream information is missing.";
 const INCOMPLETE: &str = "The download could not be completed.";
 const TICK: Duration = Duration::from_millis(250);
+/// The waits before resolving again after a track was refused (403).
+pub const EXPIRED_WAITS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
 
 pub fn track_file_name(filename: &str, index: usize) -> String {
     format!("{filename}.turbodl-t{index}")
@@ -82,10 +89,14 @@ pub struct StreamTaskOptions {
     pub fallback: FallbackFn,
     pub idle_timeout: Duration,
     pub retry_base: Duration,
+    /// How long to wait before each new resolve after a track was refused (403); one entry per
+    /// extra attempt.
+    pub expired_waits: Vec<Duration>,
 }
 
 impl StreamTaskOptions {
-    /// Options with the engine's defaults: 30 s idle timeout, retries from 1 s.
+    /// Options with the engine's defaults: 30 s idle timeout, retries from 1 s, two new resolves
+    /// after a refused track.
     pub fn new(
         client: HttpClient,
         connections: Arc<dyn Fn() -> usize + Send + Sync>,
@@ -101,6 +112,7 @@ impl StreamTaskOptions {
             fallback,
             idle_timeout: Duration::from_secs(30),
             retry_base: Duration::from_secs(1),
+            expired_waits: EXPIRED_WAITS.to_vec(),
         }
     }
 }
@@ -272,23 +284,58 @@ impl StreamTask {
     }
 
     async fn run(&self, cancel: &CancellationToken) -> Result<(), EngineError> {
-        self.set_stage(Some(Stage::Resolve));
-        let snapshot = lock(&self.record).clone();
-        let resolved = (self.opts.resolve)(&snapshot, cancel.clone()).await?;
+        let mut waits = self.opts.expired_waits.iter();
+        let plans = loop {
+            self.set_stage(Some(Stage::Resolve));
+            let snapshot = lock(&self.record).clone();
+            let resolved = (self.opts.resolve)(&snapshot, cancel.clone()).await?;
+            if self.paused() {
+                return Err(EngineError::Aborted);
+            }
+            let plans = match resolved {
+                Resolved::Fallback => {
+                    self.set_stage(None);
+                    return self.run_fallback().await;
+                }
+                Resolved::Tracks(plans) => plans,
+            };
+            self.sync_tracks(&plans).await;
+            self.set_stage(Some(Stage::Download));
+            let dir = PathBuf::from(&lock(&self.record).dir);
+            tokio::fs::create_dir_all(&dir).await?;
+            match self.run_tracks(&plans, cancel).await {
+                Ok(()) => break plans,
+                // refused right after a burst of requests, or the addresses expired: resolve
+                // them again (as a Resume does) and fetch what is left
+                Err(EngineError::Http(403)) if !self.paused() => {
+                    let Some(wait) = waits.next() else {
+                        return Err(EngineError::Http(403));
+                    };
+                    self.set_stage(Some(Stage::Resolve));
+                    tokio::select! {
+                        () = tokio::time::sleep(*wait) => {}
+                        () = cancel.cancelled() => return Err(EngineError::Aborted),
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        };
         if self.paused() {
             return Err(EngineError::Aborted);
         }
-        let plans = match resolved {
-            Resolved::Fallback => {
-                self.set_stage(None);
-                return self.run_fallback().await;
-            }
-            Resolved::Tracks(plans) => plans,
-        };
-        self.sync_tracks(&plans).await;
-        self.set_stage(Some(Stage::Download));
-        let dir = PathBuf::from(&lock(&self.record).dir);
-        tokio::fs::create_dir_all(&dir).await?;
+        self.set_stage(Some(Stage::Mux));
+        let from_fragments = plans
+            .iter()
+            .any(|p| matches!(p.source, TrackSource::Fragments(_)));
+        self.finish(from_fragments, cancel).await
+    }
+
+    /// Fetches the tracks not done yet, one after the other.
+    async fn run_tracks(
+        &self,
+        plans: &[TrackPlan],
+        cancel: &CancellationToken,
+    ) -> Result<(), EngineError> {
         for (i, plan) in plans.iter().enumerate() {
             if self.paused() {
                 return Err(EngineError::Aborted);
@@ -309,14 +356,7 @@ impl StreamTask {
                 track.done = true;
             }
         }
-        if self.paused() {
-            return Err(EngineError::Aborted);
-        }
-        self.set_stage(Some(Stage::Mux));
-        let from_fragments = plans
-            .iter()
-            .any(|p| matches!(p.source, TrackSource::Fragments(_)));
-        self.finish(from_fragments, cancel).await
+        Ok(())
     }
 
     /// Keeps the saved tracks when the resolved ones are the same formats (ids and kinds);
@@ -462,9 +502,13 @@ impl StreamTask {
             return Err(EngineError::Aborted);
         }
         if done.status != DownloadStatus::Completed {
-            return Err(EngineError::Other(
-                done.error.unwrap_or_else(|| INCOMPLETE.to_string()),
-            ));
+            let error = done.error.unwrap_or_else(|| INCOMPLETE.to_string());
+            // the inner task keeps only the text; a refusal is told apart for `run`'s retry
+            return Err(if error == http_error_message(403) {
+                EngineError::Http(403)
+            } else {
+                EngineError::Other(error)
+            });
         }
         Ok(())
     }
