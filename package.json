@@ -1,6 +1,6 @@
 {
   "name": "turbodl",
-  "version": "0.14.0",
+  "version": "0.14.1",
   "private": true,
   "scripts": {
     "test": "pnpm -r --filter \"!@turbodl/desktop\" --workspace-concurrency=1 test",
