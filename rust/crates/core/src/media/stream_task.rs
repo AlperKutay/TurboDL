@@ -8,9 +8,17 @@
 //! every 250 ms, when the record is read, and when a track ends.
 //!
 //! Unlike the TS, a track the server refuses (403) does not end the download at once: YouTube
-//! sometimes refuses the audio's first requests right after a burst of video fragments. The
-//! addresses are resolved again (as a Resume does) after 2 s, then after 5 s; finished tracks and
-//! fragments are kept. Only after that does it fail, with the same "Access denied (403)…" text.
+//! refuses a freshly issued `https` format address for about the first 2 s, then serves it, and
+//! the track starts within milliseconds of the resolve. The same address is tried again after
+//! 1 s, 2 s, 3 s, 5 s and 8 s (each track has its own waits); resolving again right away would
+//! only get another brand-new address, refused the same way. Only when the same address was
+//! refused through every wait are the addresses resolved once more (as a Resume does) and the
+//! waits start over; after that it fails with the same "Access denied (403)…" text. Finished
+//! tracks and fragments are kept throughout, and a pause during a wait stops at once.
+//!
+//! There is no fixed wait before a fresh address's first request: the refusal window is measured
+//! from when yt-dlp issued the address, is server-side and varies, and the first retries already
+//! cover it, so a host-specific delay would only slow down every address that is served at once.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -40,11 +48,18 @@ use crate::model::{
 pub const MUX_SUFFIX: &str = ".turbodl-mux";
 const RESOLVING: &str = "Getting video addresses…";
 const JOINING: &str = "Joining…";
+const RETRYING: &str = "Refused by the server, trying again…";
 const MISSING: &str = "Stream information is missing.";
 const INCOMPLETE: &str = "The download could not be completed.";
 const TICK: Duration = Duration::from_millis(250);
-/// The waits before resolving again after a track was refused (403).
-pub const EXPIRED_WAITS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
+/// The waits before fetching a track the server refused (403) again from the same address.
+pub const REFUSED_WAITS: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+    Duration::from_secs(5),
+    Duration::from_secs(8),
+];
 
 pub fn track_file_name(filename: &str, index: usize) -> String {
     format!("{filename}.turbodl-t{index}")
@@ -89,14 +104,15 @@ pub struct StreamTaskOptions {
     pub fallback: FallbackFn,
     pub idle_timeout: Duration,
     pub retry_base: Duration,
-    /// How long to wait before each new resolve after a track was refused (403); one entry per
-    /// extra attempt.
-    pub expired_waits: Vec<Duration>,
+    /// How long to wait before each new try of a track the server refused (403), from the same
+    /// address; one entry per extra try. When they are used up, the addresses are resolved once
+    /// more and the waits start over.
+    pub refused_waits: Vec<Duration>,
 }
 
 impl StreamTaskOptions {
-    /// Options with the engine's defaults: 30 s idle timeout, retries from 1 s, two new resolves
-    /// after a refused track.
+    /// Options with the engine's defaults: 30 s idle timeout, retries from 1 s, a refused track
+    /// tried again after `REFUSED_WAITS`.
     pub fn new(
         client: HttpClient,
         connections: Arc<dyn Fn() -> usize + Send + Sync>,
@@ -112,7 +128,7 @@ impl StreamTaskOptions {
             fallback,
             idle_timeout: Duration::from_secs(30),
             retry_base: Duration::from_secs(1),
-            expired_waits: EXPIRED_WAITS.to_vec(),
+            refused_waits: REFUSED_WAITS.to_vec(),
         }
     }
 }
@@ -121,6 +137,8 @@ impl StreamTaskOptions {
 enum Stage {
     Resolve,
     Download,
+    /// Waiting to try a refused track again.
+    Retry,
     Mux,
 }
 
@@ -284,7 +302,7 @@ impl StreamTask {
     }
 
     async fn run(&self, cancel: &CancellationToken) -> Result<(), EngineError> {
-        let mut waits = self.opts.expired_waits.iter();
+        let mut resolved_again = false;
         let plans = loop {
             self.set_stage(Some(Stage::Resolve));
             let snapshot = lock(&self.record).clone();
@@ -305,17 +323,10 @@ impl StreamTask {
             tokio::fs::create_dir_all(&dir).await?;
             match self.run_tracks(&plans, cancel).await {
                 Ok(()) => break plans,
-                // refused right after a burst of requests, or the addresses expired: resolve
-                // them again (as a Resume does) and fetch what is left
-                Err(EngineError::Http(403)) if !self.paused() => {
-                    let Some(wait) = waits.next() else {
-                        return Err(EngineError::Http(403));
-                    };
-                    self.set_stage(Some(Stage::Resolve));
-                    tokio::select! {
-                        () = tokio::time::sleep(*wait) => {}
-                        () = cancel.cancelled() => return Err(EngineError::Aborted),
-                    }
+                // the same address was refused through every wait (expired, say): resolve once
+                // more (as a Resume does) and fetch what is left
+                Err(EngineError::Http(403)) if !self.paused() && !resolved_again => {
+                    resolved_again = true;
                 }
                 Err(err) => return Err(err),
             }
@@ -330,7 +341,8 @@ impl StreamTask {
         self.finish(from_fragments, cancel).await
     }
 
-    /// Fetches the tracks not done yet, one after the other.
+    /// Fetches the tracks not done yet, one after the other; a track the server refuses (403) is
+    /// tried again from the same address after each of `refused_waits`.
     async fn run_tracks(
         &self,
         plans: &[TrackPlan],
@@ -344,12 +356,33 @@ impl StreamTask {
             if done {
                 continue;
             }
-            match &plan.source {
-                TrackSource::File {
-                    url, chunk_size, ..
-                } => self.run_file_track(i, plan, url, *chunk_size).await?,
-                TrackSource::Fragments(fragments) => {
-                    self.run_fragment_track(i, plan, fragments, cancel).await?
+            let mut waits = self.opts.refused_waits.iter();
+            loop {
+                let result = match &plan.source {
+                    TrackSource::File {
+                        url, chunk_size, ..
+                    } => self.run_file_track(i, plan, url, *chunk_size).await,
+                    TrackSource::Fragments(fragments) => {
+                        self.run_fragment_track(i, plan, fragments, cancel).await
+                    }
+                };
+                match result {
+                    Ok(()) => break,
+                    Err(EngineError::Http(403)) if !self.paused() => {
+                        let Some(wait) = waits.next() else {
+                            return Err(EngineError::Http(403));
+                        };
+                        self.set_stage(Some(Stage::Retry));
+                        tokio::select! {
+                            () = tokio::time::sleep(*wait) => {}
+                            () = cancel.cancelled() => return Err(EngineError::Aborted),
+                        }
+                        if self.paused() {
+                            return Err(EngineError::Aborted);
+                        }
+                        self.set_stage(Some(Stage::Download));
+                    }
+                    Err(err) => return Err(err),
                 }
             }
             if let Some(track) = track_mut(&mut lock(&self.record), i) {
@@ -503,7 +536,7 @@ impl StreamTask {
         }
         if done.status != DownloadStatus::Completed {
             let error = done.error.unwrap_or_else(|| INCOMPLETE.to_string());
-            // the inner task keeps only the text; a refusal is told apart for `run`'s retry
+            // the inner task keeps only the text; a refusal is told apart for `run_tracks`' retry
             return Err(if error == http_error_message(403) {
                 EngineError::Http(403)
             } else {
@@ -727,6 +760,7 @@ impl TaskHandle for StreamTask {
         }
         match *lock(&self.stage) {
             Some(Stage::Resolve) => return Some(RESOLVING.to_string()),
+            Some(Stage::Retry) => return Some(RETRYING.to_string()),
             Some(Stage::Mux) => return Some(JOINING.to_string()),
             _ => {}
         }
