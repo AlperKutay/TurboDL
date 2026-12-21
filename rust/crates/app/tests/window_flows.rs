@@ -635,8 +635,10 @@ fn settings_save_the_draft_and_cancel_drops_it() {
     assert!(!has(&out, FOLDER), "closed");
     assert_eq!(s.core.snapshot().settings, before);
 
-    // Save: applied, then closed
+    // Save: applied, then closed. As on the first open, a frame for the dialog to settle its
+    // size before its controls are clicked (the first frame's positions can still move).
     s.click(top(&out, "Settings").rect.center());
+    s.frame(vec![]);
     let out = s.frame(vec![]);
     s.click(top(&out, "Notify when a download finishes").rect.center());
     let out = s.frame(vec![]);
