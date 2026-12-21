@@ -15,7 +15,8 @@
 //!
 //! Login is the app's sign-in window, then the account as the app shows it; logout is the app's own sign-out (the
 //! profile pages opened with the session are let go). Info names the account only as far as the app already knows
-//! it: nothing is asked of Instagram for it.
+//! it: nothing is asked of Instagram for it. A profile read goes through a page of its own, never the Profiles
+//! screen's.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -30,6 +31,7 @@ use turbodl_core::consts::APP_ID;
 use turbodl_core::engine::http::{EngineError, Headers, HttpClient};
 use turbodl_core::engine::probe::probe_cancellable;
 use turbodl_core::instagram::links::parse_instagram_link;
+use turbodl_core::instagram::profile_info::ProfileInfo;
 use turbodl_core::instagram::profile_list::ProfileListView;
 use turbodl_core::jobs::gate::Gate;
 use turbodl_core::jobs::instagram_job::{InstagramJobDeps, run_instagram_job};
@@ -272,6 +274,17 @@ impl AppCore {
                 .username
                 .filter(|name| account.signed_in && !name.is_empty()),
         })
+    }
+
+    /// One profile as its own page shows it, for a client (`username` already checked): read once through a page of
+    /// its own in the jobs' read slot and the account's pace, leaving the Profiles screen and its open profile alone.
+    /// Called off as the app quits.
+    pub async fn instagram_profile(&self, username: &str) -> ProfileInfo {
+        let quit = ProfileInfo::Failed {
+            message: QUITTING.to_string(),
+        };
+        self.until_quit(self.instagram.profiles.read_profile(username), quit)
+            .await
     }
 
     /// The profile list, or None when there is none.

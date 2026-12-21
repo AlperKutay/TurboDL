@@ -10,6 +10,11 @@ pub fn profile_showed_nothing(username: &str) -> String {
     format!("Instagram showed nothing for @{username}: it may not exist, or the page was too slow.")
 }
 
+/// What a list or a profile read says of something typed that is no profile's name, `@name` or link.
+pub fn not_a_profile(typed: &str) -> String {
+    format!("\"{typed}\" isn't a profile.")
+}
+
 /// How a backup's plan warning starts (TS `jobs/instagram-job.ts` `PLAN_START`): `Backing up 12 posts, …` or
 /// `Backing up every post.`.
 static PLAN_START: LazyLock<Regex> = LazyLock::new(|| {

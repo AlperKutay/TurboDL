@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use turbodl_core::api::{ListOptions, ListRequest};
 use turbodl_core::instagram::json::js_trim;
 use turbodl_core::instagram::options::JobOptions;
+use turbodl_core::instagram::profile_info::ProfileInfo;
 use turbodl_core::instagram::profile_list::{
     ListRowState, ListState, PROFILE_LIST_MAX, ProfileListView, parse_profile_list,
 };
@@ -67,6 +68,7 @@ pub struct Cli {
 }
 
 const QUIT: &str = "TurboDL quit.";
+const NO_PROFILE_READS: &str = "This TurboDL can't read profiles. Update TurboDL.";
 /// How long a cut stream waits for api.json to name an app that answers: a port change cuts streams, then rewrites
 /// the file.
 const RECONNECT_MS: u64 = 5000;
@@ -770,12 +772,37 @@ async fn command(ctx: &Arc<Ctx>, cmd: Command) -> Result<i32, Failure> {
                 Ok(EXIT.ok)
             }
         },
+        Command::InstagramProfile { username, .. } => instagram_profile(ctx, &username).await,
         Command::Telegram { action, json } => telegram(ctx, action, json).await,
         // answered before the app is looked for: reaching here is a mistake of this program, said out loud
         Command::ProfileList(_) | Command::Help | Command::Version => Err(Failure::Other(format!(
             "turbodl can't run {cmd:?} as an app command."
         ))),
     }
+}
+
+/// `instagram profile`: the app's answer, its code by its type; something that isn't a profile is a usage mistake.
+async fn instagram_profile(ctx: &Ctx, typed: &str) -> Result<i32, Failure> {
+    let answer = match ctx.client().instagram_profile(typed).await {
+        Ok(answer) => answer,
+        Err(err) if err.status == 400 => {
+            ctx.out.error(&err.message);
+            return Ok(EXIT.usage);
+        }
+        // an app from before profile reads
+        Err(err) if err.status == 404 => {
+            ctx.out.error(NO_PROFILE_READS);
+            return Ok(EXIT.failed);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    ctx.out.profile(&answer);
+    Ok(match answer.value {
+        ProfileInfo::Profile { .. } => EXIT.ok,
+        ProfileInfo::SignedOut => EXIT.sign_in,
+        ProfileInfo::RateLimited => EXIT.rate_limited,
+        ProfileInfo::Failed { .. } => EXIT.failed,
+    })
 }
 
 // --- the Telegram bot ---

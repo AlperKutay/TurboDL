@@ -12,6 +12,7 @@ use turbodl_core::api::{
 };
 use turbodl_core::bridge::{ApiHandlers, BridgeHandlers};
 use turbodl_core::consts::{APP_ID, EXTENSION_ORIGIN};
+use turbodl_core::instagram::profile_info::ProfileInfo;
 use turbodl_core::instagram::profile_list::ProfileListView;
 use turbodl_core::jobs::job_record::{JobListener, Unsubscribe};
 use turbodl_core::jobs::model::{Job, JobRequest};
@@ -222,6 +223,14 @@ impl ApiHandlers for BridgeAdapter {
         self.command(|core| async move { core.instagram_sign_out().await })
             .await
             .unwrap_or_else(|| Err(QUITTING.to_string()))
+    }
+
+    async fn instagram_profile(&self, username: String) -> ProfileInfo {
+        self.command(|core| async move { core.instagram_profile(&username).await })
+            .await
+            .unwrap_or_else(|| ProfileInfo::Failed {
+                message: QUITTING.to_string(),
+            })
     }
 
     fn list(&self) -> Option<ProfileListView> {

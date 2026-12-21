@@ -4,15 +4,19 @@ import os
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Set, Tuple, Union
+from urllib.parse import quote
 
 from . import _discover
 from ._http import request, stream_lines
-from .errors import TurboDLError
+from .errors import JobFailed, RateLimited, SignInRequired, TurboDLError
 from .job import Job
 from .lists import ProfileListRun
 from .posts import PostList
 
 API_VERSION = 1
+# What a profile read says when the session expired, and when Instagram asked to slow down (the app's words).
+SIGNED_OUT = "Instagram signed TurboDL out. Sign in to Instagram again."
+SLOW_DOWN = "Instagram asked TurboDL to slow down. Try again in a few minutes."
 # When an events stream closes without `end`, how long the app gets to answer again before it counts as quit.
 RECONNECT_WINDOW = 5.0
 RECONNECT_POLL = 0.25
@@ -182,6 +186,34 @@ class TurboDL:
         if name is not None:
             body["name"] = name
         return ProfileListRun(self, self._call("POST", "/v1/lists", body)["list"])
+
+    def profile(self, username: str) -> Dict[str, Any]:
+        """One Instagram profile as its own page shows it, saving nothing: whether it is private, and more.
+
+        `username` is a name, an `@name` or a profile link; the app reads the name out of it, and anything else raises
+        TurboDLError with the app's message. Returns the profile as the app sends it, with the API's keys: `id`,
+        `username`, `fullName`, `isPrivate`, `following`, and `postCount` and `picture` when the page gave them, plus
+        `limited: True` when it was seen as signed-out visitors see it. `isPrivate` is the profile's own flag, whether
+        or not its posts can be seen. Raises SignInRequired when the session expired, RateLimited when Instagram asked
+        TurboDL to slow down (nothing is asked of it for 2 minutes then), and JobFailed with the app's message
+        otherwise, a profile that doesn't exist included. It waits for its turn among the app's other Instagram reads,
+        without a time limit. Needs TurboDL 0.14.3 or newer."""
+        if "profile" not in (self.info().get("features") or []):
+            raise TurboDLError("Update TurboDL to 0.14.3 or newer to read a profile.")
+        r = self._call("GET", "/v1/instagram/profiles/" + quote(username, safe=""), timeout=None)
+        kind = r.get("type") if isinstance(r, dict) else None
+        if kind == "profile":
+            found = dict(r.get("profile") or {})
+            if r.get("limited"):
+                found["limited"] = True
+            return found
+        if kind == "signedOut":
+            raise SignInRequired(SIGNED_OUT, "signInRequired")
+        if kind == "rateLimited":
+            raise RateLimited(SLOW_DOWN, "rateLimited")
+        if kind == "failed":
+            raise JobFailed(r.get("message") or "TurboDL couldn't read the profile.", "error")
+        raise TurboDLError("TurboDL answered %s." % kind)
 
     def instagram_login(self) -> Dict[str, Any]:
         """Opens TurboDL's Instagram sign-in and waits for it: {"signed_in": bool, "username": Optional[str]}."""

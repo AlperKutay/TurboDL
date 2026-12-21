@@ -29,6 +29,7 @@ pub mod profile;
 pub mod profile_backups;
 pub mod profile_feed;
 pub mod profile_index;
+pub mod profile_info;
 pub mod profile_list;
 pub mod profile_pages;
 pub mod profile_reads;

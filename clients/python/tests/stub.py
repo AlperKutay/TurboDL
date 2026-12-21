@@ -81,6 +81,9 @@ class StubApi:
         self.list_refusal = None  # type: Optional[Tuple[int, str]]  # (status, error) for POST /v1/lists
         self.list_reads = 0
         self.list_stops = 0
+        # what GET /v1/instagram/profiles/<name> answers: (status, body); and the paths it was asked at, as sent
+        self.profile = (200, {"type": "rateLimited"})  # type: Tuple[int, Dict[str, Any]]
+        self.profile_paths = []  # type: List[str]
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -145,6 +148,9 @@ class StubApi:
                     return self.send(200, stub.instagram)
                 if path == "/v1/instagram/logout" and post:
                     return self.send(200, {"signedIn": False})
+                if path.startswith("/v1/instagram/profiles/") and not post:
+                    stub.profile_paths.append(path)
+                    return self.send(*stub.profile)
                 parts = path.split("/")
                 if len(parts) >= 4 and parts[:3] == ["", "v1", "jobs"]:
                     job = stub.jobs.get(parts[3])

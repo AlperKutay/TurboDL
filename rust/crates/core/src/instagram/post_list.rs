@@ -199,7 +199,7 @@ pub(crate) async fn list_posts(
 
 /// The list's own page, its profile loaded (closed again when the load fails), and what closes it should the list
 /// be dropped before it ends.
-async fn open_own(
+pub(crate) async fn open_own(
     reads: &Reads,
     key: &str,
 ) -> Result<(InstagramProfile, Arc<dyn ProfileSource>, OnDrop), SourceError> {

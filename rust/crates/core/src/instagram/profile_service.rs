@@ -28,6 +28,7 @@ use super::post_list::{self, PostListOptions, PostListOutcome, PostRead};
 use super::profile::{Highlight, InstagramProfile, is_locked};
 use super::profile_backups::{HighlightPages, PostPages, ProfilePosts, TaggedPosts};
 use super::profile_index::{ProfileEntry, ProfileIndex};
+use super::profile_info::{self, ProfileInfo};
 use super::profile_pages::{ProfilePages, ProfileSource, same};
 use super::profile_reads::{PageNotOpened, Reads, kind_of, saved_error};
 use super::saved::{SavedErrorKind, SavedPage, SavedPost};
@@ -447,6 +448,15 @@ impl ProfileService {
         cancel: &CancellationToken,
     ) -> Result<PostRead, SourceError> {
         post_list::read_post_info(&self.inner.reads, code, cancel).await
+    }
+
+    /// One profile as its own page shows it, for an API client, saving nothing: read once through a page of its own,
+    /// closed once read (the screen's and a backup's pages are left alone), in the jobs' read slot (taken here, as
+    /// `list_posts` does) and the account's pace, signed in too. Without a session, a public profile is `limited`.
+    /// While Instagram's slow-down holds no page is opened; a page that never shows the profile says Instagram showed
+    /// nothing for it.
+    pub async fn read_profile(&self, username: &str) -> ProfileInfo {
+        profile_info::read_profile(&self.inner.reads, username).await
     }
 
     /// Signed in just now: the open profile's page, seen signed out, is let go at the screen's next load, which

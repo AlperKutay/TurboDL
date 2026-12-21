@@ -44,6 +44,12 @@ pub enum Command {
         action: InstagramAction,
         json: bool,
     },
+    /// `instagram profile <name>`: whether a profile is public or private. The name is sent as typed (a name, an
+    /// `@name` or a profile link); the app reads the name out of it.
+    InstagramProfile {
+        username: String,
+        json: bool,
+    },
     /// `telegram status|token|chat <id>|pair|unpair|on|off`.
     Telegram {
         action: TelegramAction,
@@ -65,6 +71,7 @@ impl Command {
             | Self::Wait { json, .. }
             | Self::Cancel { json, .. }
             | Self::Instagram { json, .. }
+            | Self::InstagramProfile { json, .. }
             | Self::Telegram { json, .. } => *json,
             Self::Help | Self::Version => false,
         }
@@ -136,6 +143,8 @@ Commands:
   instagram login        Sign in to Instagram
   instagram logout       Sign out of Instagram
   instagram status       Show the Instagram sign-in state
+  instagram profile <name>
+                         Show whether a profile is public or private
   telegram status        Show the Telegram bot's state
   telegram token         Set the bot token (typed, or piped on stdin)
   telegram chat <id>     Bind the bot to this chat id
@@ -483,7 +492,16 @@ pub fn parse_args_with(
                 Some("login") => InstagramAction::Login,
                 Some("logout") => InstagramAction::Logout,
                 Some("status") => InstagramAction::Status,
-                _ => return Err("instagram needs login, logout or status".into()),
+                Some("profile") => {
+                    return match &rest[1..] {
+                        [username] => Ok(Command::InstagramProfile {
+                            username: username.clone(),
+                            json,
+                        }),
+                        _ => Err("instagram profile needs one name or profile link".into()),
+                    };
+                }
+                _ => return Err("instagram needs login, logout, status or profile".into()),
             };
             return Ok(Command::Instagram { action, json });
         }

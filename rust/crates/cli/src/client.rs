@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use turbodl_core::api::{ApiInfo, InstagramLoginResult, ListRequest};
+use turbodl_core::instagram::profile_info::ProfileInfo;
 use turbodl_core::instagram::profile_list::ProfileListView;
 use turbodl_core::jobs::model::{Job, JobRequest};
 use turbodl_core::telegram::types::TelegramStatus;
@@ -324,6 +325,14 @@ impl ApiClient {
         let empty = serde_json::json!({});
         self.ok(Method::POST, "/v1/instagram/login", Some(&empty), None)
             .await
+    }
+
+    /// One profile as its own page shows it, or why it can't: the app's answer as it wrote it. `typed` is sent as
+    /// it is (a name, an `@name` or a profile link): the app reads the name out of it, and refuses (400) anything
+    /// else.
+    pub async fn instagram_profile(&self, typed: &str) -> Result<Received<ProfileInfo>, ApiError> {
+        let path = format!("/v1/instagram/profiles/{}", component(typed));
+        self.ok(Method::GET, &path, None::<&()>, None).await
     }
 
     /// Signs the app out of Instagram.

@@ -16,6 +16,8 @@ use turbodl_core::api::{ApiInfo, InstagramLoginResult, ParsedListRequest, api_fe
 use turbodl_core::bridge::{ApiHandlers, BridgeHandlers, BridgeServer};
 use turbodl_core::consts::EXTENSION_ORIGIN;
 use turbodl_core::instagram::options::{JobOptions, ProfileSaveOptions};
+use turbodl_core::instagram::profile::InstagramProfile;
+use turbodl_core::instagram::profile_info::ProfileInfo;
 use turbodl_core::instagram::profile_list::{
     ListRowState, ListState, ListWait, ProfileListRow, ProfileListView,
 };
@@ -73,6 +75,10 @@ struct Fake {
     telegram_refusal: Mutex<Option<String>>,
     /// Set: a token change fails (TS: its promise rejects) with it.
     token_failure: Mutex<Option<String>>,
+    /// The profiles read, by the name the route handed over.
+    profile_reads: Mutex<Vec<String>>,
+    /// Set: what a profile read answers; else the profile, public.
+    profile_answer: Mutex<Option<ProfileInfo>>,
 }
 
 impl Fake {
@@ -198,6 +204,14 @@ impl ApiHandlers for Fake {
     }
     async fn instagram_logout(&self) -> Result<(), String> {
         Ok(())
+    }
+    async fn instagram_profile(&self, username: String) -> ProfileInfo {
+        self.profile_reads.lock().unwrap().push(username.clone());
+        let answer = self.profile_answer.lock().unwrap().clone();
+        answer.unwrap_or_else(|| ProfileInfo::Profile {
+            profile: someone_public(&username),
+            limited: Some(true),
+        })
     }
     fn list(&self) -> Option<ProfileListView> {
         self.list.lock().unwrap().clone()
@@ -1473,6 +1487,139 @@ async fn runs_the_instagram_routes() {
     );
 }
 
+// --- profiles ---
+
+fn someone_public(username: &str) -> InstagramProfile {
+    InstagramProfile {
+        id: "528817151".into(),
+        username: username.into(),
+        full_name: "Someone".into(),
+        is_private: false,
+        following: false,
+        picture: None,
+        post_count: Some(4321),
+    }
+}
+
+#[tokio::test]
+async fn reads_a_profile_by_its_name_an_at_name_or_its_link() {
+    let f = fixture().await;
+    for path in [
+        "/v1/instagram/profiles/nasa",
+        "/v1/instagram/profiles/%40NASA",
+        "/v1/instagram/profiles/https%3A%2F%2Fwww.instagram.com%2Fnasa%2F",
+        "/v1/instagram/profiles/%20nasa%20",
+    ] {
+        let res = f.get(path).await;
+        assert_eq!(
+            (res.status, res.json),
+            (
+                200,
+                json!({
+                    "type": "profile",
+                    "profile": {
+                        "id": "528817151",
+                        "username": "nasa",
+                        "fullName": "Someone",
+                        "isPrivate": false,
+                        "following": false,
+                        "postCount": 4321,
+                    },
+                    "limited": true,
+                })
+            ),
+            "{path}"
+        );
+        assert_eq!(header(&res.headers, "cache-control"), Some("no-store"));
+    }
+    assert_eq!(
+        *f.fake().profile_reads.lock().unwrap(),
+        ["nasa", "nasa", "nasa", "nasa"]
+    );
+}
+
+#[tokio::test]
+async fn answers_a_profile_read_that_failed_with_200_and_why() {
+    let f = fixture().await;
+    for (answer, body) in [
+        (ProfileInfo::SignedOut, json!({"type": "signedOut"})),
+        (ProfileInfo::RateLimited, json!({"type": "rateLimited"})),
+        (
+            ProfileInfo::Failed {
+                message: "Instagram showed nothing for @nasa: it may not exist, or the page was too slow."
+                    .into(),
+            },
+            json!({"type": "failed", "message": "Instagram showed nothing for @nasa: it may not exist, or the page was too slow."}),
+        ),
+    ] {
+        *f.fake().profile_answer.lock().unwrap() = Some(answer);
+        let res = f.get("/v1/instagram/profiles/nasa").await;
+        assert_eq!((res.status, res.json), (200, body));
+    }
+}
+
+#[tokio::test]
+async fn refuses_a_profile_read_of_something_that_isnt_a_profile_with_400() {
+    let f = fixture().await;
+    for (path, typed) in [
+        ("/v1/instagram/profiles/not%20a%20name", "not a name"),
+        ("/v1/instagram/profiles/%40", "@"),
+        ("/v1/instagram/profiles/", ""),
+        (
+            "/v1/instagram/profiles/https%3A%2F%2Fwww.instagram.com%2Fp%2FC1%2F",
+            "https://www.instagram.com/p/C1/",
+        ),
+        (
+            "/v1/instagram/profiles/https%3A%2F%2Fexample.com%2Fnasa%2F",
+            "https://example.com/nasa/",
+        ),
+        ("/v1/instagram/profiles/%zz", "%zz"),
+    ] {
+        let res = f.get(path).await;
+        assert_eq!(
+            (res.status, res.json),
+            (
+                400,
+                json!({"error": format!("\"{typed}\" isn't a profile.")})
+            ),
+            "{path}"
+        );
+    }
+    assert!(f.fake().profile_reads.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn answers_404_for_the_profile_route_with_the_wrong_method_or_shape_and_403_without_the_token()
+ {
+    let f = fixture().await;
+    for (method, path) in [
+        ("POST", "/v1/instagram/profiles/nasa"),
+        ("GET", "/v1/instagram/profiles/nasa/"),
+        ("GET", "/v1/instagram/profiles/nasa/posts"),
+        ("GET", "/v1/instagram/profiles"),
+        ("GET", "/v1/instagram/profile/nasa"),
+    ] {
+        let res = f
+            .call(
+                path,
+                Call {
+                    method: Some(method),
+                    body: (method == "POST").then(|| "{}".to_string()),
+                    ..Call::default()
+                },
+            )
+            .await;
+        assert_eq!(
+            (res.status, res.json),
+            (404, json!({"error": "not found"})),
+            "{method} {path}"
+        );
+    }
+    let refused = f.call("/v1/instagram/profiles/nasa", no_token()).await;
+    assert_eq!(refused.status, 403);
+    assert!(f.fake().profile_reads.lock().unwrap().is_empty());
+}
+
 // --- lists ---
 
 fn all_on() -> ProfileSaveOptions {
@@ -1815,6 +1962,8 @@ async fn answers_404_for_other_lists_routes_and_methods() {
 fn lists_and_telegram_are_features_clients_can_look_for() {
     let features = api_features(true);
     assert!(features.contains(&"lists".to_string()));
+    assert!(features.contains(&"profile".to_string()));
+    assert!(api_features(false).contains(&"profile".to_string()));
     assert_eq!(features.last().map(String::as_str), Some("telegram"));
     assert!(!api_features(false).contains(&"telegram".to_string()));
 }
