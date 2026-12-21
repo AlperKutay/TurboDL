@@ -27,6 +27,8 @@ use turbodl_core::api::{ApiLaunch, InstagramLoginResult};
 use turbodl_core::instagram::media::InstagramMediaKind;
 use turbodl_core::instagram::options::{JobOptions, ProfileSaveOptions};
 use turbodl_core::instagram::post_list::{InstagramPostInfo, InstagramPostItem};
+use turbodl_core::instagram::profile::InstagramProfile;
+use turbodl_core::instagram::profile_info::ProfileInfo;
 use turbodl_core::instagram::profile_list::{ListRowState, ListState, ListWait};
 use turbodl_core::jobs::model::{
     Job, JobEventBody, JobKind, JobProgress, JobReason, JobRequest, JobState,
@@ -1009,6 +1011,140 @@ async fn logs_in_to_instagram_and_exits_3_when_the_window_was_closed_signed_out(
     assert_eq!(logout.done().await, 0);
     assert!(fake.state().logged_out);
     assert_eq!(logout.stdout(), "signedIn: false\n");
+}
+
+fn someone(username: &str, is_private: bool, post_count: Option<i64>) -> InstagramProfile {
+    InstagramProfile {
+        id: "528817151".into(),
+        username: username.into(),
+        full_name: "Someone".into(),
+        is_private,
+        following: false,
+        picture: None,
+        post_count,
+    }
+}
+
+#[tokio::test]
+async fn reads_a_profile_and_says_whether_it_is_public_or_private() {
+    let fake = FakeApi::start().await;
+    for (profile, limited, line) in [
+        (
+            someone("nasa", false, Some(4321)),
+            Some(true),
+            "@nasa: public · 4321 posts\n",
+        ),
+        (
+            someone("nasa", false, Some(1)),
+            None,
+            "@nasa: public · 1 post\n",
+        ),
+        (
+            someone("nasa", true, Some(0)),
+            None,
+            "@nasa: private · 0 posts\n",
+        ),
+        (someone("nasa", true, None), Some(true), "@nasa: private\n"),
+    ] {
+        fake.state().profile = ProfileInfo::Profile { profile, limited };
+        let mut out = cli(&fake, &["instagram", "profile", "@NASA"], Opts::default());
+        assert_eq!(out.done().await, 0);
+        assert_eq!(
+            (out.stdout(), out.stderr()),
+            (line.to_string(), String::new())
+        );
+    }
+    // the app reads the name out of what was typed: a name, an @name or a link
+    let mut link = cli(
+        &fake,
+        &[
+            "instagram",
+            "profile",
+            "https://www.instagram.com/nasa/?hl=en",
+        ],
+        Opts::default(),
+    );
+    assert_eq!(link.done().await, 0);
+    assert_eq!(fake.state().profile_reads, ["nasa"; 5]);
+}
+
+#[tokio::test]
+async fn prints_the_apps_answer_as_it_is_with_json() {
+    let fake = FakeApi::start().await;
+    fake.state().profile = ProfileInfo::Profile {
+        profile: someone("nasa", false, Some(4321)),
+        limited: Some(true),
+    };
+    let mut out = cli(
+        &fake,
+        &["instagram", "profile", "nasa", "--json"],
+        Opts::default(),
+    );
+    assert_eq!(out.done().await, 0);
+    assert_eq!(
+        out.stdout(),
+        "{\"type\":\"profile\",\"profile\":{\"id\":\"528817151\",\"username\":\"nasa\",\"fullName\":\"Someone\",\"isPrivate\":false,\"following\":false,\"postCount\":4321},\"limited\":true}\n"
+    );
+    assert_eq!(out.stderr(), "");
+}
+
+#[tokio::test]
+async fn exits_3_signed_out_4_slowed_down_and_1_failed_with_the_apps_words() {
+    let fake = FakeApi::start().await;
+    let showed_nothing =
+        "Instagram showed nothing for @nasa: it may not exist, or the page was too slow.";
+    for (answer, code, text, line) in [
+        (
+            ProfileInfo::SignedOut,
+            3,
+            "turbodl: Instagram signed TurboDL out. Sign in to Instagram again.\n",
+            json!({"type": "signedOut"}),
+        ),
+        (
+            ProfileInfo::RateLimited,
+            4,
+            "turbodl: Instagram asked TurboDL to slow down. Try again in a few minutes.\n",
+            json!({"type": "rateLimited"}),
+        ),
+        (
+            ProfileInfo::Failed {
+                message: showed_nothing.into(),
+            },
+            1,
+            "turbodl: Instagram showed nothing for @nasa: it may not exist, or the page was too slow.\n",
+            json!({"type": "failed", "message": showed_nothing}),
+        ),
+    ] {
+        fake.state().profile = answer;
+        let mut out = cli(&fake, &["instagram", "profile", "nasa"], Opts::default());
+        assert_eq!(out.done().await, code);
+        assert_eq!(
+            (out.stdout(), out.stderr()),
+            (String::new(), text.to_string())
+        );
+        let mut json = cli(
+            &fake,
+            &["instagram", "profile", "nasa", "--json"],
+            Opts::default(),
+        );
+        assert_eq!(json.done().await, code);
+        assert_eq!(serde_json::from_str::<Value>(&json.stdout()).unwrap(), line);
+        assert_eq!(json.stderr(), "");
+    }
+}
+
+#[tokio::test]
+async fn exits_2_for_something_that_isnt_a_profile() {
+    let fake = FakeApi::start().await;
+    let mut out = cli(
+        &fake,
+        &["instagram", "profile", "not a name"],
+        Opts::default(),
+    );
+    assert_eq!(out.done().await, 2);
+    assert_eq!(out.stdout(), "");
+    assert_eq!(out.stderr(), "turbodl: \"not a name\" isn't a profile.\n");
+    assert!(fake.state().profile_reads.is_empty());
 }
 
 #[tokio::test]

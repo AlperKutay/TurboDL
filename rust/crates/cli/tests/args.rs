@@ -367,12 +367,52 @@ fn rejects_bad_ids_and_instagram_actions() {
     assert_eq!(err(&["cancel"]), "cancel needs a job id");
     assert_eq!(
         err(&["instagram"]),
-        "instagram needs login, logout or status"
+        "instagram needs login, logout, status or profile"
     );
     assert_eq!(
         err(&["instagram", "nope"]),
-        "instagram needs login, logout or status"
+        "instagram needs login, logout, status or profile"
     );
+    for argv in [
+        &["instagram", "profile"][..],
+        &["instagram", "profile", "a", "b"],
+    ] {
+        assert_eq!(
+            err(argv),
+            "instagram profile needs one name or profile link",
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn reads_instagram_profile_with_its_name_or_link_as_typed() {
+    for typed in [
+        "nasa",
+        "@NASA",
+        "https://www.instagram.com/nasa/",
+        "not a name",
+    ] {
+        assert_eq!(
+            parse(&["instagram", "profile", typed]),
+            Ok(Command::InstagramProfile {
+                username: typed.into(),
+                json: false,
+            })
+        );
+    }
+    let json = parse(&["instagram", "profile", "nasa", "--json"]).unwrap();
+    assert_eq!(
+        json,
+        Command::InstagramProfile {
+            username: "nasa".into(),
+            json: true,
+        }
+    );
+    assert!(json.json());
+    assert!(help().contains(
+        "  instagram profile <name>\n                         Show whether a profile is public or private\n"
+    ));
 }
 
 #[test]
@@ -469,6 +509,8 @@ Commands:
   instagram login        Sign in to Instagram
   instagram logout       Sign out of Instagram
   instagram status       Show the Instagram sign-in state
+  instagram profile <name>
+                         Show whether a profile is public or private
   telegram status        Show the Telegram bot's state
   telegram token         Set the bot token (typed, or piped on stdin)
   telegram chat <id>     Bind the bot to this chat id

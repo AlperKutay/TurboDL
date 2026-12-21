@@ -16,7 +16,10 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 use turbodl_core::api::InstagramLoginResult;
 use turbodl_core::format::{format_bytes, format_speed};
+use turbodl_core::instagram::pacer::SLOW_DOWN;
 use turbodl_core::instagram::post_list::{InstagramPostInfo, iso_time_ms};
+use turbodl_core::instagram::profile::InstagramProfile;
+use turbodl_core::instagram::profile_info::ProfileInfo;
 use turbodl_core::instagram::profile_list::{
     ListRowState, ListState, ProfileListRow, ProfileListView,
 };
@@ -135,6 +138,24 @@ fn progress_text(p: &JobProgress) -> String {
         parts.push(note.clone());
     }
     parts.join("  ")
+}
+
+/// What a profile read answers when Instagram no longer takes the session.
+const SIGNED_OUT: &str = "Instagram signed TurboDL out. Sign in to Instagram again.";
+
+/// `@nasa: public · 4321 posts`, or `@x: private` when the page gave no count.
+fn profile_line(profile: &InstagramProfile) -> String {
+    let kind = if profile.is_private {
+        "private"
+    } else {
+        "public"
+    };
+    let count = match profile.post_count {
+        Some(1) => " · 1 post".to_string(),
+        Some(n) => format!(" · {n} posts"),
+        None => String::new(),
+    };
+    format!("@{}: {kind}{count}", profile.username)
 }
 
 /// "CODE, 2026-03-01T10:00:00.000Z, 2 items, pinned", the columns parted by tabs
@@ -497,6 +518,21 @@ impl Output {
         self.out(&format!("signedIn: {}", i.signed_in));
         if let Some(username) = username {
             self.out(&format!("username: {username}"));
+        }
+    }
+
+    /// A profile read: the app's answer as it wrote it, or `@name: public · 12 posts` (an answer that is no profile
+    /// is told as an error, in the app's words).
+    pub fn profile(&self, answer: &Received<ProfileInfo>) {
+        if self.o.json {
+            self.raw_line(answer.raw.get());
+            return;
+        }
+        match &answer.value {
+            ProfileInfo::Profile { profile, .. } => self.out(&profile_line(profile)),
+            ProfileInfo::SignedOut => self.error(SIGNED_OUT),
+            ProfileInfo::RateLimited => self.error(SLOW_DOWN),
+            ProfileInfo::Failed { message } => self.error(message),
         }
     }
 
