@@ -74,7 +74,7 @@ class ProfileTests(ClientCase):
         self.stub.features = ["posts", "profileOptions", "lists"]
         with self.assertRaises(TurboDLError) as old:
             t.profile("nasa")
-        self.assertEqual(str(old.exception), "Update TurboDL to 0.15.0 or newer to read a profile.")
+        self.assertEqual(str(old.exception), "Update TurboDL to 0.14.3 or newer to read a profile.")
         self.assertEqual(self.stub.profile_paths, [])
 
     def test_is_version_0_5_0(self) -> None:

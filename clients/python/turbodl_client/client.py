@@ -197,9 +197,9 @@ class TurboDL:
         or not its posts can be seen. Raises SignInRequired when the session expired, RateLimited when Instagram asked
         TurboDL to slow down (nothing is asked of it for 2 minutes then), and JobFailed with the app's message
         otherwise, a profile that doesn't exist included. It waits for its turn among the app's other Instagram reads,
-        without a time limit. Needs TurboDL 0.15.0 or newer."""
+        without a time limit. Needs TurboDL 0.14.3 or newer."""
         if "profile" not in (self.info().get("features") or []):
-            raise TurboDLError("Update TurboDL to 0.15.0 or newer to read a profile.")
+            raise TurboDLError("Update TurboDL to 0.14.3 or newer to read a profile.")
         r = self._call("GET", "/v1/instagram/profiles/" + quote(username, safe=""), timeout=None)
         kind = r.get("type") if isinstance(r, dict) else None
         if kind == "profile":
