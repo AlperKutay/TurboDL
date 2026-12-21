@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 
 use super::json::{Json, js_trim};
 use super::options::{ProfileSaveOptions, profile_name};
+use super::texts::not_a_profile;
 
 /// Most profiles one list may hold.
 pub const PROFILE_LIST_MAX: usize = 1000;
@@ -207,7 +208,7 @@ fn names_of<'a>(
             return Err(NOT_A_NAME.into());
         };
         let Some(name) = profile_name(typed) else {
-            return Err(format!("\"{typed}\" isn't a profile."));
+            return Err(not_a_profile(typed));
         };
         if seen.insert(name.clone()) {
             names.push(name);

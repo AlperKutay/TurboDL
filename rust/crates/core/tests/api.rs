@@ -1024,11 +1024,18 @@ fn writes_the_info_the_api_file_and_a_list_request_in_their_shapes() {
     // tagged is available in this version; Telegram only when the app has a bot
     assert_eq!(
         api_features(false),
-        ["posts", "profileOptions", "lists", "tagged"]
+        ["posts", "profileOptions", "lists", "tagged", "profile"]
     );
     assert_eq!(
         api_features(true),
-        ["posts", "profileOptions", "lists", "tagged", "telegram"]
+        [
+            "posts",
+            "profileOptions",
+            "lists",
+            "tagged",
+            "profile",
+            "telegram"
+        ]
     );
     let info = ApiInfo {
         app: "turbodl".into(),
@@ -1047,7 +1054,7 @@ fn writes_the_info_the_api_file_and_a_list_request_in_their_shapes() {
             "version": "0.12.0",
             "api": 1,
             "instagram": { "signedIn": false },
-            "features": ["posts", "profileOptions", "lists", "tagged"],
+            "features": ["posts", "profileOptions", "lists", "tagged", "profile"],
         })
     );
     assert_eq!(

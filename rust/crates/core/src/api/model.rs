@@ -26,6 +26,8 @@ pub fn api_features(telegram: bool) -> Vec<String> {
     if TAGGED_AVAILABLE {
         features.push("tagged");
     }
+    // `GET /v1/instagram/profiles/<username>`
+    features.push("profile");
     if telegram {
         features.push("telegram");
     }

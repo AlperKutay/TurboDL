@@ -19,6 +19,7 @@ use turbodl_cli::seams::Clock;
 use turbodl_core::api::{ApiInfo, InstagramLoginResult, ParsedListRequest};
 use turbodl_core::bridge::{ApiHandlers, BridgeHandlers, BridgeServer};
 use turbodl_core::consts::EXTENSION_ORIGIN;
+use turbodl_core::instagram::profile_info::ProfileInfo;
 use turbodl_core::instagram::profile_list::{
     ListRowState, ListState, ProfileListRow, ProfileListView,
 };
@@ -82,6 +83,10 @@ pub struct FakeState {
     pub pair_expires_at: i64,
     /// Set: every Telegram change is refused with it.
     pub telegram_refusal: Option<String>,
+    /// What a profile read answers.
+    pub profile: ProfileInfo,
+    /// The profiles read, by the name the API handed over.
+    pub profile_reads: Vec<String>,
     listeners: HashMap<String, Vec<(u64, JobListener)>>,
     subscriptions: HashMap<String, u32>,
     next_listener: u64,
@@ -238,6 +243,11 @@ impl ApiHandlers for Handlers {
     }
     async fn instagram_login(&self) -> Result<InstagramLoginResult, String> {
         Ok(self.0.state().instagram.clone())
+    }
+    async fn instagram_profile(&self, username: String) -> ProfileInfo {
+        let mut s = self.0.state();
+        s.profile_reads.push(username);
+        s.profile.clone()
     }
     async fn instagram_logout(&self) -> Result<(), String> {
         let mut s = self.0.state();
@@ -454,6 +464,8 @@ impl FakeApi {
                 telegram_reads: 0,
                 pair_expires_at: 600_000,
                 telegram_refusal: None,
+                profile: ProfileInfo::RateLimited,
+                profile_reads: Vec::new(),
                 listeners: HashMap::new(),
                 subscriptions: HashMap::new(),
                 next_listener: 0,

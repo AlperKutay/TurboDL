@@ -35,7 +35,10 @@ use super::{is_json_body, read_body};
 use crate::api::{ApiInfo, InstagramLoginResult, ParsedListRequest};
 use crate::api::{parse_job_request, parse_list_request};
 use crate::filename::decode_uri_component;
+use crate::instagram::options::profile_name;
+use crate::instagram::profile_info::ProfileInfo;
 use crate::instagram::profile_list::ProfileListView;
+use crate::instagram::texts::not_a_profile;
 use crate::jobs::job_record::{JobListener, Unsubscribe};
 use crate::jobs::model::{Job, JobEvent, JobEventBody, JobRequest};
 use crate::jobs::profile_lists::UNFINISHED;
@@ -62,6 +65,9 @@ pub trait ApiHandlers: Send + Sync {
     /// The app's sign-in window; answers once it is closed.
     async fn instagram_login(&self) -> Result<InstagramLoginResult, String>;
     async fn instagram_logout(&self) -> Result<(), String>;
+    /// One profile as its own page shows it, read once without touching the screen's page; `username` is a name
+    /// already checked and lowercased.
+    async fn instagram_profile(&self, username: String) -> ProfileInfo;
     /// The profile list, or None when there is none.
     fn list(&self) -> Option<ProfileListView>;
     /// Starts the list; `Err(UNFINISHED)` while another is unfinished, or the app's other refusal.
@@ -123,6 +129,8 @@ pub(super) fn has_token(header: Option<&HeaderValue>, token: &str) -> bool {
 
 static JOB_ROUTE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/v1/jobs/([^/]+)(/events|/cancel)?$").expect("job route regex"));
+static PROFILE_ROUTE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^/v1/instagram/profiles/([^/]*)$").expect("profile route regex"));
 
 /// A route's answer; an `Err` answers 500 with its text (the bridge's own answer, as a TS handler that throws).
 type Answer = Result<Response, String>;
@@ -218,6 +226,17 @@ pub(super) async fn handle_api(req: Request, path: &str, api: Arc<dyn ApiHandler
     if post && path == "/v1/instagram/logout" {
         api.instagram_logout().await?;
         return send_json(StatusCode::OK, &json!({ "signedIn": false }));
+    }
+    if get && let Some(route) = PROFILE_ROUTE.captures(path) {
+        // a name, an @name or a profile link, as a list takes them; the one place a client's text becomes a name
+        let typed = decode_uri_component(&route[1]);
+        return match typed.as_deref().and_then(profile_name) {
+            Some(username) => send_json(StatusCode::OK, &api.instagram_profile(username).await),
+            None => {
+                let typed = typed.as_deref().unwrap_or(&route[1]);
+                Ok(error(StatusCode::BAD_REQUEST, &not_a_profile(typed)))
+            }
+        };
     }
     if path == "/v1/telegram" || path.starts_with("/v1/telegram/") {
         return handle_telegram(req, path, api.as_ref()).await;

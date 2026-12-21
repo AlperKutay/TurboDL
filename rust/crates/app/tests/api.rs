@@ -438,7 +438,7 @@ async fn writes_api_json_when_the_bridge_listens_and_its_token_opens_the_api() {
             "version": "0.0.1",
             "api": 1,
             "instagram": { "signedIn": false },
-            "features": ["posts", "profileOptions", "lists", "tagged", "telegram"],
+            "features": ["posts", "profileOptions", "lists", "tagged", "profile", "telegram"],
         })
     );
     // without the token, or with another one, nothing
@@ -968,6 +968,59 @@ async fn signs_in_through_the_apps_window_and_out_through_the_apps_sign_out() {
     );
     let (_, info) = app.call(Method::GET, "/v1/info", None).await;
     assert_eq!(info["instagram"], json!({ "signedIn": false }));
+    app.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_a_profile_for_a_client_from_its_own_page() {
+    let app = Start {
+        platform: Arc::new(DemoPlatform::new("http://127.0.0.1:9", false)),
+        ..Start::new()
+    }
+    .run()
+    .await;
+    let (status, locked) = app
+        .call(Method::GET, "/v1/instagram/profiles/%40Demo.Locked", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(locked["type"], "profile", "{locked}");
+    assert_eq!(locked["profile"]["username"], "demo.locked");
+    assert_eq!(locked["profile"]["isPrivate"], true);
+    assert_eq!(locked.get("limited"), None);
+    let link = "/v1/instagram/profiles/https%3A%2F%2Fwww.instagram.com%2Fdemo.public%2F";
+    let (status, public) = app.call(Method::GET, link, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (
+            &public["profile"]["username"],
+            &public["profile"]["isPrivate"],
+            &public["limited"]
+        ),
+        (&json!("demo.public"), &json!(false), &json!(true))
+    );
+    let (status, nobody) = app
+        .call(Method::GET, "/v1/instagram/profiles/demo.nobody", None)
+        .await;
+    assert_eq!(
+        (status, nobody),
+        (
+            StatusCode::OK,
+            json!({
+                "type": "failed",
+                "message": "Instagram showed nothing for @demo.nobody: it may not exist, or the page was too slow.",
+            })
+        )
+    );
+    let (status, refused) = app
+        .call(Method::GET, "/v1/instagram/profiles/not%20a%20name", None)
+        .await;
+    assert_eq!(
+        (status, refused),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "\"not a name\" isn't a profile." })
+        )
+    );
     app.quit().await;
 }
 
