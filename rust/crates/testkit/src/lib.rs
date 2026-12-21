@@ -54,6 +54,8 @@ pub struct FileSpec {
     pub drop_count: usize,
     /// Answer with this status and an empty body.
     pub status: Option<u16>,
+    /// Answer the first `count` requests with the status and an empty body, then serve the file.
+    pub refuse_first: Option<(usize, u16)>,
     /// Answer 302 to this absolute URL or path.
     pub redirect_to: Option<String>,
     /// Send no Content-Length (chunked).
@@ -83,6 +85,7 @@ impl FileSpec {
             drop_after: None,
             drop_count: 1,
             status: None,
+            refuse_first: None,
             redirect_to: None,
             omit_length: false,
             refuse_extra_connections: None,
@@ -126,6 +129,8 @@ struct FileEntry {
     data: Arc<Vec<u8>>,
     served: AtomicUsize,
     active: AtomicUsize,
+    /// Requests answered so far (for `refuse_first`).
+    asked: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -249,6 +254,7 @@ impl TestServer {
             spec,
             served: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
+            asked: AtomicUsize::new(0),
         };
         self.shared
             .files
@@ -476,6 +482,11 @@ async fn handle(
         return res;
     }
     if let Some(status) = spec.status {
+        return plain(status);
+    }
+    if let Some((count, status)) = spec.refuse_first
+        && entry.asked.fetch_add(1, Ordering::SeqCst) < count
+    {
         return plain(status);
     }
 
