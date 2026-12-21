@@ -8,13 +8,13 @@
 //! every 250 ms, when the record is read, and when a track ends.
 //!
 //! Unlike the TS, a track the server refuses (403) does not end the download at once: YouTube
-//! refuses a freshly issued `https` format address for about the first 2 s (up to ~5 s seen),
-//! then serves it, and the track starts within milliseconds of the resolve. The same address is
-//! tried again after 1 s, 2 s, 3 s, 5 s and 8 s (each track has its own waits); resolving again
-//! right away would only get another brand-new address, refused the same way. Only when the same
-//! address was refused through every wait are the addresses resolved once more (as a Resume does)
-//! and the waits start over; after that it fails with the same "Access denied (403)…" text.
-//! Finished tracks and fragments are kept throughout, and a pause during a wait stops at once.
+//! refuses a freshly issued `https` format address for about the first 2 s, then serves it, and
+//! the track starts within milliseconds of the resolve. The same address is tried again after
+//! 1 s, 2 s, 3 s, 5 s and 8 s (each track has its own waits); resolving again right away would
+//! only get another brand-new address, refused the same way. Only when the same address was
+//! refused through every wait are the addresses resolved once more (as a Resume does) and the
+//! waits start over; after that it fails with the same "Access denied (403)…" text. Finished
+//! tracks and fragments are kept throughout, and a pause during a wait stops at once.
 //!
 //! There is no fixed wait before a fresh address's first request: the refusal window is measured
 //! from when yt-dlp issued the address, is server-side and varies, and the first retries already
