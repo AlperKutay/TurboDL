@@ -44,6 +44,7 @@ fn works_across_midnight() {
 
 #[derive(Default)]
 struct FakeTarget {
+    calls: Mutex<Vec<&'static str>>,
     activated: AtomicUsize,
     suspended: AtomicUsize,
     remaining: AtomicBool,
@@ -55,11 +56,13 @@ struct FakeTarget {
 impl SchedulerTarget for FakeTarget {
     fn activate_scheduled(&self) -> usize {
         self.activated.fetch_add(1, Ordering::SeqCst);
+        self.calls.lock().unwrap().push("activate");
         2
     }
 
     async fn suspend_scheduled(&self) {
         self.suspended.fetch_add(1, Ordering::SeqCst);
+        self.calls.lock().unwrap().push("suspend");
     }
 
     fn scheduler_work_remaining(&self) -> bool {
@@ -366,4 +369,35 @@ async fn ticks_by_itself_every_interval() {
     f.set_now(at(2, 0, 5, 13));
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(f.activated(), 1);
+}
+
+/// The computer slept through both times: the later one says what holds now.
+#[tokio::test]
+async fn takes_a_stop_and_a_start_missed_together_in_the_order_they_came() {
+    let f = Fixture::new();
+    {
+        let mut s = f.settings.lock().unwrap();
+        s.start_time = "23:00".into();
+        s.stop_time = Some("07:00".into());
+    }
+    f.set_now(at(6, 0, 0, 12));
+    let s = f.make();
+    f.set_now(at(23, 30, 0, 12));
+    s.tick().await;
+    assert_eq!(*f.target.calls.lock().unwrap(), ["suspend", "activate"]);
+    // the new cycle runs: its end starts the countdown
+    s.on_idle();
+    assert_eq!(f.countdowns(), [Some(SHUTDOWN_IN_3)]);
+}
+
+#[tokio::test]
+async fn takes_a_start_and_a_stop_missed_together_in_the_order_they_came() {
+    let f = Fixture::new();
+    f.set_now(at(1, 0, 0, 12));
+    let s = f.make();
+    f.set_now(at(7, 0, 0, 12));
+    s.tick().await;
+    assert_eq!(*f.target.calls.lock().unwrap(), ["activate", "suspend"]);
+    s.on_idle();
+    assert_eq!(f.countdowns(), []);
 }

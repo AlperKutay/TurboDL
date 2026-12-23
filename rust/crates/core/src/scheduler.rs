@@ -48,18 +48,25 @@ fn local_at(date: NaiveDate, h: u32, m: u32) -> Option<DateTime<Local>> {
     })
 }
 
-/// True when the wall-clock time `hhmm` happened in the interval `(prev, now]`. Today's and
-/// yesterday's date are tried, so a time just before midnight is found after midnight.
+/// True when the wall-clock time `hhmm` happened in the interval `(prev, now]`.
 pub fn crossed(prev: DateTime<Local>, now: DateTime<Local>, hhmm: &str) -> bool {
-    let Some((h, m)) = parse_time(hhmm) else {
-        return false;
-    };
+    last_crossing(prev, now, hhmm).is_some()
+}
+
+/// When the wall-clock time `hhmm` last happened in the interval `(prev, now]`. Today's and yesterday's date are
+/// tried, so a time just before midnight is found after midnight.
+fn last_crossing(
+    prev: DateTime<Local>,
+    now: DateTime<Local>,
+    hhmm: &str,
+) -> Option<DateTime<Local>> {
+    let (h, m) = parse_time(hhmm)?;
     let today = now.date_naive();
     [Some(today), today.checked_sub_days(Days::new(1))]
         .into_iter()
         .flatten()
         .filter_map(|date| local_at(date, h, m))
-        .any(|candidate| candidate > prev && candidate <= now)
+        .find(|candidate| *candidate > prev && *candidate <= now)
 }
 
 /// What the scheduler drives: the download manager, or a fake in tests.
@@ -146,15 +153,28 @@ impl Inner {
         if !s.enabled {
             return;
         }
-        if crossed(prev, now, &s.start_time) && self.opts.target.activate_scheduled() > 0 {
-            self.lock().cycle_active = true;
-        }
-        if s.stop_time
+        let start = last_crossing(prev, now, &s.start_time);
+        let stop = s
+            .stop_time
             .as_deref()
-            .is_some_and(|t| crossed(prev, now, t))
-        {
+            .and_then(|t| last_crossing(prev, now, t));
+        // both passed since the last check (the computer slept): the later one says what holds now
+        let start_last = matches!((start, stop), (Some(start), Some(stop)) if start > stop);
+        if start.is_some() && !start_last {
+            self.start_cycle();
+        }
+        if stop.is_some() {
             self.lock().cycle_active = false;
             self.opts.target.suspend_scheduled().await;
+        }
+        if start_last {
+            self.start_cycle();
+        }
+    }
+
+    fn start_cycle(&self) {
+        if self.opts.target.activate_scheduled() > 0 {
+            self.lock().cycle_active = true;
         }
     }
 
