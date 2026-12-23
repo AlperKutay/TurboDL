@@ -1449,3 +1449,207 @@ async fn lists_every_temp_file_of_a_stream_download() {
     );
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decrypts_an_encrypted_init_section() {
+    let env = Env::new().await;
+    let key: [u8; 16] = random_bytes(16, 77).try_into().unwrap();
+    let mut iv = [0u8; 16];
+    iv[15] = 9;
+    let (init, media) = (random_bytes(700, 1), random_bytes(5000, 2));
+    for (path, data) in [
+        ("/enc/key.bin", key.to_vec()),
+        ("/enc/init.mp4", encrypt(&init, &key, &iv)),
+        ("/enc/s0.m4s", encrypt(&media, &key, &iv)),
+    ] {
+        env.server.set_file(path, FileSpec::new(data));
+    }
+    env.serve_text(
+        "/enc/index.m3u8",
+        "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x9\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\ns0.m4s\n#EXT-X-ENDLIST\n",
+    );
+    let rec = env.record(
+        json!({ "type": "hls", "url": env.server.url("/enc/index.m3u8"), "variant": null }),
+        "mp4",
+    );
+    let rec = run(rec, options(real_resolver(None))).await;
+    assert_eq!(rec.status, DownloadStatus::Completed, "{:?}", rec.error);
+    assert_eq!(
+        env.joined("Clip.mp4").inputs[0].data,
+        [init, media].concat()
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hands_ytdlp_the_cookies_of_a_stream_it_takes_over() {
+    let env = Env::new().await;
+    for (origin, header) in [
+        (
+            json!({ "type": "hls", "url": "https://cdn.example/live.m3u8", "variant": null }),
+            Some("cookie"),
+        ),
+        (
+            json!({ "type": "dash", "url": "https://cdn.example/live.mpd", "video": null, "audio": null }),
+            Some("Cookie"),
+        ),
+        (
+            json!({ "type": "hls", "url": "https://cdn.example/live.m3u8", "variant": null }),
+            None,
+        ),
+    ] {
+        let mut rec = env.record(origin, "mp4");
+        if let Some(header) = header {
+            rec.headers.insert(header.into(), "s=1; t=2".into());
+        }
+        let handed: Arc<Mutex<Option<DownloadRecord>>> = Arc::default();
+        let opts = StreamTaskOptions {
+            fallback: Arc::new({
+                let handed = handed.clone();
+                move |r: DownloadRecord| {
+                    *handed.lock().unwrap() = Some(r.clone());
+                    Arc::new(FakeFallback {
+                        record: Mutex::new(r),
+                    }) as Arc<dyn TaskHandle>
+                }
+            }),
+            ..options(fixed(Resolved::Fallback))
+        };
+        run(rec, opts).await;
+        let handed = handed.lock().unwrap().clone().unwrap();
+        let cookies: Option<Vec<(String, String, String)>> =
+            handed.ytdlp.unwrap().cookies.map(|list| {
+                list.into_iter()
+                    .map(|c| (c.domain, c.name, c.value))
+                    .collect()
+            });
+        let cookie = |name: &str, value: &str| {
+            (
+                "cdn.example".to_string(),
+                name.to_string(),
+                value.to_string(),
+            )
+        };
+        assert_eq!(
+            cookies,
+            header.map(|_| vec![cookie("s", "1"), cookie("t", "2")])
+        );
+    }
+    env.close().await;
+}
+
+/// Pauses in the second track, its first one done; then that one's temp file is gone, or cut short.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fetches_a_finished_track_again_when_its_temp_file_is_gone_or_short() {
+    for cut in [None, Some(1000u64)] {
+        let env = Env::new().await;
+        env.server.set_file(
+            "/a.m4a",
+            FileSpec {
+                throttle_bytes_per_sec: Some(64 * KIB as u64),
+                ..FileSpec::new(env.audio.clone())
+            },
+        );
+        let task = Arc::new(StreamTask::new(
+            env.page_record(),
+            one_connection(options(fixed(env.two_tracks(None)))),
+        ));
+        let paused = pause_when(&task, "the audio", |rec| {
+            let tracks = &rec.stream.as_ref().unwrap().tracks;
+            tracks.first().is_some_and(|t| t.done)
+                && tracks[1].file.as_ref().is_some_and(|f| f.received > 0)
+        })
+        .await;
+        assert_eq!(paused.status, DownloadStatus::Paused);
+        let first = env.dir().join(track_file_name("Clip.mp4", 0));
+        match cut {
+            None => std::fs::remove_file(&first).unwrap(),
+            Some(len) => std::fs::OpenOptions::new()
+                .write(true)
+                .open(&first)
+                .unwrap()
+                .set_len(len)
+                .unwrap(),
+        }
+        env.server
+            .set_file("/a.m4a", FileSpec::new(env.audio.clone()));
+        let rec = run(round_trip(&paused), options(fixed(env.two_tracks(None)))).await;
+        assert_eq!(rec.status, DownloadStatus::Completed, "{:?}", rec.error);
+        assert_eq!(
+            parts(&env.joined("Clip.mp4")),
+            [
+                ("0:v:0", env.video.as_slice()),
+                ("1:a:0", env.audio.as_slice())
+            ]
+        );
+        assert_eq!(env.listing(), ["Clip.mp4"]);
+        env.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fetches_a_finished_fragment_track_again_when_its_temp_file_is_gone() {
+    let env = Env::new().await;
+    env.serve_master("/hls");
+    let video = env.serve_media("/hls/v", 2, 20 * KIB, 1, None);
+    env.serve_media("/hls/a", 6, 16 * KIB, 2, Some(32 * KIB as u64));
+    let task = Arc::new(StreamTask::new(
+        env.hls_record("/hls"),
+        one_connection(options(real_resolver(None))),
+    ));
+    let paused = pause_when(&task, "an audio fragment", |rec| frag_done(rec, 1) >= 1).await;
+    assert_eq!(paused.status, DownloadStatus::Paused);
+    std::fs::remove_file(env.dir().join(track_file_name("Clip.mp4", 0))).unwrap();
+    let audio = env.serve_media("/hls/a", 6, 16 * KIB, 2, None);
+    let rec = run(round_trip(&paused), options(real_resolver(None))).await;
+    assert_eq!(rec.status, DownloadStatus::Completed, "{:?}", rec.error);
+    assert_eq!(
+        parts(&env.joined("Clip.mp4")),
+        [
+            ("0:v:0", video.concat().as_slice()),
+            ("1:a:0", audio.concat().as_slice())
+        ]
+    );
+    env.close().await;
+}
+
+/// A virus scanner or a player may hold a track's temp file when the video is ready.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_track_file_that_cannot_be_deleted_does_not_fail_the_finished_video() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let env = Env::new().await;
+    env.server.set_file(
+        "/a.m4a",
+        FileSpec {
+            throttle_bytes_per_sec: Some(64 * KIB as u64),
+            ..FileSpec::new(env.audio.clone())
+        },
+    );
+    let task = Arc::new(StreamTask::new(
+        env.page_record(),
+        one_connection(options(fixed(env.two_tracks(None)))),
+    ));
+    let running = tokio::spawn(task.clone().start());
+    wait_for("the video track", || {
+        let rec = task.record();
+        let tracks = &rec.stream.as_ref().unwrap().tracks;
+        tracks.first().is_some_and(|t| t.done)
+    })
+    .await;
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(env.dir().join(track_file_name("Clip.mp4", 0)))
+        .unwrap();
+    running.await.unwrap();
+    let rec = task.record();
+    assert_eq!(rec.status, DownloadStatus::Completed, "{:?}", rec.error);
+    assert_eq!(rec.filename, "Clip.mp4");
+    env.joined("Clip.mp4");
+    // the other track's file is gone all the same
+    assert_eq!(env.listing(), ["Clip.mp4", "Clip.mp4.turbodl-t0"]);
+    drop(held);
+    env.close().await;
+}
