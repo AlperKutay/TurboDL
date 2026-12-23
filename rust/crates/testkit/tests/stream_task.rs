@@ -1590,9 +1590,7 @@ async fn fetches_a_finished_track_again_when_its_temp_file_is_gone_or_short() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fetches_a_finished_fragment_track_again_when_its_temp_file_is_gone() {
     let env = Env::new().await;
-    env.serve_master("/hls");
-    let video = env.serve_media("/hls/v", 2, 20 * KIB, 1, None);
-    env.serve_media("/hls/a", 6, 16 * KIB, 2, Some(32 * KIB as u64));
+    let (video, audio) = slow_audio_hls(&env).await;
     let task = Arc::new(StreamTask::new(
         env.hls_record("/hls"),
         one_connection(options(real_resolver(None))),
@@ -1600,7 +1598,6 @@ async fn fetches_a_finished_fragment_track_again_when_its_temp_file_is_gone() {
     let paused = pause_when(&task, "an audio fragment", |rec| frag_done(rec, 1) >= 1).await;
     assert_eq!(paused.status, DownloadStatus::Paused);
     std::fs::remove_file(env.dir().join(track_file_name("Clip.mp4", 0))).unwrap();
-    let audio = env.serve_media("/hls/a", 6, 16 * KIB, 2, None);
     let rec = run(round_trip(&paused), options(real_resolver(None))).await;
     assert_eq!(rec.status, DownloadStatus::Completed, "{:?}", rec.error);
     assert_eq!(

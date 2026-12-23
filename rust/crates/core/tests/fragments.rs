@@ -82,13 +82,14 @@ impl Env {
         );
     }
 
-    /// `count` random parts at `/p<i>.ts`; the first one slow when `slow_first`.
+    /// `count` random parts at `/p<i>.ts`. With `slow_first` the first takes half a second and the others a fifth:
+    /// long enough to overlap on a busy machine too.
     fn serve_parts(&self, count: usize, size: usize, slow_first: bool) -> Vec<Vec<u8>> {
         let parts: Vec<Vec<u8>> = (0..count)
             .map(|i| random_bytes(size, 100 + i as u64))
             .collect();
         for (i, data) in parts.iter().enumerate() {
-            let throttle = (slow_first && i == 0).then_some(200 * KIB);
+            let throttle = slow_first.then_some(if i == 0 { 200 * KIB } else { 400 * KIB });
             self.serve(&format!("/p{i}.ts"), data, throttle);
         }
         parts
