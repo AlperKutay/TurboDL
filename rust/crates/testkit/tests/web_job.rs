@@ -385,6 +385,10 @@ async fn makes_a_media_name_safe_and_keeps_it_inside_dir() {
         ("..\\evil/x:y.mkv", ".._evil_x_y.mp4"),
         ("..", "download.mp4"),
         ("CON", "_CON.mp4"),
+        ("Episode 1.5 Final", "Episode 1.5 Final.mp4"),
+        ("Show S01.E02", "Show S01.E02.mp4"),
+        ("Clip.MP4", "Clip.MP4"),
+        ("song.mp3", "song.mp4"),
     ];
     for (name, expected) in names {
         let job = new_job(
