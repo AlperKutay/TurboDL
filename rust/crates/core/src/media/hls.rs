@@ -257,6 +257,11 @@ fn parse_media(lines: &[&str], url: &str) -> Result<HlsMedia, String> {
             let map_url = resolve_url(uri, url)?;
             let byte_range = non_empty(&a, "BYTERANGE");
             let mut fragment = Fragment::new(map_url.clone(), 0);
+            if key.is_some() {
+                // a key without an IV takes the sequence number of the segment that follows
+                fragment.key = key.clone();
+                fragment.sequence = sequence;
+            }
             if let Some(range) = byte_range.and_then(parse_byte_range) {
                 fragment.range = Some(byte_range_of(range.offset.unwrap_or(0), range.length));
             }

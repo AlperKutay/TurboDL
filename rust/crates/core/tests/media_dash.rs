@@ -246,3 +246,87 @@ fn a_dtd_with_an_external_entity_is_refused() {
     let m = parse_mpd(xml, "https://x.example/a.mpd").unwrap();
     assert!(m.representations.is_empty());
 }
+
+fn names_of(source: &Option<DashSource>) -> Vec<&str> {
+    fragments_of(source)
+        .fragments
+        .iter()
+        .map(|f| f.url.rsplit('/').next().unwrap())
+        .collect()
+}
+
+#[test]
+fn inherits_a_segment_template_from_the_period() {
+    let xml = r#"<MPD type="static" mediaPresentationDuration="PT4S"><Period>
+      <SegmentTemplate duration="2" media="$RepresentationID$_$Number$.m4s" initialization="$RepresentationID$.mp4"/>
+      <AdaptationSet mimeType="video/mp4"><SegmentTemplate startNumber="5"/><Representation id="v" bandwidth="1"/></AdaptationSet></Period></MPD>"#;
+    let m = parse_mpd(xml, "https://cdn.example/a/x.mpd").unwrap();
+    let source = &m.representations[0].source;
+    assert_eq!(names_of(source), ["v_5.m4s", "v_6.m4s"]);
+    assert_eq!(
+        fragments_of(source).init.as_ref().unwrap().url,
+        "https://cdn.example/a/v.mp4"
+    );
+}
+
+#[test]
+fn inherits_a_segment_list_from_the_period() {
+    let xml = r#"<MPD type="static" mediaPresentationDuration="PT4S"><Period>
+      <SegmentList><Initialization sourceURL="i.mp4"/><SegmentURL media="1.m4s"/><SegmentURL media="2.m4s"/></SegmentList>
+      <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1"/></AdaptationSet></Period></MPD>"#;
+    let m = parse_mpd(xml, "https://cdn.example/a/x.mpd").unwrap();
+    assert_eq!(names_of(&m.representations[0].source), ["1.m4s", "2.m4s"]);
+}
+
+#[test]
+fn a_representations_own_segment_base_wins_over_the_periods_template() {
+    let xml = r#"<MPD type="static" mediaPresentationDuration="PT4S"><Period>
+      <SegmentTemplate duration="2" media="$Number$.m4s"/>
+      <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1"><BaseURL>v.mp4</BaseURL><SegmentBase indexRange="0-9"/></Representation></AdaptationSet></Period></MPD>"#;
+    let m = parse_mpd(xml, "https://cdn.example/a/x.mpd").unwrap();
+    assert_eq!(
+        m.representations[0].source,
+        Some(DashSource::File {
+            url: "https://cdn.example/a/v.mp4".into()
+        })
+    );
+}
+
+/// Neither segments nor a file's address: the manifest itself (or its folder) is no media.
+#[test]
+fn gives_no_source_when_nothing_describes_the_media() {
+    for base in ["", "<BaseURL>./</BaseURL>"] {
+        let xml = format!(
+            r#"<MPD type="static" mediaPresentationDuration="PT4S">{base}<Period><AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1"/></AdaptationSet></Period></MPD>"#
+        );
+        let m = parse_mpd(&xml, "https://cdn.example/a/x.mpd").unwrap();
+        assert_eq!(m.representations[0].source, None, "{base}");
+    }
+}
+
+fn timeline(duration: &str, attributes: &str, steps: &str) -> usize {
+    let xml = format!(
+        r#"<MPD type="static" mediaPresentationDuration="{duration}"><Period><AdaptationSet mimeType="video/mp4">
+      <SegmentTemplate timescale="1" media="$Time$.m4s" {attributes}><SegmentTimeline>{steps}</SegmentTimeline></SegmentTemplate>
+      <Representation id="v" bandwidth="1"/></AdaptationSet></Period></MPD>"#
+    );
+    let m = parse_mpd(&xml, "https://cdn.example/a/x.mpd").unwrap();
+    fragments_of(&m.representations[0].source).fragments.len()
+}
+
+#[test]
+fn an_open_repeat_ends_where_the_next_step_starts() {
+    // 0-100 by 2 (50), then 100-200 by 4 (25)
+    let steps = r#"<S t="0" d="2" r="-1"/><S t="100" d="4" r="-1"/>"#;
+    assert_eq!(timeline("PT200S", "", steps), 75);
+}
+
+#[test]
+fn an_open_repeat_ends_with_the_period_in_the_medias_own_time() {
+    // the period starts at 100 in the media: 100-200 by 2
+    let steps = r#"<S t="100" d="2" r="-1"/>"#;
+    assert_eq!(
+        timeline("PT100S", r#"presentationTimeOffset="100""#, steps),
+        50
+    );
+}

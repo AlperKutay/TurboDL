@@ -320,3 +320,20 @@ fn huge_byte_ranges_do_not_overflow() {
     );
     assert!(m.plan.fragments[0].range.is_some());
 }
+
+#[test]
+fn an_init_map_after_a_key_is_encrypted_with_it() {
+    let m = media(
+        "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-MAP:URI=\"clear.mp4\"\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\",IV=0x01\n#EXT-X-MAP:URI=\"i.mp4\"\n#EXTINF:4,\na.m4s\n#EXT-X-KEY:METHOD=AES-128,URI=\"k2\"\n#EXT-X-MAP:URI=\"i2.mp4\"\n#EXTINF:4,\nb.m4s\n#EXT-X-ENDLIST\n",
+        BASE,
+    );
+    assert_eq!(m.plan.init.as_ref().unwrap().key, None);
+    let [i, a, i2, b] = &m.plan.fragments[..] else {
+        panic!("four fragments: {:?}", m.plan.fragments)
+    };
+    assert!(i.key.is_some());
+    assert_eq!(i.key, a.key);
+    // without an IV of its own the key's is the media sequence number
+    assert!(i2.key.is_some());
+    assert_eq!((&i2.key, i2.sequence), (&b.key, 8));
+}
