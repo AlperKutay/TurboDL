@@ -1204,6 +1204,35 @@ fn a_quit_request_closes_a_window_hidden_in_the_tray() {
     );
 }
 
+/// macOS ends the app from its menu (Cmd+Q), the Dock or a log-out without the window ever closing: the process
+/// is gone right after eframe's `on_exit`, so the core shuts down there.
+#[test]
+fn an_exit_that_did_not_come_through_the_window_shuts_the_core_down() {
+    let mut s = Shell::start_with(false, true);
+    s.frame(vec![]);
+    let port = s.core.snapshot().bridge.port;
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+    s.add_later("/files/a.zip");
+    eframe::App::on_exit(&mut s.window, None);
+    // state.json written and the bridge closed, before `on_exit` returned
+    let state = std::fs::read_to_string(s.root.path().join("user/state.json")).unwrap();
+    assert!(state.contains("a.zip"), "{state}");
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+}
+
+/// The tray's Quit closes the window first; `main` shuts the core down once it is gone, so the window does not
+/// stand there frozen meanwhile.
+#[test]
+fn a_quit_through_the_window_leaves_the_shutdown_to_main() {
+    let mut s = Shell::start_with(false, true);
+    s.frame(vec![]);
+    let port = s.core.snapshot().bridge.port;
+    s.window.remote().send(WindowCommand::Quit);
+    s.frame(vec![]);
+    eframe::App::on_exit(&mut s.window, None);
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+}
+
 // ---- the Telegram section ----
 
 const TELEGRAM_ON: &str = "Enable the Telegram bot";

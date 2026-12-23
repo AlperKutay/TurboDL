@@ -1635,6 +1635,11 @@ impl AppCore {
         state.and(settings)
     }
 
+    /// [`Self::shutdown`] to its end, for a caller on a thread of its own (the window's), never on the runtime's.
+    pub fn shutdown_blocking(&self) -> io::Result<()> {
+        self.handle.block_on(self.shutdown())
+    }
+
     /// TS `startBridge` / `restartBridge`: closes the running bridge, binds `port`, writes
     /// `api.json` (the port, or none and why) and tells the UI how it went.
     async fn bind_bridge(&self, slot: &mut Option<BridgeServer>, port: u16) {

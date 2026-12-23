@@ -666,6 +666,18 @@ impl MainWindow {
 }
 
 impl eframe::App for MainWindow {
+    /// macOS ends the app from its menu (Cmd+Q), the Dock or a log-out without closing the window, and the process
+    /// goes right after this: `main` never gets to its shutdown, so it happens here. A quit through the window
+    /// leaves it to `main`, once the window is gone.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.quitting {
+            return;
+        }
+        if let Err(err) = self.core.shutdown_blocking() {
+            eprintln!("State file problem: {err}");
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if std::mem::take(&mut self.hide_on_start) && self.tray.is_some() {
             // eframe 0.38 creates the window hidden and shows it once its first frame is painted
