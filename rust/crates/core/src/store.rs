@@ -10,11 +10,17 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::task::JoinHandle;
 
+/// Looks at a file that can't be read (another program may hold it for a moment), and the wait between them.
+const READ_TRIES: u32 = 6;
+const READ_WAIT: Duration = Duration::from_millis(100);
+
 struct State<T> {
     pending: Option<T>,
     timer: Option<JoinHandle<()>>,
     /// Bumped whenever a timer is armed, so a stale timer never clears a newer one.
     generation: u64,
+    /// The file is there but couldn't be read or copied: a write keeps a copy of it first.
+    unsaved_original: bool,
 }
 
 struct Inner<T> {
@@ -37,7 +43,15 @@ impl<T: Serialize + DeserializeOwned + Send + 'static> Inner<T> {
         let Some(data) = state.pending.take() else {
             return Ok(());
         };
-        match self.write(&data) {
+        let kept = if state.unsaved_original {
+            keep_copy(&self.file)
+        } else {
+            Ok(())
+        };
+        if kept.is_ok() {
+            state.unsaved_original = false;
+        }
+        match kept.and_then(|()| self.write(&data)) {
             Ok(()) => Ok(()),
             Err(e) => {
                 state.pending = Some(data);
@@ -56,6 +70,41 @@ impl<T: Serialize + DeserializeOwned + Send + 'static> Inner<T> {
         let json = serde_json::to_string_pretty(data).map_err(io::Error::other)?;
         write_private(&tmp, json.as_bytes())?;
         fs::rename(&tmp, &self.file)
+    }
+}
+
+/// Reads the file, waiting a little for one another program holds.
+fn read_patiently(file: &Path) -> io::Result<String> {
+    let mut tries = 1;
+    loop {
+        match fs::read_to_string(file) {
+            Err(e)
+                if tries < READ_TRIES
+                    && !matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                    ) =>
+            {
+                tries += 1;
+                std::thread::sleep(READ_WAIT);
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Copies `file` to `<file>.bak`; one that can't be copied (no right to read it) is moved there. A file that is gone
+/// needs no copy.
+fn keep_copy(file: &Path) -> io::Result<()> {
+    let mut bak = file.to_path_buf().into_os_string();
+    bak.push(".bak");
+    let bak = PathBuf::from(bak);
+    match fs::copy(file, &bak)
+        .map(|_| ())
+        .or_else(|_| fs::rename(file, &bak))
+    {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -82,6 +131,7 @@ impl<T: Serialize + DeserializeOwned + Send + 'static> JsonStore<T> {
                     pending: None,
                     timer: None,
                     generation: 0,
+                    unsaved_original: false,
                 }),
             }),
         }
@@ -92,22 +142,23 @@ impl<T: Serialize + DeserializeOwned + Send + 'static> JsonStore<T> {
         &self.inner.file
     }
 
-    /// The stored value; the fallback when the file is missing. A corrupt file is copied to `<file>.bak` first.
+    /// The stored value; the fallback when the file is missing. A corrupt or unreadable file is copied to
+    /// `<file>.bak` first, or else before the next write.
     pub fn load(&self, fallback: impl FnOnce() -> T) -> T {
         let file = &self.inner.file;
-        let Ok(text) = fs::read_to_string(file) else {
-            return fallback();
+        let problem = match read_patiently(file) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(value) => return value,
+                Err(e) => io::Error::from(e),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return fallback(),
+            Err(e) => e,
         };
-        match serde_json::from_str(&text) {
-            Ok(value) => value,
-            Err(_) => {
-                let mut bak = file.clone().into_os_string();
-                bak.push(".bak");
-                // the backup is best effort
-                let _ = fs::copy(file, PathBuf::from(bak));
-                fallback()
-            }
+        eprintln!("{} couldn't be read: {problem}", file.display());
+        if keep_copy(file).is_err() {
+            self.inner.lock().unsaved_original = true;
         }
+        fallback()
     }
 
     /// Remembers `data` and writes it after the debounce; the last value wins. Must run inside a tokio runtime.

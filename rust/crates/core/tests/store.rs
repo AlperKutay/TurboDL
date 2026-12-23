@@ -112,3 +112,62 @@ async fn its_file_is_readable_by_the_user_only() {
     let mode = fs::metadata(&file).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
 }
+
+#[tokio::test]
+async fn backs_up_a_file_that_is_not_text_and_falls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("s.json");
+    fs::write(&file, b"{\"n\": 5, \"x\": \"\xff\xfe\"}").unwrap();
+    let store = JsonStore::<Doc>::new(file.clone(), Duration::from_millis(300));
+    assert_eq!(store.load(|| Doc { n: 0 }), Doc { n: 0 });
+    assert_eq!(
+        fs::read(dir.path().join("s.json.bak")).unwrap(),
+        b"{\"n\": 5, \"x\": \"\xff\xfe\"}"
+    );
+}
+
+/// Another program (a virus scanner, a backup) holding the file for a moment.
+#[cfg(windows)]
+#[tokio::test]
+async fn waits_for_a_file_another_program_holds_for_a_moment() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("s.json");
+    fs::write(&file, "{\"n\": 5}").unwrap();
+    let held = hold(&file);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        drop(held);
+    });
+    let store = JsonStore::<Doc>::new(file.clone(), Duration::from_millis(300));
+    assert_eq!(store.load(|| Doc { n: 0 }), Doc { n: 5 });
+    release.join().unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn does_not_save_over_a_file_it_could_not_read_before_keeping_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("s.json");
+    let bak = dir.path().join("s.json.bak");
+    fs::write(&file, "{\"n\": 5}").unwrap();
+    let held = hold(&file);
+    let store = JsonStore::<Doc>::new(file.clone(), Duration::from_secs(60));
+    assert_eq!(store.load(|| Doc { n: 0 }), Doc { n: 0 });
+    drop(held);
+    assert!(!bak.exists());
+    store.save(Doc { n: 1 });
+    store.flush().unwrap();
+    assert_eq!(read(&bak), Doc { n: 5 });
+    assert_eq!(read(&file), Doc { n: 1 });
+}
+
+/// Opens `file` so that nobody else can.
+#[cfg(windows)]
+fn hold(file: &std::path::Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(file)
+        .unwrap()
+}
