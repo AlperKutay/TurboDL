@@ -532,7 +532,7 @@ impl BackupRun {
             };
             // read from its page signed out, a post only signed-in visitors see is as far as a run gets with it
             let settled = |post: &SavedPost| {
-                book.is_done(post, &kinds)
+                book.saved_before(post, &kinds)
                     || (post.unread == Some(true) && book.sign_in_posts.contains(&post.id))
             };
             if early_stop && page.posts.iter().all(settled) {
@@ -815,6 +815,13 @@ impl<'a> Book<'a> {
     /// A post with nothing to save (a highlight whose page showed nothing) is done only by its id.
     fn is_done(&self, post: &SavedPost, kinds: &[InstagramMediaKind]) -> bool {
         post_done(post, kinds, &self.done, &self.saved)
+    }
+
+    /// Done by what earlier runs recorded: its marks, or items of these kinds all saved. A post with none of these
+    /// kinds and no mark needs nothing saved, but no run went past it yet: new posts may be waiting below it.
+    fn saved_before(&self, post: &SavedPost, kinds: &[InstagramMediaKind]) -> bool {
+        let marked = kinds.iter().all(|k| self.done.get(*k).contains(&post.id));
+        (marked || !wanted_items(post, kinds).is_empty()) && self.is_done(post, kinds)
     }
 
     /// The post is done for this run's kinds: neither failed nor waiting for a sign-in any more; true when that is

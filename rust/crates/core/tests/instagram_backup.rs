@@ -2005,6 +2005,45 @@ async fn stops_early_for_a_kind_only_after_a_complete_pass_with_it() {
     assert!(again.fetched().is_empty());
 }
 
+/// A page of new posts without the kind asked for is not a page saved before: what is new goes on below it.
+#[tokio::test]
+async fn goes_on_past_a_page_of_new_posts_of_the_other_kind() {
+    let root = temp();
+    let old = || vec![post("O", vec![video("Ov")])];
+    let run = |pages: Vec<Vec<SavedPost>>, count| {
+        setup(
+            root.path(),
+            Setup {
+                pages,
+                count: Some(count),
+                kinds: Some(vec![VIDEO]),
+                ..Setup::default()
+            },
+        )
+    };
+    run(vec![old()], 1).run.start().await;
+    let newer = || {
+        vec![
+            vec![post("W", vec![video("Wv")])],
+            vec![
+                post("P1", vec![photo("P1i")]),
+                post("P2", vec![photo("P2i")]),
+            ],
+            vec![post("V", vec![video("Vv")])],
+            old(),
+        ]
+    };
+    let second = run(newer(), 5);
+    second.run.start().await;
+    assert_counts(&second.run.view(), BackupState::Finished, 5, 0);
+    assert_eq!(second.fetched(), [url("Wv.mp4"), url("Vv.mp4")]);
+    // the photos are known by their marks now: the next run stops at the first page
+    let third = run(newer(), 5);
+    third.run.start().await;
+    assert_eq!(third.asked(), [None]);
+    assert!(third.fetched().is_empty());
+}
+
 #[tokio::test]
 async fn still_retries_a_failed_posts_missing_kind_after_a_run_of_fewer_kinds_cleared_its_failure()
 {
