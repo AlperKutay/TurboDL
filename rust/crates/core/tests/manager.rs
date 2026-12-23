@@ -314,6 +314,20 @@ async fn keeps_names_unique_among_unfinished_downloads_in_the_same_folder() {
     );
 }
 
+/// Windows and macOS keep `Report.zip` and `report.zip` in one file: the two would share their temp file.
+#[tokio::test]
+async fn names_that_differ_only_in_case_are_the_same_where_the_file_system_says_so() {
+    let s = setup(1);
+    s.manager.add(input_in("Report.zip", "/Down"), Mode::Now);
+    let b = s.manager.add(input_in("report.zip", "/down"), Mode::Now);
+    let expected = if cfg!(any(windows, target_os = "macos")) {
+        "report (1).zip"
+    } else {
+        "report.zip"
+    };
+    assert_eq!(b.filename, expected);
+}
+
 #[tokio::test]
 async fn later_downloads_stay_scheduled() {
     let s = setup(2);

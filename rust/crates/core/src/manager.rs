@@ -155,6 +155,12 @@ fn random_id() -> String {
 /// text itself stays out of the UI.
 const PANIC_ERROR: &str = "Unknown error.";
 
+/// Whether two names (or folders) are the same one on this system's usual file system: Windows and macOS don't tell
+/// upper and lower case apart.
+fn same_path(a: &str, b: &str) -> bool {
+    a == b || (cfg!(any(windows, target_os = "macos")) && a.to_lowercase() == b.to_lowercase())
+}
+
 /// Copies `file` to `<file>.bak`.
 fn backup(file: &Path) -> io::Result<()> {
     let mut bak = file.as_os_str().to_owned();
@@ -543,12 +549,12 @@ impl DownloadManager {
             let live: Vec<DownloadRecord> = st
                 .records
                 .iter()
-                .filter(|r| r.dir == input.dir)
+                .filter(|r| same_path(&r.dir, &input.dir))
                 .map(|r| st.current(r))
                 .collect();
             unique_name(&input.filename, |name| {
                 live.iter()
-                    .any(|r| r.filename == name && r.status != DownloadStatus::Completed)
+                    .any(|r| same_path(&r.filename, name) && r.status != DownloadStatus::Completed)
             })
         };
         let id = match &self.inner.opts.new_id {
