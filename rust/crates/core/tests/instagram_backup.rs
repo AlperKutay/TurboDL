@@ -169,6 +169,8 @@ struct FakePages {
     push_back: Option<(usize, SavedErrorKind)>,
     /// The page (by number) that fails with an error that is no push-back.
     broken: Option<usize>,
+    /// The page the last one names as its next.
+    loops_to: Option<usize>,
     /// The page (by number) whose read panics.
     panics: Option<usize>,
     asked: Arc<Mutex<Vec<Option<String>>>>,
@@ -204,7 +206,12 @@ impl PageSource for FakePages {
         }
         Ok(SavedPage {
             posts: self.pages[k].clone(),
-            next: (k + 1 < self.pages.len()).then(|| (k + 1).to_string()),
+            next: if k + 1 < self.pages.len() {
+                Some((k + 1).to_string())
+            } else {
+                assert!(self.asked.lock().unwrap().len() < 20, "it reads on forever");
+                self.loops_to.map(|page| page.to_string())
+            },
         })
     }
 }
@@ -361,6 +368,7 @@ struct Setup {
     pages: Vec<Vec<SavedPost>>,
     push_back: Option<(usize, SavedErrorKind)>,
     broken: Option<usize>,
+    loops_to: Option<usize>,
     failing: Vec<String>,
     /// What an earlier run left.
     ledger: Option<BackupLedger>,
@@ -389,6 +397,7 @@ impl Default for Setup {
             pages: pages(),
             push_back: None,
             broken: None,
+            loops_to: None,
             failing: vec![],
             ledger: None,
             hang: None,
@@ -512,6 +521,7 @@ fn setup(root: &Path, o: Setup) -> Rig {
             pages: o.pages,
             push_back: o.push_back,
             broken: o.broken,
+            loops_to: o.loops_to,
             panics: o.panics,
             asked: asked.clone(),
             asked_at: asked_at.clone(),
@@ -765,6 +775,68 @@ async fn fails_with_the_error_of_a_page_that_is_no_push_back_keeping_what_it_sav
     let l = s.ledger();
     assert_eq!(l.saved, strings(&["11", "12", "2"]));
     assert!(l.unfinished);
+}
+
+const STALLED: &str = "Instagram kept answering the same posts; TurboDL stopped the backup.";
+
+#[tokio::test]
+async fn fails_when_the_listing_names_a_page_it_already_gave() {
+    for back_to in [0, 1, 2] {
+        let root = temp();
+        let s = setup(
+            root.path(),
+            Setup {
+                loops_to: Some(back_to),
+                pages: vec![
+                    vec![post("1", vec![photo("11")])],
+                    vec![post("2", vec![photo("22")])],
+                    vec![post("3", vec![photo("33")])],
+                ],
+                ..Setup::default()
+            },
+        );
+        s.run.start().await;
+        let view = s.run.view();
+        assert_eq!(view.state, BackupState::Failed, "{back_to}");
+        assert_eq!(view.error.as_deref(), Some(STALLED));
+        // what it saved stays, and the end wasn't reached
+        let l = s.ledger();
+        assert_eq!(l.saved, strings(&["11", "22", "33"]));
+        assert!(l.unfinished);
+        assert_eq!(l.reached_end, end(false));
+    }
+}
+
+/// New addresses, the same posts: only highlights may hold a post twice.
+#[tokio::test]
+async fn fails_when_a_further_page_brings_only_posts_it_already_listed() {
+    let same = || vec![post("1", vec![photo("11")]), post("2", vec![photo("22")])];
+    let pages = || vec![same(), same(), same(), same()];
+    let root = temp();
+    let s = setup(
+        root.path(),
+        Setup {
+            pages: pages(),
+            ..Setup::default()
+        },
+    );
+    s.run.start().await;
+    assert_eq!(s.run.view().state, BackupState::Failed);
+    assert_eq!(s.run.view().error.as_deref(), Some(STALLED));
+    assert_eq!(s.asked().len(), 2);
+
+    let root = temp();
+    let highlights = setup(
+        root.path(),
+        Setup {
+            pages: pages(),
+            kind: BackupKind::Highlights,
+            ..Setup::default()
+        },
+    );
+    highlights.run.start().await;
+    assert_eq!(highlights.run.view().state, BackupState::Finished);
+    assert_eq!(highlights.asked().len(), 4);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2416,6 +2488,7 @@ impl Slot {
             pages: pages(),
             push_back: None,
             broken: None,
+            loops_to: None,
             panics: None,
             asked: Arc::default(),
             asked_at: Arc::default(),
@@ -2801,6 +2874,7 @@ async fn hands_views_over_in_order_when_the_screens_stop_the_backup_from_a_view(
         pages: pages(),
         push_back: None,
         broken: None,
+        loops_to: None,
         panics: None,
         asked: Arc::default(),
         asked_at: Arc::default(),
