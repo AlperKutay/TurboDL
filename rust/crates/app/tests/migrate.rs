@@ -227,10 +227,27 @@ async fn a_first_start_adopts_the_electron_folder_in_place() {
     drop(core);
 
     let after = tree(&p.data());
-    // state.json written back by the Rust app holds the same rows
+    // state.json written back by the Rust app holds the same rows, but for the cookies of what is completed
+    let mut expected = rows;
+    let mut forgotten = 0;
+    for row in expected.iter_mut().filter(|r| r["status"] == "completed") {
+        for (part, name) in [
+            ("/headers", "Cookie"),
+            ("/ytdlp", "cookies"),
+            ("/stream/origin", "cookies"),
+        ] {
+            if let Some(Value::Object(part)) = row.pointer_mut(part) {
+                forgotten += usize::from(part.remove(name).is_some());
+            }
+        }
+    }
+    assert!(
+        forgotten > 0,
+        "the profile has a completed row with cookies"
+    );
     assert_eq!(
         read_json(&p.data().join("state.json"))["downloads"],
-        Value::Array(rows)
+        Value::Array(expected)
     );
     // the sealed files aside, byte for byte
     assert!(!after.contains_key("instagram-session.bin"));

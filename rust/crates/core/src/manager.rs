@@ -24,7 +24,8 @@ use crate::engine::task::TaskHandle;
 use crate::filename::unique_name;
 use crate::media::stream_task::stream_temp_files;
 use crate::model::{
-    DownloadKind, DownloadRecord, DownloadStatus, NewDownload, StateFile, YtdlpOptions,
+    DownloadKind, DownloadRecord, DownloadStatus, NewDownload, StateFile, StreamOrigin,
+    YtdlpOptions,
 };
 use crate::settings::Settings;
 use crate::store::JsonStore;
@@ -154,6 +155,12 @@ fn random_id() -> String {
 /// text itself stays out of the UI.
 const PANIC_ERROR: &str = "Unknown error.";
 
+/// Whether two names (or folders) are the same one on this system's usual file system: Windows and macOS don't tell
+/// upper and lower case apart.
+fn same_path(a: &str, b: &str) -> bool {
+    a == b || (cfg!(any(windows, target_os = "macos")) && a.to_lowercase() == b.to_lowercase())
+}
+
 /// Copies `file` to `<file>.bak`.
 fn backup(file: &Path) -> io::Result<()> {
     let mut bak = file.as_os_str().to_owned();
@@ -205,6 +212,25 @@ fn public_ytdlp(ytdlp: &YtdlpOptions) -> YtdlpOptions {
     }
 }
 
+/// Drops the browser's cookies and credentials of a completed download: only fetching it needed them, and `state.json`
+/// is plain text. True when there were any.
+fn forget_cookies(record: &mut DownloadRecord) -> bool {
+    let before = record.headers.len();
+    record.headers.retain(|name, _| {
+        !["cookie", "authorization"].contains(&name.to_ascii_lowercase().as_str())
+    });
+    let mut had = record.headers.len() != before;
+    if let Some(ytdlp) = &mut record.ytdlp {
+        had |= ytdlp.cookies.take().is_some();
+    }
+    if let Some(StreamOrigin::Ytdlp { cookies, .. }) =
+        record.stream.as_mut().map(|stream| &mut stream.origin)
+    {
+        had |= cookies.take().is_some();
+    }
+    had
+}
+
 /// Resolves once a run ended and `on_task_done` handled it.
 type Done = Shared<BoxFuture<'static, ()>>;
 
@@ -237,6 +263,14 @@ impl State {
             Some(run) => run.task.record(),
             None => record.clone(),
         }
+    }
+
+    fn is_busy(&self) -> bool {
+        !self.running.is_empty()
+            || self
+                .records
+                .iter()
+                .any(|r| r.status == DownloadStatus::Queued)
     }
 
     fn state_file(&self) -> StateFile {
@@ -337,6 +371,9 @@ impl Inner {
             // paused by shutdown: start again with the app
             record.status = DownloadStatus::Queued;
         }
+        if record.status == DownloadStatus::Completed {
+            forget_cookies(&mut record);
+        }
         let known = match st.index(id) {
             Some(i) => {
                 st.records[i] = record.clone();
@@ -350,12 +387,7 @@ impl Inner {
             self.emit(ManagerEvent::Completed(Box::new(record)));
         }
         self.pump(&mut st);
-        let busy = !st.running.is_empty()
-            || st
-                .records
-                .iter()
-                .any(|r| r.status == DownloadStatus::Queued);
-        if !busy && !st.stopping {
+        if !st.is_busy() && !st.stopping {
             self.emit(ManagerEvent::Idle);
         }
     }
@@ -461,9 +493,13 @@ impl DownloadManager {
     /// save replaces the file).
     pub fn init(&self) -> io::Result<()> {
         let (mut records, loaded) = load_records(self.inner.opts.store.path());
+        let mut forgot = false;
         for record in &mut records {
-            if record.status == DownloadStatus::Downloading {
-                record.status = DownloadStatus::Queued;
+            match record.status {
+                DownloadStatus::Downloading => record.status = DownloadStatus::Queued,
+                // completed under a version that kept them
+                DownloadStatus::Completed => forgot |= forget_cookies(record),
+                _ => {}
             }
         }
         let tick = self.inner.opts.tick;
@@ -483,6 +519,9 @@ impl DownloadManager {
         st.records = records;
         if let Some(old) = st.timer.replace(timer) {
             old.abort();
+        }
+        if forgot {
+            self.inner.persist(&st);
         }
         self.inner.pump(&mut st);
         loaded
@@ -510,12 +549,12 @@ impl DownloadManager {
             let live: Vec<DownloadRecord> = st
                 .records
                 .iter()
-                .filter(|r| r.dir == input.dir)
+                .filter(|r| same_path(&r.dir, &input.dir))
                 .map(|r| st.current(r))
                 .collect();
             unique_name(&input.filename, |name| {
                 live.iter()
-                    .any(|r| r.filename == name && r.status != DownloadStatus::Completed)
+                    .any(|r| same_path(&r.filename, name) && r.status != DownloadStatus::Completed)
             })
         };
         let id = match &self.inner.opts.new_id {
@@ -722,6 +761,11 @@ impl DownloadManager {
                     DownloadStatus::Queued | DownloadStatus::Downloading
                 )
         })
+    }
+
+    /// Any download runs or waits in the queue.
+    pub fn is_busy(&self) -> bool {
+        self.inner.lock().is_busy()
     }
 
     /// Ends a scheduler cycle: downloads that are not waiting for the next one stop being the

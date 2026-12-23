@@ -48,18 +48,25 @@ fn local_at(date: NaiveDate, h: u32, m: u32) -> Option<DateTime<Local>> {
     })
 }
 
-/// True when the wall-clock time `hhmm` happened in the interval `(prev, now]`. Today's and
-/// yesterday's date are tried, so a time just before midnight is found after midnight.
+/// True when the wall-clock time `hhmm` happened in the interval `(prev, now]`.
 pub fn crossed(prev: DateTime<Local>, now: DateTime<Local>, hhmm: &str) -> bool {
-    let Some((h, m)) = parse_time(hhmm) else {
-        return false;
-    };
+    last_crossing(prev, now, hhmm).is_some()
+}
+
+/// When the wall-clock time `hhmm` last happened in the interval `(prev, now]`. Today's and yesterday's date are
+/// tried, so a time just before midnight is found after midnight.
+fn last_crossing(
+    prev: DateTime<Local>,
+    now: DateTime<Local>,
+    hhmm: &str,
+) -> Option<DateTime<Local>> {
+    let (h, m) = parse_time(hhmm)?;
     let today = now.date_naive();
     [Some(today), today.checked_sub_days(Days::new(1))]
         .into_iter()
         .flatten()
         .filter_map(|date| local_at(date, h, m))
-        .any(|candidate| candidate > prev && candidate <= now)
+        .find(|candidate| *candidate > prev && *candidate <= now)
 }
 
 /// What the scheduler drives: the download manager, or a fake in tests.
@@ -69,6 +76,8 @@ pub trait SchedulerTarget: Send + Sync {
     fn activate_scheduled(&self) -> usize;
     async fn suspend_scheduled(&self);
     fn scheduler_work_remaining(&self) -> bool;
+    /// Any download runs or waits in the queue, the scheduler's or not.
+    fn is_busy(&self) -> bool;
     fn clear_scheduler_flags(&self);
 }
 
@@ -84,6 +93,10 @@ impl SchedulerTarget for DownloadManager {
 
     fn scheduler_work_remaining(&self) -> bool {
         DownloadManager::scheduler_work_remaining(self)
+    }
+
+    fn is_busy(&self) -> bool {
+        DownloadManager::is_busy(self)
     }
 
     fn clear_scheduler_flags(&self) {
@@ -140,15 +153,28 @@ impl Inner {
         if !s.enabled {
             return;
         }
-        if crossed(prev, now, &s.start_time) && self.opts.target.activate_scheduled() > 0 {
-            self.lock().cycle_active = true;
-        }
-        if s.stop_time
+        let start = last_crossing(prev, now, &s.start_time);
+        let stop = s
+            .stop_time
             .as_deref()
-            .is_some_and(|t| crossed(prev, now, t))
-        {
+            .and_then(|t| last_crossing(prev, now, t));
+        // both passed since the last check (the computer slept): the later one says what holds now
+        let start_last = matches!((start, stop), (Some(start), Some(stop)) if start > stop);
+        if start.is_some() && !start_last {
+            self.start_cycle();
+        }
+        if stop.is_some() {
             self.lock().cycle_active = false;
             self.opts.target.suspend_scheduled().await;
+        }
+        if start_last {
+            self.start_cycle();
+        }
+    }
+
+    fn start_cycle(&self) {
+        if self.opts.target.activate_scheduled() > 0 {
+            self.lock().cycle_active = true;
         }
     }
 
@@ -163,6 +189,104 @@ impl Inner {
         };
         if ended {
             (self.opts.on_countdown)(None);
+        }
+    }
+
+    fn on_idle(self: &Arc<Self>) {
+        // the target is asked without the state's lock held: it takes its own
+        let active = self.lock().cycle_active;
+        if !active || self.opts.target.scheduler_work_remaining() {
+            return;
+        }
+        if !std::mem::replace(&mut self.lock().cycle_active, false) {
+            // another call ended the cycle meanwhile
+            return;
+        }
+        self.opts.target.clear_scheduler_flags();
+        if let Some(action) = (self.opts.settings)().after_all.action() {
+            self.begin_countdown(action);
+        }
+    }
+
+    fn begin_countdown(self: &Arc<Self>, action: AfterAllAction) {
+        self.cancel_countdown();
+        let state = CountdownState {
+            action,
+            seconds_left: self.opts.countdown_seconds.unwrap_or(COUNTDOWN_SECONDS),
+        };
+        let id = {
+            let mut st = self.lock();
+            st.countdown = Some(state);
+            st.countdown_id
+        };
+        (self.opts.on_countdown)(Some(state));
+        let weak = Arc::downgrade(self);
+        let task = tokio::spawn(async move {
+            let second = Duration::from_secs(1);
+            let mut interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + second, second);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                if inner.opts.target.is_busy() {
+                    inner.put_off_countdown(id);
+                    return;
+                }
+                let step = {
+                    let mut st = inner.lock();
+                    if st.countdown_id != id {
+                        return;
+                    }
+                    let Some(mut left) = st.countdown else {
+                        return;
+                    };
+                    left.seconds_left = left.seconds_left.saturating_sub(1);
+                    if left.seconds_left == 0 {
+                        st.countdown = None;
+                        st.countdown_task = None;
+                        None
+                    } else {
+                        st.countdown = Some(left);
+                        Some(left)
+                    }
+                };
+                match step {
+                    Some(left) => (inner.opts.on_countdown)(Some(left)),
+                    None => {
+                        (inner.opts.on_countdown)(None);
+                        (inner.opts.run_action)(action);
+                        return;
+                    }
+                }
+            }
+        });
+        let mut st = self.lock();
+        if st.countdown_id == id {
+            st.countdown_task = Some(task);
+        } else {
+            task.abort();
+        }
+    }
+
+    /// Work came in during the countdown: the action waits for it, as for the rest of the cycle, and counts down
+    /// anew once everything is done.
+    fn put_off_countdown(self: &Arc<Self>, id: u64) {
+        {
+            let mut st = self.lock();
+            if st.countdown_id != id || st.countdown.take().is_none() {
+                return;
+            }
+            st.countdown_id += 1;
+            st.countdown_task = None;
+            st.cycle_active = true;
+        }
+        (self.opts.on_countdown)(None);
+        if !self.opts.target.is_busy() {
+            // it ended meanwhile: its idle may have come before the cycle was active again
+            self.on_idle();
         }
     }
 }
@@ -236,86 +360,11 @@ impl Scheduler {
 
     /// Call whenever the download manager becomes idle. Needs a tokio runtime.
     pub fn on_idle(&self) {
-        // the target is asked without the state's lock held: it takes its own
-        let active = self.inner.lock().cycle_active;
-        if !active || self.inner.opts.target.scheduler_work_remaining() {
-            return;
-        }
-        if !std::mem::replace(&mut self.inner.lock().cycle_active, false) {
-            // another call ended the cycle meanwhile
-            return;
-        }
-        self.inner.opts.target.clear_scheduler_flags();
-        if let Some(action) = (self.inner.opts.settings)().after_all.action() {
-            self.begin_countdown(action);
-        }
+        self.inner.on_idle();
     }
 
     pub fn cancel_countdown(&self) {
         self.inner.cancel_countdown();
-    }
-
-    fn begin_countdown(&self, action: AfterAllAction) {
-        self.inner.cancel_countdown();
-        let state = CountdownState {
-            action,
-            seconds_left: self
-                .inner
-                .opts
-                .countdown_seconds
-                .unwrap_or(COUNTDOWN_SECONDS),
-        };
-        let id = {
-            let mut st = self.inner.lock();
-            st.countdown = Some(state);
-            st.countdown_id
-        };
-        (self.inner.opts.on_countdown)(Some(state));
-        let weak = Arc::downgrade(&self.inner);
-        let task = tokio::spawn(async move {
-            let second = Duration::from_secs(1);
-            let mut interval =
-                tokio::time::interval_at(tokio::time::Instant::now() + second, second);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                interval.tick().await;
-                let Some(inner) = weak.upgrade() else {
-                    return;
-                };
-                let step = {
-                    let mut st = inner.lock();
-                    if st.countdown_id != id {
-                        return;
-                    }
-                    let Some(mut left) = st.countdown else {
-                        return;
-                    };
-                    left.seconds_left = left.seconds_left.saturating_sub(1);
-                    if left.seconds_left == 0 {
-                        st.countdown = None;
-                        st.countdown_task = None;
-                        None
-                    } else {
-                        st.countdown = Some(left);
-                        Some(left)
-                    }
-                };
-                match step {
-                    Some(left) => (inner.opts.on_countdown)(Some(left)),
-                    None => {
-                        (inner.opts.on_countdown)(None);
-                        (inner.opts.run_action)(action);
-                        return;
-                    }
-                }
-            }
-        });
-        let mut st = self.inner.lock();
-        if st.countdown_id == id {
-            st.countdown_task = Some(task);
-        } else {
-            task.abort();
-        }
     }
 }
 

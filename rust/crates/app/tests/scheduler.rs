@@ -266,6 +266,62 @@ async fn cancel_countdown_stops_it_and_nothing_runs() {
     f.core.shutdown().await.unwrap();
 }
 
+/// A download the user starts during the countdown is not cut off by the after-all action.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_started_during_the_countdown_finishes_before_the_power_action() {
+    let mut f = start(enabled("shutdown"), 2).await;
+    f.run_cycle().await;
+    assert!(f.countdown().await.is_some());
+    // about 4 s long: past the end of the countdown that is running
+    f.server.set_file(
+        "/files/slow.zip",
+        FileSpec {
+            ranges: false,
+            throttle_bytes_per_sec: Some(25_000),
+            ..FileSpec::new(vec![7u8; 100_000])
+        },
+    );
+    f.core
+        .add_url(f.server.url("/files/slow.zip"))
+        .await
+        .unwrap();
+    let pending = f
+        .event(|e| match e {
+            CoreEvent::PendingOpened(id) => Some(id),
+            _ => None,
+        })
+        .await;
+    let item = f.core.get_pending(&pending).unwrap().item;
+    f.core
+        .confirm_download(
+            &pending,
+            DownloadDecision {
+                filename: item.filename,
+                dir: item.dir,
+                mode: Mode::Now,
+            },
+        )
+        .unwrap();
+    let id = f
+        .core
+        .snapshot()
+        .downloads
+        .into_iter()
+        .find(|d| d.record.filename == "slow.zip")
+        .unwrap()
+        .record
+        .id;
+    f.countdown_ended().await;
+    assert!(f.power.actions().is_empty(), "called off, not run");
+    wait_until(|| f.status(&id) == Some(DownloadStatus::Completed)).await;
+    assert!(f.power.actions().is_empty());
+    // then the whole countdown again
+    assert_eq!(f.countdown().await.map(|c| c.seconds_left), Some(2));
+    wait_until(|| !f.power.actions().is_empty()).await;
+    assert_eq!(f.power.actions(), vec![PowerAction::Shutdown]);
+    f.core.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn quitting_stops_a_running_countdown() {
     let mut f = start(enabled("shutdown"), 60).await;

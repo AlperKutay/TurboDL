@@ -224,6 +224,8 @@ const COMMANDS: [&str; 9] = [
     "posts",
     "telegram",
 ];
+/// The options `posts` takes; the commands after it take `--json` alone.
+const FOR_POSTS: [&str; 3] = ["--since", "--limit", "--json"];
 /// What a list of profiles has no use for.
 const NOT_FOR_LISTS: [&str; 6] = [
     "--dir",
@@ -249,6 +251,21 @@ impl Options {
     fn last(&self, option: &str) -> Option<&str> {
         self.values.get(option)?.last().map(String::as_str)
     }
+}
+
+/// An option given that `command` would silently leave out (`get --limit 5` would back up the whole profile), or None.
+fn unused_option(command: &str, o: &Options) -> Option<&'static str> {
+    let takes = |opt: &str| match command {
+        "get" | "add" => !["--since", "--limit"].contains(&opt),
+        "posts" => FOR_POSTS.contains(&opt),
+        _ => opt == "--json",
+    };
+    VALUE_OPTIONS
+        .iter()
+        .filter(|opt| o.values.contains_key(*opt))
+        .chain(FLAG_OPTIONS.iter().filter(|flag| o.has(flag)))
+        .copied()
+        .find(|opt| !takes(opt))
 }
 
 /// Why the profile save flags can't go together, or None.
@@ -461,6 +478,9 @@ pub fn parse_args_with(
     }
     if !COMMANDS.contains(&command.as_str()) {
         return Err(format!("unknown command \"{command}\""));
+    }
+    if let Some(option) = unused_option(command, &o) {
+        return Err(format!("{command} doesn't take {option}"));
     }
     let json = o.has("--json");
 

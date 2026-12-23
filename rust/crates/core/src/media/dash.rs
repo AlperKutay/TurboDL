@@ -204,26 +204,29 @@ fn number_attr(value: Option<&str>, default: f64) -> f64 {
     value.map_or(default, js_number)
 }
 
+/// Where a representation's media is; `levels`: itself, its adaptation set and its period, which hand down what they
+/// say about segments. None when nothing says it, or TurboDL can't tell how many segments there are.
 fn source_of(
-    set: Node,
-    rep: Node,
+    levels: [Node; 3],
+    manifest_url: &str,
     base: &str,
     id: &str,
     bandwidth: f64,
     duration: Option<f64>,
 ) -> Result<Option<DashSource>, String> {
-    let set_template = child(set, "SegmentTemplate");
-    let rep_template = child(rep, "SegmentTemplate");
-    if set_template.is_some() || rep_template.is_some() {
-        // The representation's template overrides the set's, attribute by attribute.
-        let tpl = |name: &str| {
-            rep_template
-                .and_then(|t| t.attribute(name))
-                .or_else(|| set_template.and_then(|t| t.attribute(name)))
-        };
-        let timeline = rep_template
-            .and_then(|t| child(t, "SegmentTimeline"))
-            .or_else(|| set_template.and_then(|t| child(t, "SegmentTimeline")));
+    // the nearest level that describes the segments says how
+    let kind = levels.iter().find_map(|level| {
+        ["SegmentTemplate", "SegmentList", "SegmentBase"]
+            .into_iter()
+            .find(|kind| child(*level, kind).is_some())
+    });
+    let described: Vec<Node> = kind
+        .map(|kind| levels.iter().filter_map(|l| child(*l, kind)).collect())
+        .unwrap_or_default();
+    if kind == Some("SegmentTemplate") {
+        // The representation's template overrides the set's, and that the period's, attribute by attribute.
+        let tpl = |name: &str| described.iter().find_map(|t| t.attribute(name));
+        let timeline = described.iter().find_map(|t| child(*t, "SegmentTimeline"));
         let Some(media) = tpl("media") else {
             return Ok(None);
         };
@@ -252,7 +255,7 @@ fn source_of(
         if !steps.is_empty() {
             let mut t = 0.0;
             let mut n = start_number;
-            for s in steps {
+            for (i, s) in steps.iter().enumerate() {
                 if let Some(start) = s.attribute("t") {
                     t = js_number(start);
                 }
@@ -262,10 +265,16 @@ fn source_of(
                     return Ok(None);
                 }
                 if r < 0.0 {
-                    let Some(duration) = duration else {
-                        return Ok(None);
+                    // to the next step's start, or the end of the period, in the media's own time
+                    let next = steps.get(i + 1).and_then(|s| s.attribute("t"));
+                    let end = match (next, duration) {
+                        (Some(next), _) => js_number(next),
+                        (None, Some(duration)) => {
+                            duration * timescale + number_attr(tpl("presentationTimeOffset"), 0.0)
+                        }
+                        (None, None) => return Ok(None),
                     };
-                    r = ((duration * timescale - t) / d).ceil() - 1.0;
+                    r = ((end - t) / d).ceil() - 1.0;
                 }
                 if fragments.len() as f64 + r > MAX_FRAGMENTS {
                     return Ok(None);
@@ -311,7 +320,9 @@ fn source_of(
         })));
     }
 
-    if let Some(list) = child(rep, "SegmentList").or_else(|| child(set, "SegmentList")) {
+    if kind == Some("SegmentList")
+        && let Some(list) = described.first().copied()
+    {
         let mut fragments = Vec::new();
         for (i, s) in children(list, "SegmentURL").enumerate() {
             let url = match s.attribute("media").filter(|m| !m.is_empty()) {
@@ -344,6 +355,10 @@ fn source_of(
             fragments,
         })));
     }
+    // no address of its own: the manifest, or the folder it is in, is no media
+    if base == manifest_url || base.ends_with('/') {
+        return Ok(None);
+    }
     Ok(Some(DashSource::File {
         url: base.to_string(),
     }))
@@ -370,7 +385,10 @@ pub fn parse_mpd(xml: &str, url: &str) -> Result<DashManifest, String> {
         period_base = with_base(&period_base, p)?;
     }
     let mut representations = Vec::new();
-    for set in period.iter().flat_map(|p| children(*p, "AdaptationSet")) {
+    let sets = period
+        .into_iter()
+        .flat_map(|p| children(p, "AdaptationSet").map(move |set| (p, set)));
+    for (period, set) in sets {
         let set_base = with_base(&period_base, set)?;
         for rep in children(set, "Representation") {
             let id = rep.attribute("id").unwrap_or("").to_string();
@@ -382,8 +400,8 @@ pub fn parse_mpd(xml: &str, url: &str) -> Result<DashManifest, String> {
                 .or_else(|| rep.attribute("contentType"))
                 .unwrap_or("");
             let source = source_of(
-                set,
-                rep,
+                [rep, set, period],
+                url,
                 &with_base(&set_base, rep)?,
                 &id,
                 bandwidth,

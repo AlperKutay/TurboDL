@@ -86,10 +86,15 @@ fn media_name(name: &str, download: &NewDownload) -> String {
         .map_or("", |dot| &download.filename[dot..]);
     let safe = sanitize_filename(name);
     let (base, ext) = split_ext(&safe);
-    if ext.to_lowercase() != wanted {
-        return format!("{base}{wanted}");
+    if ext.to_lowercase() == wanted {
+        return safe;
     }
-    safe
+    // only a media file's extension goes: "Episode 1.5 Final" has none
+    let base = match categorize(&safe, None) {
+        Category::Video | Category::Music => base,
+        _ => &safe,
+    };
+    format!("{base}{wanted}")
 }
 
 /// A stream's title: its address's last path segment without its extension, else "video".

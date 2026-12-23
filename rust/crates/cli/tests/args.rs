@@ -920,3 +920,34 @@ fn has_telegram_in_the_help_text() {
         assert!(help.contains(line), "{line}");
     }
 }
+
+#[test]
+fn refuses_the_options_a_command_has_no_use_for() {
+    let link = "https://www.instagram.com/nasa/";
+    for (argv, message) in [
+        (
+            vec!["get", link, "--limit", "5"],
+            "get doesn't take --limit",
+        ),
+        (
+            vec!["add", link, "--since=2026-01-02"],
+            "add doesn't take --since",
+        ),
+        (
+            vec!["get", "--from-file", "l.txt", "--limit", "5"],
+            "get doesn't take --limit",
+        ),
+        (vec!["posts", link, "-d", "out"], "posts doesn't take --dir"),
+        (
+            vec!["posts", link, "--photos-only"],
+            "posts doesn't take --photos-only",
+        ),
+        (vec!["list", "--limit", "5"], "list doesn't take --limit"),
+        (
+            vec!["instagram", "status", "--audio"],
+            "instagram doesn't take --audio",
+        ),
+    ] {
+        assert_eq!(err(&argv), message, "{argv:?}");
+    }
+}

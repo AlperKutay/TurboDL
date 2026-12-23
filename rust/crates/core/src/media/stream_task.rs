@@ -30,6 +30,7 @@ use futures_util::future::BoxFuture;
 use serde_json::Map;
 use tokio_util::sync::CancellationToken;
 
+use super::cookies::cookies_from_header;
 use super::mux::{MuxInput, can_skip_mux, mux};
 use super::resolve::{Resolved, Resolver, TrackPlan, TrackSource};
 use super::ytdlp::DEFAULT_FORMAT;
@@ -61,8 +62,20 @@ pub const REFUSED_WAITS: [Duration; 5] = [
     Duration::from_secs(8),
 ];
 
+/// Looks at a joined track's file that can't be deleted, and the wait between them.
+const CLEAN_UP_TRIES: u32 = 5;
+const CLEAN_UP_WAIT: Duration = Duration::from_millis(200);
+
 pub fn track_file_name(filename: &str, index: usize) -> String {
     format!("{filename}.turbodl-t{index}")
+}
+
+/// Where a track's finished file is.
+fn track_path(record: &DownloadRecord, index: usize, track: &StreamTrackState) -> PathBuf {
+    Path::new(&record.dir).join(match &track.file {
+        Some(file) => file.filename.clone(),
+        None => track_file_name(&record.filename, index),
+    })
 }
 
 /// Every temp file an unfinished stream download may have left (removed with "delete files").
@@ -221,7 +234,17 @@ fn shadow_of(rec: &DownloadRecord) -> DownloadRecord {
             ..
         }) => (page_url.clone(), format_selector.clone(), cookies.clone()),
         Some(StreamOrigin::Hls { url, .. } | StreamOrigin::Dash { url, .. }) => {
-            (url.clone(), DEFAULT_FORMAT.to_string(), None)
+            // yt-dlp is given no Cookie header, which would reach every host: a cookie list for the stream's own
+            let header = rec
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("cookie"));
+            let cookies = cookies_from_header(header.map(|(_, value)| value.as_str()), url);
+            (
+                url.clone(),
+                DEFAULT_FORMAT.to_string(),
+                (!cookies.is_empty()).then_some(cookies),
+            )
         }
         // the resolver refuses these before a fallback
         Some(StreamOrigin::Other(_)) | None => (rec.url.clone(), DEFAULT_FORMAT.to_string(), None),
@@ -427,6 +450,7 @@ impl StreamTask {
                     .collect();
             }
         }
+        self.drop_lost_tracks().await;
         let mut rec = lock(&self.record);
         let parent = rec.clone();
         for (i, plan) in plans.iter().enumerate() {
@@ -465,6 +489,41 @@ impl StreamTask {
             }
         }
         update_totals(&mut rec);
+    }
+
+    /// Starts over a finished track whose file is gone or cut short: joining would fail at every Resume.
+    async fn drop_lost_tracks(&self) {
+        let finished: Vec<(usize, PathBuf, u64)> = {
+            let rec = lock(&self.record);
+            let tracks = rec.stream.as_ref().map_or(&[][..], |s| &s.tracks[..]);
+            tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.done)
+                .map(|(i, t)| {
+                    let bytes = match (&t.file, &t.frag) {
+                        (Some(file), _) => file.received,
+                        (None, Some(frag)) => frag.bytes,
+                        (None, None) => 0,
+                    };
+                    (i, track_path(&rec, i, t), bytes)
+                })
+                .collect()
+        };
+        for (i, path, bytes) in finished {
+            if tokio::fs::metadata(&path)
+                .await
+                .is_ok_and(|m| m.len() >= bytes)
+            {
+                continue;
+            }
+            let _ = tokio::fs::remove_file(&path).await;
+            if let Some(track) = track_mut(&mut lock(&self.record), i) {
+                track.done = false;
+                track.file = None;
+                track.frag = None;
+            }
+        }
     }
 
     async fn run_file_track(
@@ -624,10 +683,7 @@ impl StreamTask {
                 .iter()
                 .enumerate()
                 .map(|(i, t)| MuxInput {
-                    path: dir.join(match &t.file {
-                        Some(file) => file.filename.clone(),
-                        None => track_file_name(&rec.filename, i),
-                    }),
+                    path: track_path(&rec, i, t),
                     role: t.role.clone(),
                     ext: t.ext.clone(),
                 })
@@ -654,7 +710,7 @@ impl StreamTask {
         tokio::fs::rename(&produced, dir.join(&final_name)).await?;
         for input in &inputs {
             if input.path != produced {
-                remove_if_there(&input.path).await?;
+                self.clean_up(&input.path).await;
             }
         }
         let size = tokio::fs::metadata(dir.join(&final_name)).await?.len();
@@ -668,6 +724,20 @@ impl StreamTask {
         rec.status = DownloadStatus::Completed;
         rec.completed_at = Some(now_ms());
         Ok(())
+    }
+
+    /// Deletes a joined track's file. The video is ready: a file another program holds (a virus scanner, for a moment)
+    /// is tried again, then left.
+    async fn clean_up(&self, path: &Path) {
+        let mut tries = 1;
+        while let Err(err) = remove_if_there(path).await {
+            if tries == CLEAN_UP_TRIES {
+                eprintln!("{} couldn't be deleted: {err}", path.display());
+                return;
+            }
+            tries += 1;
+            tokio::time::sleep(CLEAN_UP_WAIT).await;
+        }
     }
 
     async fn run_fallback(&self) -> Result<(), EngineError> {

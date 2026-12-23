@@ -44,9 +44,11 @@ fn works_across_midnight() {
 
 #[derive(Default)]
 struct FakeTarget {
+    calls: Mutex<Vec<&'static str>>,
     activated: AtomicUsize,
     suspended: AtomicUsize,
     remaining: AtomicBool,
+    busy: AtomicBool,
     cleared: AtomicUsize,
 }
 
@@ -54,15 +56,21 @@ struct FakeTarget {
 impl SchedulerTarget for FakeTarget {
     fn activate_scheduled(&self) -> usize {
         self.activated.fetch_add(1, Ordering::SeqCst);
+        self.calls.lock().unwrap().push("activate");
         2
     }
 
     async fn suspend_scheduled(&self) {
         self.suspended.fetch_add(1, Ordering::SeqCst);
+        self.calls.lock().unwrap().push("suspend");
     }
 
     fn scheduler_work_remaining(&self) -> bool {
         self.remaining.load(Ordering::SeqCst)
+    }
+
+    fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
     }
 
     fn clear_scheduler_flags(&self) {
@@ -227,6 +235,30 @@ async fn can_cancel_the_countdown() {
     assert_eq!(f.countdowns().len(), reported);
 }
 
+/// A download started during the countdown must not be cut off: the action waits until everything is done.
+#[tokio::test(start_paused = true)]
+async fn work_started_during_the_countdown_puts_the_action_off_until_it_is_done() {
+    let f = Fixture::new();
+    let s = f.make();
+    f.set_now(at(2, 0, 5, 12));
+    s.tick().await;
+    s.on_idle();
+    assert_eq!(s.countdown(), Some(SHUTDOWN_IN_3));
+    // in its last second
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    f.target.busy.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(f.actions(), vec![]);
+    assert_eq!(s.countdown(), None);
+    assert_eq!(f.countdowns().last(), Some(&None));
+    // done: the whole countdown again, then the action
+    f.target.busy.store(false, Ordering::SeqCst);
+    s.on_idle();
+    assert_eq!(s.countdown(), Some(SHUTDOWN_IN_3));
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    assert_eq!(f.actions(), vec![AfterAllAction::Shutdown]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_quit_action_counts_down_like_the_others() {
     let f = Fixture::new();
@@ -281,6 +313,10 @@ impl SchedulerTarget for ReentrantTarget {
         true
     }
 
+    fn is_busy(&self) -> bool {
+        false
+    }
+
     fn clear_scheduler_flags(&self) {}
 }
 
@@ -333,4 +369,35 @@ async fn ticks_by_itself_every_interval() {
     f.set_now(at(2, 0, 5, 13));
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(f.activated(), 1);
+}
+
+/// The computer slept through both times: the later one says what holds now.
+#[tokio::test]
+async fn takes_a_stop_and_a_start_missed_together_in_the_order_they_came() {
+    let f = Fixture::new();
+    {
+        let mut s = f.settings.lock().unwrap();
+        s.start_time = "23:00".into();
+        s.stop_time = Some("07:00".into());
+    }
+    f.set_now(at(6, 0, 0, 12));
+    let s = f.make();
+    f.set_now(at(23, 30, 0, 12));
+    s.tick().await;
+    assert_eq!(*f.target.calls.lock().unwrap(), ["suspend", "activate"]);
+    // the new cycle runs: its end starts the countdown
+    s.on_idle();
+    assert_eq!(f.countdowns(), [Some(SHUTDOWN_IN_3)]);
+}
+
+#[tokio::test]
+async fn takes_a_start_and_a_stop_missed_together_in_the_order_they_came() {
+    let f = Fixture::new();
+    f.set_now(at(1, 0, 0, 12));
+    let s = f.make();
+    f.set_now(at(7, 0, 0, 12));
+    s.tick().await;
+    assert_eq!(*f.target.calls.lock().unwrap(), ["activate", "suspend"]);
+    s.on_idle();
+    assert_eq!(f.countdowns(), []);
 }
