@@ -239,6 +239,14 @@ impl State {
         }
     }
 
+    fn is_busy(&self) -> bool {
+        !self.running.is_empty()
+            || self
+                .records
+                .iter()
+                .any(|r| r.status == DownloadStatus::Queued)
+    }
+
     fn state_file(&self) -> StateFile {
         StateFile {
             version: 1,
@@ -350,12 +358,7 @@ impl Inner {
             self.emit(ManagerEvent::Completed(Box::new(record)));
         }
         self.pump(&mut st);
-        let busy = !st.running.is_empty()
-            || st
-                .records
-                .iter()
-                .any(|r| r.status == DownloadStatus::Queued);
-        if !busy && !st.stopping {
+        if !st.is_busy() && !st.stopping {
             self.emit(ManagerEvent::Idle);
         }
     }
@@ -722,6 +725,11 @@ impl DownloadManager {
                     DownloadStatus::Queued | DownloadStatus::Downloading
                 )
         })
+    }
+
+    /// Any download runs or waits in the queue.
+    pub fn is_busy(&self) -> bool {
+        self.inner.lock().is_busy()
     }
 
     /// Ends a scheduler cycle: downloads that are not waiting for the next one stop being the

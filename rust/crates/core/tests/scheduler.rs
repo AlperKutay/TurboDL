@@ -47,6 +47,7 @@ struct FakeTarget {
     activated: AtomicUsize,
     suspended: AtomicUsize,
     remaining: AtomicBool,
+    busy: AtomicBool,
     cleared: AtomicUsize,
 }
 
@@ -63,6 +64,10 @@ impl SchedulerTarget for FakeTarget {
 
     fn scheduler_work_remaining(&self) -> bool {
         self.remaining.load(Ordering::SeqCst)
+    }
+
+    fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
     }
 
     fn clear_scheduler_flags(&self) {
@@ -227,6 +232,30 @@ async fn can_cancel_the_countdown() {
     assert_eq!(f.countdowns().len(), reported);
 }
 
+/// A download started during the countdown must not be cut off: the action waits until everything is done.
+#[tokio::test(start_paused = true)]
+async fn work_started_during_the_countdown_puts_the_action_off_until_it_is_done() {
+    let f = Fixture::new();
+    let s = f.make();
+    f.set_now(at(2, 0, 5, 12));
+    s.tick().await;
+    s.on_idle();
+    assert_eq!(s.countdown(), Some(SHUTDOWN_IN_3));
+    // in its last second
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    f.target.busy.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(f.actions(), vec![]);
+    assert_eq!(s.countdown(), None);
+    assert_eq!(f.countdowns().last(), Some(&None));
+    // done: the whole countdown again, then the action
+    f.target.busy.store(false, Ordering::SeqCst);
+    s.on_idle();
+    assert_eq!(s.countdown(), Some(SHUTDOWN_IN_3));
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    assert_eq!(f.actions(), vec![AfterAllAction::Shutdown]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_quit_action_counts_down_like_the_others() {
     let f = Fixture::new();
@@ -279,6 +308,10 @@ impl SchedulerTarget for ReentrantTarget {
             let _ = s.countdown();
         }
         true
+    }
+
+    fn is_busy(&self) -> bool {
+        false
     }
 
     fn clear_scheduler_flags(&self) {}
