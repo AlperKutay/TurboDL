@@ -1,15 +1,16 @@
 //! File-name handling: Content-Disposition parsing, sanitizing and de-duplication.
 //! Port of `packages/shared/src/filename.ts`.
 //!
-//! Lengths are counted in `chars()`; the TS source counts UTF-16 units, which
-//! differs only for astral characters.
+//! A name's length is counted in UTF-8 bytes, as Linux does; the TS source counts UTF-16 units.
 
 use std::sync::LazyLock;
 
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 
-const MAX_NAME_LENGTH: usize = 200;
+/// Bytes: Linux takes 255, and a number for a repeated name (` (12)`) and the temp files' endings
+/// (`.turbodl-t0.turbodl`) come after it.
+const MAX_NAME_BYTES: usize = 200;
 
 fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("valid regex")
@@ -63,10 +64,8 @@ pub fn sanitize_filename(input: &str) -> String {
         base.push_str(ext);
         ext = "";
     }
-    let ext_len = ext.chars().count();
-    if base.chars().count() + ext_len > MAX_NAME_LENGTH {
-        base = base.chars().take(MAX_NAME_LENGTH - ext_len).collect();
-    }
+    // the extension is at most 20 characters, 80 bytes
+    base.truncate(base.floor_char_boundary(MAX_NAME_BYTES - ext.len()));
     format!("{base}{ext}")
 }
 

@@ -117,3 +117,12 @@ fn split_ext_splits_the_extension_with_its_dot() {
     assert_eq!(split_ext("a.b.zip"), ("a.b", ".zip"));
     assert_eq!(split_ext(".hidden"), (".hidden", ""));
 }
+
+/// Linux holds a name to 255 bytes, the temp files' endings included.
+#[test]
+fn sanitize_limits_the_bytes_of_a_name_not_its_characters() {
+    let out = sanitize_filename(&format!("{}.mp4", "漢".repeat(150)));
+    assert_eq!(out, format!("{}.mp4", "漢".repeat(65)));
+    let longest = format!("{} (9999).mp4.turbodl-t0.turbodl", "漢".repeat(65));
+    assert!(longest.len() <= 255, "{}", longest.len());
+}
