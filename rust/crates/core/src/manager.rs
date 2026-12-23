@@ -24,7 +24,8 @@ use crate::engine::task::TaskHandle;
 use crate::filename::unique_name;
 use crate::media::stream_task::stream_temp_files;
 use crate::model::{
-    DownloadKind, DownloadRecord, DownloadStatus, NewDownload, StateFile, YtdlpOptions,
+    DownloadKind, DownloadRecord, DownloadStatus, NewDownload, StateFile, StreamOrigin,
+    YtdlpOptions,
 };
 use crate::settings::Settings;
 use crate::store::JsonStore;
@@ -205,6 +206,25 @@ fn public_ytdlp(ytdlp: &YtdlpOptions) -> YtdlpOptions {
     }
 }
 
+/// Drops the browser's cookies and credentials of a completed download: only fetching it needed them, and `state.json`
+/// is plain text. True when there were any.
+fn forget_cookies(record: &mut DownloadRecord) -> bool {
+    let before = record.headers.len();
+    record.headers.retain(|name, _| {
+        !["cookie", "authorization"].contains(&name.to_ascii_lowercase().as_str())
+    });
+    let mut had = record.headers.len() != before;
+    if let Some(ytdlp) = &mut record.ytdlp {
+        had |= ytdlp.cookies.take().is_some();
+    }
+    if let Some(StreamOrigin::Ytdlp { cookies, .. }) =
+        record.stream.as_mut().map(|stream| &mut stream.origin)
+    {
+        had |= cookies.take().is_some();
+    }
+    had
+}
+
 /// Resolves once a run ended and `on_task_done` handled it.
 type Done = Shared<BoxFuture<'static, ()>>;
 
@@ -345,6 +365,9 @@ impl Inner {
             // paused by shutdown: start again with the app
             record.status = DownloadStatus::Queued;
         }
+        if record.status == DownloadStatus::Completed {
+            forget_cookies(&mut record);
+        }
         let known = match st.index(id) {
             Some(i) => {
                 st.records[i] = record.clone();
@@ -464,9 +487,13 @@ impl DownloadManager {
     /// save replaces the file).
     pub fn init(&self) -> io::Result<()> {
         let (mut records, loaded) = load_records(self.inner.opts.store.path());
+        let mut forgot = false;
         for record in &mut records {
-            if record.status == DownloadStatus::Downloading {
-                record.status = DownloadStatus::Queued;
+            match record.status {
+                DownloadStatus::Downloading => record.status = DownloadStatus::Queued,
+                // completed under a version that kept them
+                DownloadStatus::Completed => forgot |= forget_cookies(record),
+                _ => {}
             }
         }
         let tick = self.inner.opts.tick;
@@ -486,6 +513,9 @@ impl DownloadManager {
         st.records = records;
         if let Some(old) = st.timer.replace(timer) {
             old.abort();
+        }
+        if forgot {
+            self.inner.persist(&st);
         }
         self.inner.pump(&mut st);
         loaded

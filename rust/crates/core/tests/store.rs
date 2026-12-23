@@ -92,3 +92,23 @@ async fn loads_what_was_saved() {
     store.flush().unwrap();
     assert_eq!(store.load(|| Doc { n: 0 }), Doc { n: 7 });
 }
+
+/// The stores hold cookies (`state.json`) and what else is the user's: nobody else on the machine reads them, a file
+/// an earlier version wrote (or its leftover temp file) included.
+#[cfg(unix)]
+#[tokio::test]
+async fn its_file_is_readable_by_the_user_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("s.json");
+    for old in [&file, &dir.path().join("s.json.tmp")] {
+        fs::write(old, "{}").unwrap();
+        fs::set_permissions(old, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let store = JsonStore::<Doc>::new(file.clone(), Duration::from_millis(50));
+    store.save(Doc { n: 1 });
+    store.flush().unwrap();
+    assert_eq!(read(&file), Doc { n: 1 });
+    let mode = fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}

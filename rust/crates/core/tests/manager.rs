@@ -454,6 +454,55 @@ async fn views_drop_stream_details_and_ytdlp_cookies() {
     assert!(stored.stream.is_some());
 }
 
+/// `state.json` as the app wrote it, with the browser's cookies in each place a record keeps them.
+fn with_cookies(id: &str, status: DownloadStatus) -> serde_json::Value {
+    let cookies = json!([{
+        "domain": ".x.com", "hostOnly": false, "path": "/", "secure": true,
+        "expires": 0.5, "name": "sid", "value": "SECRET"
+    }]);
+    let mut value = serde_json::to_value(record(id, status)).unwrap();
+    value["headers"] = json!({
+        "Cookie": "sid=SECRET", "authorization": "Bearer SECRET", "Referer": "https://x.com/"
+    });
+    value["ytdlp"] = json!({ "formatSelector": "b", "audioOnly": false, "cookies": cookies });
+    value["stream"] = json!({
+        "origin": { "type": "ytdlp", "pageUrl": "https://x.com/w", "formatSelector": "b", "cookies": cookies },
+        "output": "mp4", "tracks": []
+    });
+    value
+}
+
+#[tokio::test]
+async fn a_completed_download_keeps_no_cookies_on_disk() {
+    let state = json!({ "version": 1, "downloads": [with_cookies("a", DownloadStatus::Queued)] });
+    let s = setup_with(1, Some(state.to_string().as_bytes()));
+    // it needs them until it is done
+    s.task(0).finish(DownloadStatus::Paused);
+    until(|| s.ended("a", DownloadStatus::Paused)).await;
+    let _ = s.saved();
+    assert!(fs::read_to_string(&s.file).unwrap().contains("SECRET"));
+    s.manager.resume(&ids(&["a"]));
+    s.task(1).finish(DownloadStatus::Completed);
+    until(|| s.ended("a", DownloadStatus::Completed)).await;
+    let saved = s.saved().downloads.remove(0);
+    let text = fs::read_to_string(&s.file).unwrap();
+    assert!(!text.contains("SECRET"), "{text}");
+    // the rest of the record stays
+    assert_eq!(saved.headers.into_keys().collect::<Vec<_>>(), ["Referer"]);
+    assert_eq!(saved.ytdlp.unwrap().format_selector, "b");
+    assert!(saved.stream.is_some());
+}
+
+#[tokio::test]
+async fn cookies_of_downloads_completed_earlier_leave_the_file_at_start() {
+    let state =
+        json!({ "version": 1, "downloads": [with_cookies("a", DownloadStatus::Completed)] });
+    let s = setup_with(1, Some(state.to_string().as_bytes()));
+    s.store.flush().unwrap();
+    let text = fs::read_to_string(&s.file).unwrap();
+    assert!(!text.contains("SECRET"), "{text}");
+}
+
 #[tokio::test]
 async fn emits_completed_and_idle() {
     let s = setup(2);

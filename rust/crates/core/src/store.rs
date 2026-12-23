@@ -1,7 +1,7 @@
 //! A JSON file written atomically (tmp + rename) with debounced saves.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -54,9 +54,22 @@ impl<T: Serialize + DeserializeOwned + Send + 'static> Inner<T> {
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
         let json = serde_json::to_string_pretty(data).map_err(io::Error::other)?;
-        fs::write(&tmp, json)?;
+        write_private(&tmp, json.as_bytes())?;
         fs::rename(&tmp, &self.file)
     }
+}
+
+/// Writes a file only the user can read (where the system knows file modes): `state.json` holds cookies.
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    // the mode above is for a new file: one left behind keeps its own
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    file.write_all(bytes)
 }
 
 impl<T: Serialize + DeserializeOwned + Send + 'static> JsonStore<T> {
